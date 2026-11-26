@@ -3860,8 +3860,8 @@ steps = [
   { name = 'Agent pack',  cmd = 'agentpack.ps1 -NoOpen' },
 ]
 pre = [
-  { check = 'new_file',    glob = '{onedrive}\Projekte\CPLAN\Input\*.csv', kind = 'input' },
-  { check = 'files_local', glob = '{onedrive}\Projekte\CPLAN\Input\*.csv' },
+  { check = 'new_file',    glob = '{onedrive}\Projekte\CPLAN\Input\*CommunicationActivities*.csv', kind = 'input' },
+  { check = 'files_local', glob = '{onedrive}\Projekte\CPLAN\Input\*CommunicationActivities*.csv' },
 ]
 post = [
   { check = 'modified', glob = 'pipeline\output\cplan_studio_standalone.html' },
