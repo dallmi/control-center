@@ -1,3 +1,4 @@
+import io
 import shlex
 import sys
 
@@ -172,6 +173,17 @@ def test_crash_log_failure_never_raises(tmp_path, monkeypatch):
     plat = FakePlatform()
     assert cli.main(["run", "ok"], platform=plat, app_dir=tmp_path) == 1
     assert plat.notifications[0][0] == "Control Center: ok could not run"
+
+
+def test_crash_report_survives_unencodable_stdout(tmp_path, monkeypatch):
+    write_config(tmp_path, job_toml("ok", "print('fine')"))
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(
+        io.BytesIO(), encoding="cp1252", errors="strict"))
+    monkeypatch.setattr(cli, "run_job", _raise(RuntimeError("bad \u2192 char")))
+    plat = FakePlatform()
+    assert cli.main(["run", "ok"], platform=plat, app_dir=tmp_path) == 1
+    assert plat.notifications
+    assert (tmp_path / "state" / "cli-errors.log").exists()
 
 
 def test_scheduled_trigger_reaches_run_job(tmp_path, monkeypatch):

@@ -63,7 +63,12 @@ def _crashed(platform: Platform, state_root: Path, what: str,
     nobody sees a console, so: a notification plus a traceback appended to
     state/cli-errors.log. Never raises."""
     text = "".join(traceback.format_exception(err))
-    print(text)  # a no-op under pythonw, where stdout is None
+    try:
+        # a no-op under pythonw (stdout is None); under a cp1252 stdout a
+        # non-encodable character raises, which must not stop the log/notify
+        print(text)
+    except Exception:
+        pass
     try:
         state_root.mkdir(parents=True, exist_ok=True)
         with open(state_root / "cli-errors.log", "a", encoding="utf-8") as f:
