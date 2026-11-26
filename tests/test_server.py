@@ -28,10 +28,12 @@ class Client:
     def __init__(self, port):
         self.base = f"http://127.0.0.1:{port}"
 
-    def call(self, method, path, body=None, header=True):
+    def call(self, method, path, body=None, header=True, host=None):
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(self.base + path, data=data,
                                      method=method)
+        if host:
+            req.add_header("Host", host)
         if header:
             req.add_header("X-Control-Center", "1")
         try:
@@ -228,3 +230,74 @@ def test_index_page_substitutes_css(env, tmp_path, monkeypatch):
     assert status == 200
     assert headers["Content-Type"].startswith("text/html")
     assert raw.decode() == "<style>a{b:c}</style>ok"
+
+
+def test_bad_host_rejected(env):
+    client, plat, _, _ = env
+    port = client.base.rsplit(":", 1)[1]
+    assert client.call("GET", "/api/jobs", host=f"evil.example:{port}")[0] \
+        == 403
+    assert client.call("GET", "/api/jobs", host="127.0.0.1")[0] == 403
+    assert client.call("GET", "/api/jobs", host=f"LOCALHOST:{port}")[0] == 200
+    assert client.call("POST", "/api/jobs/alpha/run",
+                       host=f"evil.example:{port}")[0] == 403
+    assert plat.spawned == []
+
+
+def test_keepalive_after_early_error(env):
+    import http.client
+    client, _, _, _ = env
+    port = int(client.base.rsplit(":", 1)[1])
+    conn = http.client.HTTPConnection("127.0.0.1", port)
+    body = json.dumps({"kind": "manual"})
+    conn.request("PUT", "/api/jobs/alpha/schedule", body=body)
+    r = conn.getresponse()
+    r.read()
+    assert r.status == 403
+    conn.request("GET", "/api/jobs")
+    r = conn.getresponse()
+    assert r.status == 200
+    json.loads(r.read())
+    conn.close()
+
+
+def test_second_server_on_same_port_fails(env, tmp_path):
+    client, plat, _, _ = env
+    port = int(client.base.rsplit(":", 1)[1])
+    with pytest.raises(OSError):
+        make_server(tmp_path, plat, port=port)
+
+
+def test_log_tail_of_large_log(env):
+    client, _, store, _ = env
+    rec = store.new_run("alpha", "manual", ["Go"], 1, NOW)
+    store.save(rec)
+    log = store.log_path("alpha", rec.run_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    n = 40000
+    log.write_text("".join(f"line {i:06d}\n" for i in range(n)))
+    assert log.stat().st_size > 256 * 1024
+    status, data = client.json(
+        "GET", f"/api/runs/alpha/{rec.run_id}?lines=3")
+    assert data["log_tail"] == f"line {n-3:06d}\nline {n-2:06d}\nline {n-1:06d}\n"
+    status, data = client.json(
+        "GET", f"/api/runs/alpha/{rec.run_id}?lines=5000")
+    lines = data["log_tail"].splitlines()
+    assert len(lines) == 5000 and lines[-1] == f"line {n-1:06d}"
+
+
+def test_schedule_reload_failure_409(env, monkeypatch):
+    client, _, _, _ = env
+    from control_center import server as srv
+    calls = {"n": 0}
+    real = srv.load_config
+
+    def flaky(path, *a, **k):
+        calls["n"] += 1
+        if calls["n"] >= 2:  # first call is the pre-check
+            raise srv.ConfigError("boom")
+        return real(path, *a, **k)
+    monkeypatch.setattr(srv, "load_config", flaky)
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule",
+                               {"kind": "manual"})
+    assert status == 409 and "boom" in data["error"]

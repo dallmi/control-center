@@ -28,6 +28,8 @@ MAX_RUNS = 50
 DEFAULT_TAIL = 500
 MAX_TAIL = 5000
 MAX_BODY = 64 * 1024
+MAX_DRAIN = 1024 * 1024
+TAIL_WINDOW = 256 * 1024
 
 
 class _Reply(Exception):
@@ -65,6 +67,19 @@ def _tail(data: bytes, lines: int) -> str:
     return "".join(text.splitlines(keepends=True)[-lines:])
 
 
+def _read_tail_bytes(path: Path) -> bytes:
+    """At most the last TAIL_WINDOW bytes of a file, starting on a line."""
+    with open(path, "rb") as f:
+        size = f.seek(0, os.SEEK_END)
+        if size <= TAIL_WINDOW:
+            f.seek(0)
+            return f.read()
+        f.seek(size - TAIL_WINDOW)
+        data = f.read()
+    cut = data.find(b"\n")
+    return data[cut + 1:] if cut >= 0 else data
+
+
 class _Handler(BaseHTTPRequestHandler):
     server: "ControlCenterServer"
     protocol_version = "HTTP/1.1"
@@ -79,6 +94,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -86,8 +103,32 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(status, json.dumps(payload).encode("utf-8"),
                    "application/json; charset=utf-8")
 
+    def _drain_body(self) -> None:
+        """Read the request body up front so an early error reply cannot
+        leave it on a keep-alive socket."""
+        self._body = b""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_DRAIN:
+            self._body_len = length
+            self.close_connection = True
+            return
+        self._body_len = length
+        if length:
+            self._body = self.rfile.read(length)
+
+    def _host_ok(self) -> bool:
+        host = (self.headers.get("Host") or "").lower()
+        port = self.server.server_address[1]
+        return host in (f"127.0.0.1:{port}", f"localhost:{port}")
+
     def _dispatch(self, method: str) -> None:
         try:
+            self._drain_body()
+            if not self._host_ok():
+                raise _error(403, "bad Host header")
             if method in ("POST", "PUT") \
                     and self.headers.get(CSRF_HEADER) != "1":
                 raise _error(403, f"missing {CSRF_HEADER} header")
@@ -121,14 +162,10 @@ class _Handler(BaseHTTPRequestHandler):
         self._dispatch("PUT")
 
     def _body_json(self) -> dict:
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = -1
-        if not 0 <= length <= MAX_BODY:
+        if not 0 <= self._body_len <= MAX_BODY:
             raise _error(400, "invalid request body size")
         try:
-            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            data = json.loads(self._body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             raise _error(400, "body must be JSON")
         if not isinstance(data, dict):
@@ -219,7 +256,7 @@ class _Handler(BaseHTTPRequestHandler):
         except FileNotFoundError:
             raise _error(404, "unknown run")
         try:
-            data = store.log_path(job_id, run_id).read_bytes()
+            data = _read_tail_bytes(store.log_path(job_id, run_id))
         except OSError:
             data = b""
         return {"run": rec.to_dict(), "log_tail": _tail(data, lines)}
@@ -279,9 +316,12 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _error(400, str(e))
         try:
             save_schedule(cfg.path, job_id, sched)
-            cfg = self._config()
         except ConfigError as e:
             raise _error(400, str(e))
+        try:
+            cfg = self._config()
+        except ConfigError as e:
+            raise _error(409, f"saved, but jobs.toml is now invalid: {e}")
         out = {"schedule": schedule_text(sched)}
         try:
             sync_schedules(cfg, srv.platform, Path(sys.executable),
@@ -293,6 +333,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 class ControlCenterServer(ThreadingHTTPServer):
     daemon_threads = True
+    allow_reuse_address = False  # a second serve on the port must fail
 
     def __init__(self, address, handler, app_dir: Path, platform: Platform,
                  store: StateStore, now):
