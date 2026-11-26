@@ -114,6 +114,8 @@ class JobStatus:
     next_attempt: datetime | None
     unmet: list[CheckResult] = field(default_factory=list)
     follow_up: str = ""
+    period: str = "day"
+    schedule_raw: Schedule = field(default_factory=lambda: Schedule("manual"))
 
     def to_dict(self) -> dict:
         return {
@@ -127,6 +129,13 @@ class JobStatus:
                              if self.next_attempt else None),
             "unmet": [u.to_dict() for u in self.unmet],
             "follow_up": self.follow_up,
+            "period": self.period,
+            "schedule_raw": {
+                "kind": self.schedule_raw.kind,
+                "days": self.schedule_raw.days,
+                "n": self.schedule_raw.n,
+                "times": list(self.schedule_raw.times),
+            },
         }
 
 
@@ -165,5 +174,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             next_attempt=next_attempt(job.schedule, now, cfg.settings.holidays),
             unmet=_unmet_now(job, store, platform),
             follow_up=job.follow_up,
+            period=job.period,
+            schedule_raw=job.schedule,
         ))
     return out

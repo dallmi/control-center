@@ -19,7 +19,7 @@ section { margin-bottom: var(--sp-5); }
   padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-4); white-space: pre-wrap;
 }
 .banner b { font-weight: 600; }
-.message { color: var(--grey-6); margin-bottom: var(--sp-4); }
+.message { color: var(--grey-6); margin-bottom: var(--sp-4); white-space: pre-line; }
 
 /* job table: no striping (sub-rows belong to their job row) */
 #jobs tbody tr td { background: var(--white); vertical-align: top; }
@@ -72,7 +72,6 @@ section { margin-bottom: var(--sp-5); }
 }
 .sched input.n { width: 4.5rem; }
 .sched input.times { width: 14rem; }
-.sched .hint { margin-top: var(--sp-2); font-size: 0.75rem; }
 .sched .result { margin-top: var(--sp-2); white-space: pre-wrap; }
 </style>
 </head>
@@ -132,7 +131,6 @@ section { margin-bottom: var(--sp-5); }
         <button type="submit" class="ds-btn ds-btn-primary">Save</button>
         <button type="button" id="s-cancel" class="ds-btn">Cancel</button>
       </div>
-      <div id="s-hint" class="hint ds-muted" hidden></div>
       <div id="s-result" class="result" hidden></div>
     </form>
 
@@ -178,6 +176,8 @@ section { margin-bottom: var(--sp-5); }
     historyKey: "",       // what the history was last loaded for
     history: [],
     fastUntil: 0,
+    messages: { action: "", offline: "" },
+    pollFailed: false,    // a poll step failed during the current refresh
     timer: null,
     busy: false,
     again: false
@@ -286,9 +286,7 @@ section { margin-bottom: var(--sp-5); }
     var detail = due.detail || "";
     switch (due.state) {
       case "done":
-        var last = job.last && parseTime(job.last.started);
-        var today = last && state.now && dayNumber(last) === dayNumber(state.now);
-        return el("span", { className: "nowrap", text: today ? "done today" : "done this month" });
+        return el("span", { className: "nowrap", text: job.period === "month" ? "done this month" : "done today" });
       case "due":
         return el("span", { className: "nowrap", title: detail || null }, [mark("due", DOT), "due"]);
       case "overdue":
@@ -324,10 +322,15 @@ section { margin-bottom: var(--sp-5); }
     return "HTTP " + res.status + (res.text ? ": " + res.text : "");
   }
 
-  function showMessage(text) {
+  // Two independent message slots, so clearing one never hides the other:
+  // "action" - the result of something the user did (kept until the next action);
+  // "offline" - a polling problem (cleared by the next poll that fully succeeds).
+  function setMessage(text, kind) {
+    state.messages[kind] = text || "";
+    var lines = [state.messages.action, state.messages.offline].filter(function (t) { return t; });
     var m = $("message");
-    m.textContent = text || "";
-    m.hidden = !text;
+    m.textContent = lines.join("\n");
+    m.hidden = lines.length === 0;
   }
 
   function jobById(id) {
@@ -454,6 +457,7 @@ section { margin-bottom: var(--sp-5); }
     if (key !== state.historyKey || state.history.some(function (r) { return r.outcome === "running"; })) {
       var h = await api("GET", "/api/jobs/" + enc(job.job_id) + "/runs");
       if (h.ok && h.data) { state.history = h.data.runs || []; state.historyKey = key; }
+      else { pollError("History: " + errorText(h)); }
     }
 
     var runId = currentRunId(job);
@@ -465,6 +469,8 @@ section { margin-bottom: var(--sp-5); }
       } else if (r.status === 404) {
         state.pinnedRun = null;  // pruned meanwhile; fall back to the latest
         state.run = null;
+      } else {
+        pollError("Run: " + errorText(r));
       }
     } else if (!runId) {
       state.run = null;
@@ -582,45 +588,34 @@ section { margin-bottom: var(--sp-5); }
   // ------------------------------------------------------------ actions
 
   async function startRun(jobId) {
-    showMessage("");
+    setMessage("", "action");
     var res;
     try { res = await api("POST", "/api/jobs/" + enc(jobId) + "/run"); }
-    catch (e) { showMessage("Could not reach the server: " + e.message); return; }
-    if (!res.ok) { showMessage("Run " + jobId + ": " + errorText(res)); return; }
+    catch (e) { setMessage("Run " + jobId + ": could not reach the server: " + e.message, "action"); return; }
+    if (!res.ok) { setMessage("Run " + jobId + ": " + errorText(res), "action"); return; }
     state.fastUntil = Date.now() + START_GRACE_MS;
     if (state.selected !== jobId) { selectJob(jobId); }
     else { state.pinnedRun = null; refresh(); }
   }
 
   async function cancelRun(run, button) {
+    setMessage("", "action");
     button.disabled = true;
     button.textContent = "Cancelling...";
     var res;
     try { res = await api("POST", "/api/runs/" + enc(run.job_id) + "/" + enc(run.run_id) + "/cancel"); }
-    catch (e) { showMessage("Could not reach the server: " + e.message); return; }
-    if (!res.ok) { showMessage("Cancel: " + errorText(res)); }
+    catch (e) {
+      button.disabled = false;
+      button.textContent = "Cancel";
+      setMessage("Cancel: could not reach the server: " + e.message, "action");
+      return;
+    }
+    if (!res.ok) { setMessage("Cancel: " + errorText(res), "action"); }
     state.fastUntil = Date.now() + START_GRACE_MS;
     refresh();
   }
 
   // ------------------------------------------------------------ schedule editor
-
-  // The listing carries the schedule as text ("workdays 07:30 (+2)"); read the
-  // form back from it. Extra times are not in the text, so they must be retyped.
-  function parseSchedule(text) {
-    var m;
-    var out = { kind: "manual", days: "business", n: "", times: "", more: 0 };
-    if (text === "manual") { return out; }
-    if ((m = /^(workdays|daily) (\d\d:\d\d)(?: \(\+(\d+)\))?$/.exec(text))) {
-      out.kind = "days"; out.days = m[1] === "workdays" ? "business" : "daily";
-      out.times = m[2]; out.more = +(m[3] || 0);
-    } else if ((m = /^(\d+)(?:st|nd|rd|th) business day (\d\d:\d\d)(?: \(\+(\d+)\))?$/.exec(text))) {
-      out.kind = "business_day"; out.n = m[1]; out.times = m[2]; out.more = +(m[3] || 0);
-    } else if ((m = /^day (\d+), (\d\d:\d\d)(?: \(\+(\d+)\))?$/.exec(text))) {
-      out.kind = "day"; out.n = m[1]; out.times = m[2]; out.more = +(m[3] || 0);
-    }
-    return out;
-  }
 
   function syncScheduleFields() {
     var mode = $("s-mode").value;
@@ -634,21 +629,11 @@ section { margin-bottom: var(--sp-5); }
     if (!job) { return; }
     var form = $("sched");
     if (!form.hidden) { form.hidden = true; return; }
-    var s = parseSchedule(job.schedule);
+    var s = job.schedule_raw || { kind: "manual", days: null, n: null, times: [] };
     $("s-mode").value = s.kind;
-    $("s-days").value = s.days;
-    $("s-n").value = s.n;
-    var hint = $("s-hint");
-    if (s.more) {
-      // Prefilling only the first time would silently drop the others on Save.
-      $("s-times").value = "";
-      hint.textContent = "Currently " + (s.more + 1) + " times, the earliest " + s.times +
-        ". Enter all times you want to keep.";
-      hint.hidden = false;
-    } else {
-      $("s-times").value = s.times;
-      hint.hidden = true;
-    }
+    $("s-days").value = s.days || "business";
+    $("s-n").value = s.n === null || s.n === undefined ? "" : String(s.n);
+    $("s-times").value = (s.times || []).join(", ");
     $("s-result").hidden = true;
     syncScheduleFields();
     form.hidden = false;
@@ -682,7 +667,6 @@ section { margin-bottom: var(--sp-5); }
     if (res.data.sync_error) { text += "\nTask Scheduler was not updated: " + res.data.sync_error; }
     out.textContent = text;
     out.hidden = false;
-    $("s-hint").hidden = true;
     refresh();
   }
 
@@ -699,9 +683,16 @@ section { margin-bottom: var(--sp-5); }
     state.timer = setTimeout(refresh, fast ? FAST_MS : SLOW_MS);
   }
 
+  // Report a polling problem; refresh() keeps it until a poll fully succeeds.
+  function pollError(text) {
+    state.pollFailed = true;
+    setMessage(text, "offline");
+  }
+
   async function refresh() {
     if (state.busy) { state.again = true; return; }
     state.busy = true;
+    state.pollFailed = false;
     clearTimeout(state.timer);
     try {
       var res = await api("GET", "/api/jobs");
@@ -709,15 +700,11 @@ section { margin-bottom: var(--sp-5); }
       state.jobs = res.data.jobs || [];
       state.now = parseTime(res.data.now) || new Date();
       $("updated").textContent = "updated " + clock(state.now);
-      if ($("message").getAttribute("data-offline")) {
-        $("message").removeAttribute("data-offline");
-        showMessage("");
-      }
       renderJobs(res.data);
       if (state.selected) { await loadDetail(); }
+      if (!state.pollFailed) { setMessage("", "offline"); }
     } catch (e) {
-      showMessage("Could not reach the Control Center server (" + e.message + "). Retrying.");
-      $("message").setAttribute("data-offline", "1");
+      pollError("Could not reach the Control Center server (" + e.message + "). Retrying.");
     } finally {
       state.busy = false;
       if (state.again) { state.again = false; refresh(); }

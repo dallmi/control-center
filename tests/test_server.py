@@ -81,6 +81,10 @@ def test_jobs_listing(env):
     assert data["config_error"] is None
     assert [j["job_id"] for j in data["jobs"]] == ["alpha"]
     assert data["now"].startswith("2026-11-30T10:00")
+    (job,) = data["jobs"]
+    assert job["period"] == "day"
+    assert job["schedule_raw"] == {"kind": "manual", "days": None, "n": None,
+                                   "times": []}
 
 
 def test_run_starts_detached_process(env):

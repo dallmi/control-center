@@ -149,3 +149,24 @@ def test_job_statuses(tmp_path):
     d = st.to_dict()
     assert d["next_attempt"] == "2026-11-30T09:00:00"
     assert d["due"] == {"state": "due", "detail": ""}
+
+
+def test_to_dict_carries_raw_schedule_and_period(tmp_path):
+    store = StateStore(tmp_path / "state", "m", lambda pid: True)
+    jobs = (job(id="a"),
+            job(id="b", period="month", schedule=BC_S),
+            job(id="c", schedule=Schedule("manual")))
+    cfg = Config(tmp_path / "jobs.toml",
+                 Settings("", Path("."), "e", Path("."), "08:30", 8790, HOLS, ""),
+                 jobs)
+    a, b, c = (s.to_dict() for s in
+               job_statuses(cfg, store, FakePlatform(), at(MON, "08:00")))
+    assert a["schedule"] == "workdays 07:30 (+2)"
+    assert a["schedule_raw"] == {"kind": "days", "days": "business", "n": None,
+                                 "times": ["07:30", "09:00", "11:00"]}
+    assert a["period"] == "day"
+    assert b["schedule_raw"] == {"kind": "business_day", "days": None, "n": 1,
+                                 "times": ["18:00"]}
+    assert b["period"] == "month"
+    assert c["schedule_raw"] == {"kind": "manual", "days": None, "n": None,
+                                 "times": []}
