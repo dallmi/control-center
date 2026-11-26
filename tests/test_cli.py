@@ -25,6 +25,7 @@ def posix_build(step, settings):
 
 def patch_run_job(monkeypatch):
     def run(cfg, job_id, trigger, store, platform, **kw):
+        kw.pop("build", None)
         return real_run_job(cfg, job_id, trigger, store, platform,
                             build=posix_build, **kw)
     monkeypatch.setattr(cli, "run_job", run)
@@ -123,3 +124,11 @@ def test_sync_schedules_runtime_error_exits_1(tmp_path, capsys):
     assert cli.main(["sync-schedules"], platform=plat, app_dir=tmp_path) == 1
     assert "registering failed" in capsys.readouterr().out
     assert plat.notifications[0][0] == "Control Center: scheduling error"
+
+
+def test_build_for_os_selects_builder():
+    from control_center.commands import build_command
+    from control_center.config import Step
+    assert cli._build_for_os("nt") is build_command
+    posix = cli._build_for_os("posix")
+    assert posix(Step("s", "echo hi"), None) == "echo hi"

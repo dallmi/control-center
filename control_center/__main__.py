@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 import webbrowser
 from datetime import datetime
 from pathlib import Path
 
+from control_center.commands import build_command, inner_command
 from control_center.config import Config, ConfigError, load_config
 from control_center.platform import Platform, current_platform
 from control_center.remind import remind
@@ -32,6 +34,14 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("sync-schedules", help="register jobs with Task Scheduler")
     sub.add_parser("init", help="create jobs.toml and the sign-in shortcut")
     return p
+
+
+def _build_for_os(os_name: str):
+    """Step command builder: the default on Windows; on a POSIX dev machine
+    the bare inner command, so no cmd.exe is needed."""
+    if os_name == "nt":
+        return build_command
+    return lambda step, settings: inner_command(step)
 
 
 def _sync(cfg: Config, platform: Platform, app_dir: Path) -> SyncResult:
@@ -59,7 +69,7 @@ def _init(platform: Platform, app_dir: Path) -> int:
     return 0
 
 
-def _serve(args, platform: Platform, store: StateStore, app_dir: Path) -> int:
+def _serve(args, platform: Platform, app_dir: Path) -> int:
     port = 8790
     try:
         cfg = load_config(app_dir / "jobs.toml")
@@ -71,9 +81,8 @@ def _serve(args, platform: Platform, store: StateStore, app_dir: Path) -> int:
             _sync(cfg, platform, app_dir)
         except RuntimeError as err:
             _scheduling_error(platform, err)
-    from control_center.server import make_server  # built in a later task
-    server = make_server(app_dir=app_dir, platform=platform, store=store,
-                         port=port)
+    from control_center.server import make_server
+    server = make_server(app_dir, platform, port=port)
     url = f"http://127.0.0.1:{server.server_address[1]}/"
     print(f"Control Center at {url}")
     if not args.no_browser:
@@ -100,12 +109,13 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
     if args.command == "init":
         return _init(platform, app_dir)
     if args.command == "serve":
-        return _serve(args, platform, store, app_dir)
+        return _serve(args, platform, app_dir)
 
     try:
         cfg = load_config(app_dir / "jobs.toml")
         if args.command == "run":
-            rec = run_job(cfg, args.job, args.trigger, store, platform)
+            rec = run_job(cfg, args.job, args.trigger, store, platform,
+                          build=_build_for_os(os.name))
             if rec is None or rec.outcome in OK_OUTCOMES:
                 return 0
             return 1

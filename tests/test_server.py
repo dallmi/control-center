@@ -1,0 +1,230 @@
+import json
+import sys
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+import pytest
+
+from control_center.server import make_server
+from control_center.state import StateStore, machine_id
+from tests.fakes import FakePlatform, write_config
+
+NOW = datetime(2026, 11, 30, 10, 0, 0)
+
+JOB = (
+    "[[job]]\n"
+    "id = 'alpha'\n"
+    "name = 'Alpha'\n"
+    "cwd = '{projects}'\n"
+    "period = 'day'\n"
+    "schedule = 'manual'\n"
+    "steps = [{ name = 'Go', cmd = 'echo hi' }]\n"
+)
+
+
+class Client:
+    def __init__(self, port):
+        self.base = f"http://127.0.0.1:{port}"
+
+    def call(self, method, path, body=None, header=True):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        if header:
+            req.add_header("X-Control-Center", "1")
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers, e.read()
+
+    def json(self, method, path, body=None, header=True):
+        status, _, raw = self.call(method, path, body, header)
+        return status, json.loads(raw)
+
+
+@pytest.fixture
+def env(tmp_path):
+    write_config(tmp_path, JOB)
+    plat = FakePlatform()
+    server = make_server(tmp_path, plat, port=0, now=lambda: NOW)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    store = StateStore(tmp_path / "state", machine_id(plat.computer_name()),
+                       plat.pid_alive)
+    yield Client(server.server_address[1]), plat, store, tmp_path
+    server.shutdown()
+    server.server_close()
+
+
+def test_binds_loopback_only(env):
+    # fixture server is bound; check the address of a fresh one
+    plat = FakePlatform()
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as d:
+        s = make_server(Path(d), plat, port=0)
+        try:
+            assert s.server_address[0] == "127.0.0.1"
+        finally:
+            s.server_close()
+
+
+def test_jobs_listing(env):
+    client, _, _, _ = env
+    status, data = client.json("GET", "/api/jobs")
+    assert status == 200
+    assert data["config_error"] is None
+    assert [j["job_id"] for j in data["jobs"]] == ["alpha"]
+    assert data["now"].startswith("2026-11-30T10:00")
+
+
+def test_run_starts_detached_process(env):
+    client, plat, _, tmp_path = env
+    status, data = client.json("POST", "/api/jobs/alpha/run")
+    assert (status, data) == (202, {"started": True})
+    assert plat.spawned == [([sys.executable, "-m", "control_center", "run",
+                              "alpha", "--trigger", "manual"], tmp_path)]
+
+
+def test_run_unknown_job_404(env):
+    client, plat, _, _ = env
+    assert client.json("POST", "/api/jobs/nope/run")[0] == 404
+    assert plat.spawned == []
+
+
+def test_run_conflict_409(env):
+    client, plat, store, _ = env
+    lock = store.acquire("alpha", 1, NOW)
+    assert lock is not None
+    status, data = client.json("POST", "/api/jobs/alpha/run")
+    assert status == 409
+    assert "error" in data
+    assert plat.spawned == []
+
+
+def test_schedule_put_saves_and_syncs(env):
+    client, plat, _, tmp_path = env
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule", {
+        "kind": "days", "days": "business", "times": ["07:30", "09:00"]})
+    assert status == 200
+    assert data == {"schedule": "workdays 07:30 (+1)"}
+    assert "days = 'business'" in (tmp_path / "jobs.toml").read_text()
+    assert "CC-alpha" in plat.tasks
+
+
+def test_schedule_put_invalid_400(env):
+    client, plat, _, tmp_path = env
+    before = (tmp_path / "jobs.toml").read_text()
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule", {
+        "kind": "days", "days": "business", "times": ["7:30"]})
+    assert status == 400
+    assert "times" in data["error"]
+    assert (tmp_path / "jobs.toml").read_text() == before
+    assert plat.tasks == {}
+
+
+def test_log_tail_last_lines(env):
+    client, _, store, _ = env
+    rec = store.new_run("alpha", "manual", ["Go"], 1, NOW)
+    store.save(rec)
+    log = store.log_path("alpha", rec.run_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("".join(f"line {i}\n" for i in range(1, 11)))
+    status, data = client.json(
+        "GET", f"/api/runs/alpha/{rec.run_id}?lines=3")
+    assert status == 200
+    assert data["log_tail"] == "line 8\nline 9\nline 10\n"
+    assert data["run"]["run_id"] == rec.run_id
+    status, headers, raw = client.call(
+        "GET", f"/api/runs/alpha/{rec.run_id}/log")
+    assert status == 200
+    assert headers["Content-Type"] == "text/plain; charset=utf-8"
+    assert raw.decode().count("line") == 10
+
+
+def test_log_tail_non_utf8(env):
+    client, _, store, _ = env
+    rec = store.new_run("alpha", "manual", ["Go"], 1, NOW)
+    store.save(rec)
+    log = store.log_path("alpha", rec.run_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_bytes(b"caf\xfc\n")
+    status, data = client.json("GET", f"/api/runs/alpha/{rec.run_id}")
+    assert status == 200
+    assert "�" in data["log_tail"]
+
+
+def test_runs_listing_and_unknown_run(env):
+    client, _, store, _ = env
+    rec = store.new_run("alpha", "manual", ["Go"], 1, NOW)
+    store.save(rec)
+    status, data = client.json("GET", "/api/jobs/alpha/runs")
+    assert status == 200 and len(data["runs"]) == 1
+    assert client.json("GET", "/api/runs/alpha/20200101-000000")[0] == 404
+    assert client.json("GET", "/api/jobs/nope/runs")[0] == 404
+
+
+def test_cancel_sets_flag(env):
+    client, _, store, _ = env
+    rec = store.new_run("alpha", "manual", ["Go"], 1, NOW)
+    store.save(rec)
+    status, _ = client.json("POST", f"/api/runs/alpha/{rec.run_id}/cancel")
+    assert status == 202
+    assert store.cancel_requested("alpha", rec.run_id)
+    assert client.json("POST", "/api/runs/alpha/20200101-000000/cancel")[0] \
+        == 404
+
+
+def test_post_without_header_forbidden(env):
+    client, plat, _, tmp_path = env
+    before = (tmp_path / "jobs.toml").read_text()
+    assert client.call("POST", "/api/jobs/alpha/run", header=False)[0] == 403
+    assert client.call("PUT", "/api/jobs/alpha/schedule",
+                       {"kind": "manual"}, header=False)[0] == 403
+    assert client.call("POST", "/api/runs/alpha/x/cancel",
+                       header=False)[0] == 403
+    assert plat.spawned == []
+    assert (tmp_path / "jobs.toml").read_text() == before
+
+
+def test_path_traversal_404(env):
+    client, _, _, _ = env
+    assert client.json("GET", "/api/runs/..%2f/x")[0] == 404
+    assert client.json("GET", "/api/runs/../x")[0] == 404
+    assert client.json("GET", "/api/runs/alpha/..")[0] == 404
+
+
+def test_config_error_reported(env):
+    client, _, _, tmp_path = env
+    (tmp_path / "jobs.toml").write_text("[settings\nbroken", encoding="utf-8")
+    status, data = client.json("GET", "/api/jobs")
+    assert status == 200
+    assert data["jobs"] == []
+    assert "jobs.toml" in data["config_error"]
+    assert client.json("GET", "/api/jobs")[0] == 200  # still up
+
+
+def test_index_page_missing_files_500(env, tmp_path, monkeypatch):
+    client, _, _, _ = env
+    from control_center import server as srv
+    monkeypatch.setattr(srv, "STATIC_DIR", tmp_path / "nowhere")
+    status, headers, raw = client.call("GET", "/")
+    assert status == 500
+    assert headers["Content-Type"].startswith("text/plain")
+    assert raw.decode() == "page files missing - rebuild the installer"
+
+
+def test_index_page_substitutes_css(env, tmp_path, monkeypatch):
+    client, _, _, _ = env
+    from control_center import server as srv
+    (tmp_path / "index.html").write_text(
+        "<style>/*__DS_CSS__*/</style>ok", encoding="utf-8")
+    (tmp_path / "design-system.css").write_text("a{b:c}", encoding="utf-8")
+    monkeypatch.setattr(srv, "STATIC_DIR", tmp_path)
+    status, headers, raw = client.call("GET", "/")
+    assert status == 200
+    assert headers["Content-Type"].startswith("text/html")
+    assert raw.decode() == "<style>a{b:c}</style>ok"
