@@ -349,7 +349,8 @@ GED_RX = "GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})"
 def test_name_period_loaded(tmp_path):
     pre = ("[ { check = 'new_file', glob = 'in\\*.xlsx', kind = 'input', "
            f"name_period = '{GED_RX}' }} ]")
-    cfg = load_config(write_config(tmp_path, job_block(pre=pre)), env=ENV)
+    cfg = load_config(write_config(tmp_path, job_block(pre=pre, period="'month'")),
+                      env=ENV)
     (chk,) = cfg.job("j1").pre
     assert chk == Check("new_file", "in\\*.xlsx", "input", GED_RX)
     assert chk.name_period == GED_RX
@@ -383,3 +384,12 @@ def test_example_geduld_has_name_period():
     (chk,) = cfg.job("geduld").pre
     assert chk.check == "new_file" and chk.kind == "input"
     assert chk.name_period == GED_RX
+
+
+def test_name_period_needs_month_job(tmp_path):
+    pre = f"[ {{ check = 'new_file', glob = 'a', name_period = '{GED_RX}' }} ]"
+    p = write_config(tmp_path, job_block(pre=pre, period="'day'"))
+    with pytest.raises(ConfigError) as exc:
+        load_config(p, env=ENV)
+    assert "j1" in str(exc.value) and "name_period" in str(exc.value)
+    assert "month" in str(exc.value)

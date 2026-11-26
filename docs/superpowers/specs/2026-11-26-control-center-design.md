@@ -281,7 +281,10 @@ done. `schedule` forms: `{ days = 'business' | 'daily', times = [...] }`,
    seen. Hashes are cached in `hash-cache.json` by path, size and mtime, so a
    large input is read once. With `name_period` on the check, the run also
    records the months (`periods`) read from the names of the inputs it
-   processed (amended 2026-11-26).
+   processed; a new input not found under a month name after the steps
+   fails the run and stays new. Cloud-only and unreadable files are never
+   hashed and count by their legacy fingerprint. A succeeded record without
+   `periods` (older version) counts by its start time (amended 2026-11-26).
 7. **Record.** Written at start and updated after every step with the heartbeat.
    A record still "running" whose heartbeat is stale shows as **interrupted**.
 8. **Notify.** A Windows notification for every scheduled run that ends

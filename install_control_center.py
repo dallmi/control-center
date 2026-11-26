@@ -222,6 +222,24 @@ HTTP_TIMEOUT = 20.0
 _SEPS = {"/", "\\", os.sep} | ({os.altsep} if os.altsep else set())
 LOCK_FILE_PREFIX = "~$"  # Excel's owner file next to an open workbook
 HASH_CHUNK = 1 << 20
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class InputFile:
+    """A new input as found by a new_file check."""
+    name: str
+    size: int
+    mtime_ns: int
+    id: str  # content hash, or the legacy fingerprint when not read
+
+
+@dataclass(frozen=True)
+class MonthFiles:
+    """Where the new inputs of name_period checks are after the steps."""
+    periods: list[str]  # sorted "YYYY-MM" of the month files they now are
+    missing: list[str]  # original names of inputs not under a month name
+    ids: set[str]       # identities of those month files, for seen
 
 
 @dataclass
@@ -231,18 +249,25 @@ class CheckResult:
     kind: str
     ok: bool
     detail: str
-    # new_file: content hashes of the new inputs (the name predates hashes)
+    # new_file: identities of the new inputs, a content hash or (for a
+    # file that is cloud-only or could not be read) the legacy fingerprint
     fingerprints: list[str] = field(default_factory=list)
+    inputs: list[InputFile] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        d.pop("inputs")
+        return d
 
 
 def fingerprint(p: Path) -> str:
     """Legacy identity of an input (name, size, mtime in seconds). seen
     files written before content hashes hold these; they still count."""
-    st = p.stat()
-    return f"{p.name}|{st.st_size}|{int(st.st_mtime)}"
+    return _legacy(p.name, p.stat())
+
+
+def _legacy(name: str, st: os.stat_result) -> str:
+    return f"{name}|{st.st_size}|{int(st.st_mtime)}"
 
 
 def content_hash(p: Path) -> str:
@@ -260,7 +285,7 @@ class _Cache(Protocol):
 
 
 def cached_hasher(cache: _Cache,
-                  hash_file: Callable[[Path], str] = content_hash,
+                  hash_file: Callable[[Path], str] | None = None,
                   ) -> Callable[[Path], str]:
     """A hasher that reads a file only when its path, size and mtime are
     not in `cache` yet. A file that changes while it is read is hashed but
@@ -270,7 +295,7 @@ def cached_hasher(cache: _Cache,
         key = f"{p}|{st.st_size}|{st.st_mtime_ns}"
         digest = cache.get(key)
         if digest is None:
-            digest = hash_file(p)
+            digest = (hash_file or content_hash)(p)
             after = p.stat()
             if (after.st_size, after.st_mtime_ns) == (st.st_size, st.st_mtime_ns):
                 cache.put(key, digest)
@@ -279,51 +304,91 @@ def cached_hasher(cache: _Cache,
 
 
 def legacy_seen_hashes(checks: Sequence[Check], cwd: Path, seen: set[str],
-                       hasher: Callable[[Path], str]) -> set[str]:
+                       hasher: Callable[[Path], str],
+                       is_cloud_only: Callable[[Path], bool]) -> set[str]:
     """Hashes of new_file matches that are seen only by their legacy
     fingerprint, so they are recognised by content from now on (an
-    identical copy with a new mtime then counts as seen, too)."""
+    identical copy with a new mtime then counts as seen, too). Cloud-only
+    files are never opened: they stay legacy-seen."""
     found = set()
     for c in checks:
         if c.check != "new_file":
             continue
         for p in expand_glob(c.target, cwd):
             try:
-                if fingerprint(p) in seen:
+                if fingerprint(p) in seen and not is_cloud_only(p):
                     found.add(hasher(p))
             except OSError:
                 continue  # vanished or unreadable: stays legacy-seen
     return found - seen
 
 
-def input_periods(checks: Sequence[Check], new_hashes: Sequence[set[str]],
-                  cwd: Path, hasher: Callable[[Path], str]) -> list[str]:
-    """Sorted "YYYY-MM" months read by each new_file check's name_period
-    from the files that match it now and hold one of that check's new
-    inputs (`new_hashes` lines up with `checks`). Run after the steps, so
-    an input a step renamed is found under its new name."""
-    months = set()
-    for c, hashes in zip(checks, new_hashes):
-        if c.check != "new_file" or not c.name_period or not hashes:
+def _month_of(rx: re.Pattern, name: str) -> str | None:
+    m = rx.search(name)
+    if m is None:
+        return None
+    try:
+        year, month = int(m.group("y")), int(m.group("m"))
+    except (TypeError, ValueError):
+        return None  # an optional group that did not take part
+    if not (1 <= month <= 12 and 1000 <= year <= 9999):
+        return None
+    return f"{year:04d}-{month:02d}"
+
+
+def month_files(checks: Sequence[Check], results: Sequence[CheckResult],
+                cwd: Path, hasher: Callable[[Path], str],
+                is_cloud_only: Callable[[Path], bool]) -> MonthFiles:
+    """Find each new input of a name_period check (`results` line up with
+    `checks`) under a file name that carries a month, after the steps.
+
+    Only files whose name gives a month and whose size and mtime equal a
+    new input's are candidates (a rename keeps both), so old month files
+    are not read. A candidate that can be read must have the input's
+    hash; a cloud-only or unreadable one, or an input known only by its
+    legacy fingerprint, is matched by size and mtime.
+    """
+    periods: set[str] = set()
+    missing: list[str] = []
+    ids: set[str] = set()
+    for c, r in zip(checks, results):
+        if c.check != "new_file" or not c.name_period or not r.inputs:
             continue
         rx = re.compile(c.name_period)
+        by_sig: dict[tuple[int, int], list[InputFile]] = {}
+        for inp in r.inputs:
+            by_sig.setdefault((inp.size, inp.mtime_ns), []).append(inp)
+        found: set[str] = set()
         for p in expand_glob(c.target, cwd):
-            m = rx.search(p.name)
-            if m is None:
+            month = _month_of(rx, p.name)
+            if month is None:
                 continue
             try:
-                year, month = int(m.group("y")), int(m.group("m"))
-            except (TypeError, ValueError):
-                continue  # an optional group that did not take part
-            if not (1 <= month <= 12 and 1000 <= year <= 9999):
-                continue
-            try:
-                if hasher(p) not in hashes:
-                    continue
+                st = p.stat()
             except OSError:
                 continue
-            months.add(f"{year:04d}-{month:02d}")
-    return sorted(months)
+            cands = by_sig.get((st.st_size, st.st_mtime_ns))
+            if not cands:
+                continue
+            digest = None
+            if not is_cloud_only(p):
+                try:
+                    digest = hasher(p)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    digest = None
+            matched = [i for i in cands if digest is None
+                       or not _HEX64.fullmatch(i.id) or i.id == digest]
+            if not matched:
+                continue
+            found.update(i.id for i in matched)
+            periods.add(month)
+            # The legacy fingerprint only when the content is unknown: it
+            # would also match a same-size overwrite within the same second.
+            ids.add(digest if digest is not None else _legacy(p.name, st))
+        missing += [i.name for i in r.inputs if i.id not in found]
+    return MonthFiles(sorted(periods), missing, ids)
 
 
 def expand_glob(target: str, cwd: Path) -> list[Path]:
@@ -353,25 +418,40 @@ def _resolve(target: str, cwd: Path) -> Path:
 
 
 def _new_inputs(target: str, cwd: Path, seen: set[str],
-                hasher: Callable[[Path], str]) -> tuple[list[str], list[str]]:
-    """(hashes of unseen contents, names of files that could not be read).
-    A file is seen when its hash or its legacy fingerprint is in `seen`;
-    the cheap fingerprint is tried first, so old inputs are not read. A
-    file vanishing between the glob and the read is skipped."""
-    new: list[str] = []
+                hasher: Callable[[Path], str],
+                is_cloud_only: Callable[[Path], bool],
+                ) -> tuple[list[InputFile], list[str]]:
+    """(unseen inputs, names of files that could not be read).
+
+    A file is seen when its legacy fingerprint (tried first, so old inputs
+    are not read) or its content hash is in `seen`. A cloud-only file is
+    never opened, and a file that cannot be read (a sharing violation)
+    is not dropped: both count by their legacy fingerprint. A file
+    vanishing between the glob and the read is skipped.
+    """
+    new: list[InputFile] = []
     unreadable: list[str] = []
     for p in expand_glob(target, cwd):
         try:
-            if fingerprint(p) in seen:
-                continue
-            digest = hasher(p)
+            st = p.stat()
         except FileNotFoundError:
             continue
         except OSError:
             unreadable.append(p.name)
             continue
-        if digest not in seen and digest not in new:
-            new.append(digest)
+        ident = _legacy(p.name, st)
+        if ident in seen:
+            continue
+        if not is_cloud_only(p):
+            try:
+                ident = hasher(p)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unreadable.append(p.name)  # stays new by its fingerprint
+        if ident in seen or any(i.id == ident for i in new):
+            continue
+        new.append(InputFile(p.name, st.st_size, st.st_mtime_ns, ident))
     return new, unreadable
 
 
@@ -379,15 +459,18 @@ def _eval_pre_one(c: Check, cwd: Path, seen: set[str],
                   is_cloud_only: Callable[[Path], bool],
                   http_get: Callable[[str, float], int | None],
                   hasher: Callable[[Path], str]) -> CheckResult:
-    def res(ok: bool, detail: str, fps: list[str] | None = None) -> CheckResult:
-        return CheckResult(c.check, c.target, c.kind, ok, detail, fps or [])
+    def res(ok: bool, detail: str) -> CheckResult:
+        return CheckResult(c.check, c.target, c.kind, ok, detail)
 
     if c.check == "new_file":
-        new, unreadable = _new_inputs(c.target, cwd, seen, hasher)
+        new, unreadable = _new_inputs(c.target, cwd, seen, hasher,
+                                      is_cloud_only)
         note = (f"; cannot read {len(unreadable)} file(s): "
                 f"{', '.join(unreadable)}" if unreadable else "")
         if new:
-            return res(True, f"{len(new)} new file(s){note}", new)
+            return CheckResult(c.check, c.target, c.kind, True,
+                               f"{len(new)} new file(s){note}",
+                               [i.id for i in new], new)
         return res(False, f"no new file for {c.target}{note}")
     if c.check == "files_local":
         matches = expand_glob(c.target, cwd)
@@ -416,7 +499,8 @@ def evaluate_pre(checks: Sequence[Check], cwd: Path, seen: set[str], *,
                  hasher: Callable[[Path], str] = content_hash,
                  ) -> list[CheckResult]:
     """Evaluate every precondition; never short-circuits. `hasher` gives a
-    file's content hash (pass a cached_hasher to avoid re-reading)."""
+    file's content hash (pass a cached_hasher to avoid re-reading);
+    `is_cloud_only` also keeps new_file from opening OneDrive placeholders."""
     return [_eval_pre_one(c, cwd, seen, is_cloud_only, http_get, hasher)
             for c in checks]
 
@@ -896,10 +980,15 @@ def _load_job(raw: dict, ctx, env) -> Job:
                                or not isinstance(remind, int)
                                or not 1 <= remind <= 31):
         raise ConfigError(f"{w}: remind_from_day must be an integer 1..31")
+    pre = _load_checks(raw.get("pre"), "pre", PRE_CHECKS, jid, ctx, env)
+    if period != "month" and any(c.name_period for c in pre):
+        raise ConfigError(
+            f"{w}: name_period marks a month as done, so it needs "
+            "period = 'month'")
     return Job(
         id=jid, name=name, cwd=cwd, period=period, schedule=schedule,
         steps=tuple(steps),
-        pre=_load_checks(raw.get("pre"), "pre", PRE_CHECKS, jid, ctx, env),
+        pre=pre,
         post=_load_checks(raw.get("post"), "post", POST_CHECKS, jid, ctx,
                           env),
         vars=vars_, group=group,
@@ -1627,8 +1716,8 @@ from datetime import datetime
 from typing import BinaryIO, Callable
 
 from control_center.checks import (
-    CheckResult, cached_hasher, evaluate_post, evaluate_pre, input_periods,
-    legacy_seen_hashes, unmet,
+    CheckResult, cached_hasher, evaluate_post, evaluate_pre,
+    legacy_seen_hashes, month_files, unmet,
 )
 from control_center.commands import build_command, step_env
 from control_center.config import Config, Job, Settings, Step
@@ -1696,7 +1785,8 @@ class _Run:
         self.monotonic = monotonic
         self.proc: subprocess.Popen | None = None
         self.last_beat = monotonic()
-        self._hash = cached_hasher(store.hash_cache())
+        self._cache = store.hash_cache()
+        self._hash = cached_hasher(self._cache)
 
     def hasher(self, p) -> str:
         """Content hash of an input. Reading many large files on a share
@@ -1734,6 +1824,7 @@ class _Run:
         self.rec.reason = reason
         self.rec.ended = self.now()
         self.rec.heartbeat = self.rec.ended
+        self._cache.flush()  # best effort, never raises OSError
         for attempt in range(1, FINISH_ATTEMPTS + 1):
             try:
                 self.store.save(self.rec)
@@ -1756,6 +1847,7 @@ class _Run:
         pre = evaluate_pre(job.pre, job.cwd, seen,
                            is_cloud_only=self.platform.is_cloud_only,
                            http_get=self.http_get, hasher=self.hasher)
+        self._cache.flush()
         rec.checks = [r.to_dict() for r in pre]
         missing_input = unmet(pre, "input")
         if missing_input:
@@ -1789,22 +1881,29 @@ class _Run:
                         + "; ".join(r.target for r in not_written))
             return
 
-        new = [set(r.fingerprints) if r.check == "new_file" else set()
-               for r in pre]
-        hashes = set().union(*new)
-        if hashes:
+        ids = {i for r in pre if r.check == "new_file" for i in r.fingerprints}
+        if ids:
+            cloud = self.platform.is_cloud_only
+            months = month_files(job.pre, pre, job.cwd, self.hasher, cloud)
+            if months.missing:
+                # Step 1 left a new export under its own name (for GEDULD:
+                # a file for that month already exists). Later steps only
+                # read month-named files, so this run did not process it:
+                # fail loudly and keep it new, so the next attempt retries.
+                self.finish("failed",
+                            "new input not renamed to a month file name "
+                            "(target exists?): " + ", ".join(months.missing))
+                return
+            if month_from_names(job):
+                rec.periods = months.periods
             # Content hashes: an input a step renamed keeps its hash and so
             # stays seen. Inputs seen only by a legacy fingerprint get their
             # hash too, so identical copies of them count as seen as well.
-            hashes |= legacy_seen_hashes(job.pre, job.cwd, seen, self.hasher)
-            rec.periods = input_periods(job.pre, new, job.cwd, self.hasher)
-            self.store.write_seen(job.id, hashes)
-        reason = ""
-        if month_from_names(job) and not rec.periods:
-            # Visible on the page and in the notification: this run did not
-            # mark any month done.
-            reason = "no month found in the new input file names (name_period)"
-        self.finish("succeeded", reason)
+            ids |= months.ids
+            ids |= legacy_seen_hashes(job.pre, job.cwd, seen, self.hasher,
+                                      cloud)
+            self.store.write_seen(job.id, ids)
+        self.finish("succeeded")
 
     def run_step(self, i: int, step: Step,
                  log: BinaryIO) -> tuple[str, str] | None:
@@ -2392,6 +2491,7 @@ this machine, by whether the owning process still exists.
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -2407,6 +2507,7 @@ REPLACE_RETRY_DELAY = 0.2
 LOCK_OS_RETRIES = 3
 LOCK_RETRY_DELAY = 0.2
 HASH_CACHE_MAX = 2000  # entries kept in hash-cache.json, newest last
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 class _Unavailable(Exception):
@@ -2504,8 +2605,9 @@ class RunRecord:
     steps: list[StepResult] = field(default_factory=list)
     checks: list[dict] = field(default_factory=list)
     # "YYYY-MM" months read from the names of the inputs a successful run
-    # processed (new_file checks with name_period).
-    periods: list[str] = field(default_factory=list)
+    # processed (new_file checks with name_period). None: not recorded (a
+    # record from before this field, or a job without name_period).
+    periods: list[str] | None = None
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -2529,7 +2631,8 @@ class RunRecord:
             reason=d.get("reason", ""),
             steps=[StepResult(**s) for s in d.get("steps", [])],
             checks=list(d.get("checks", [])),
-            periods=list(d.get("periods", [])),
+            periods=(list(d["periods"]) if isinstance(d.get("periods"), list)
+                     else None),
         )
 
 
@@ -2537,21 +2640,25 @@ class HashCache:
     """Content hashes keyed by "path|size|mtime_ns", so a large input on a
     network share is read once, not on every status poll.
 
-    Best effort: a missing or corrupt file counts as empty, and a failed
-    write only costs a re-read later. Each instance reads the file once;
-    a write merges with what other processes wrote meanwhile.
+    Best effort: a missing or corrupt file counts as empty, values that are
+    not SHA-256 hex are ignored, and a failed write only costs a re-read
+    later. Each instance reads the file once; `put` only remembers, and
+    `flush` writes all new entries at once, merged with what other
+    processes wrote meanwhile.
     """
 
     def __init__(self, path: Path):
         self.path = path
         self._data: dict[str, str] | None = None
+        self._new: dict[str, str] = {}
 
     def _read(self) -> dict[str, str]:
         data = _read_json(self.path)
         if not isinstance(data, dict):
             return {}
         return {k: v for k, v in data.items()
-                if isinstance(k, str) and isinstance(v, str)}
+                if isinstance(k, str) and isinstance(v, str)
+                and _SHA256_HEX.fullmatch(v)}
 
     def get(self, key: str) -> str | None:
         if self._data is None:
@@ -2562,10 +2669,18 @@ class HashCache:
         if self._data is None:
             self._data = self._read()
         self._data[key] = digest
+        self._new.pop(key, None)
+        self._new[key] = digest
+
+    def flush(self) -> None:
+        if not self._new:
+            return
         merged = self._read()
-        merged.pop(key, None)
-        merged[key] = digest  # newest last, so trimming drops the oldest
+        for key, digest in self._new.items():
+            merged.pop(key, None)
+            merged[key] = digest  # newest last, so trimming drops the oldest
         keep = list(merged.items())[-HASH_CACHE_MAX:]
+        self._new = {}
         try:
             _write_atomic(self.path, json.dumps(dict(keep)))
         except OSError:
@@ -3888,14 +4003,19 @@ def period_done(job: Job, runs: list[RunRecord], now: datetime) -> bool:
     Normally: a succeeded run started in the period (a run crossing
     midnight counts for the day it started). For a month job that reads
     the month from its input names: a succeeded run processed a file of
-    this month, whenever that run started.
+    this month, whenever that run started. A succeeded record without
+    periods (written before they were recorded) keeps the normal rule, so
+    an upgrade does not reopen a month that is already done.
     """
-    if month_from_names(job):
-        month = now.strftime("%Y-%m")
-        return any(r.outcome == "succeeded" and month in r.periods
-                   for r in runs)
     start = period_start(job.period, now)
-    return any(r.outcome == "succeeded" and r.started >= start for r in runs)
+    if not month_from_names(job):
+        return any(r.outcome == "succeeded" and r.started >= start
+                   for r in runs)
+    month = now.strftime("%Y-%m")
+    return any(r.outcome == "succeeded"
+               and (month in r.periods if r.periods is not None
+                    else r.started >= start)
+               for r in runs)
 
 
 def due_state(job: Job, runs: list[RunRecord], now: datetime,
@@ -4036,7 +4156,8 @@ def _last(runs: list[RunRecord]) -> RunRecord | None:
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
                  now: datetime) -> list[JobStatus]:
     out = []
-    hasher = cached_hasher(store.hash_cache())  # one cache read per listing
+    cache = store.hash_cache()  # one read and at most one write per listing
+    hasher = cached_hasher(cache)
     for job in cfg.jobs:
         runs = store.runs(job.id, now)
         out.append(JobStatus(
@@ -4054,6 +4175,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             last_check=next((r.started for r in runs
                              if r.outcome == "no_new_data"), None),
         ))
+    cache.flush()
     return out
 '''
 

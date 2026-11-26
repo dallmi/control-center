@@ -271,3 +271,15 @@ def test_last_check_none_without_no_new_data(tmp_path):
     assert st.last.outcome == "failed"
     assert st.to_dict()["last_check"] is None
     assert _listing(tmp_path / "x", []).to_dict()["last_check"] is None
+
+
+
+def test_name_period_legacy_record_uses_start_rule():
+    """Records written before periods existed: started in the month = done."""
+    j = ged_named()
+    legacy = rec("succeeded", at("2026-12-02", "18:00")).to_dict()
+    del legacy["periods"]
+    old = RunRecord.from_dict(legacy)
+    assert old.periods is None
+    assert due_state(j, [old], at("2026-12-06", "10:00"), HOLS).state == "done"
+    assert due_state(j, [old], at("2027-01-06", "10:00"), HOLS).state == "overdue"

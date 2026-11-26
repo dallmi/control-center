@@ -48,14 +48,19 @@ def period_done(job: Job, runs: list[RunRecord], now: datetime) -> bool:
     Normally: a succeeded run started in the period (a run crossing
     midnight counts for the day it started). For a month job that reads
     the month from its input names: a succeeded run processed a file of
-    this month, whenever that run started.
+    this month, whenever that run started. A succeeded record without
+    periods (written before they were recorded) keeps the normal rule, so
+    an upgrade does not reopen a month that is already done.
     """
-    if month_from_names(job):
-        month = now.strftime("%Y-%m")
-        return any(r.outcome == "succeeded" and month in r.periods
-                   for r in runs)
     start = period_start(job.period, now)
-    return any(r.outcome == "succeeded" and r.started >= start for r in runs)
+    if not month_from_names(job):
+        return any(r.outcome == "succeeded" and r.started >= start
+                   for r in runs)
+    month = now.strftime("%Y-%m")
+    return any(r.outcome == "succeeded"
+               and (month in r.periods if r.periods is not None
+                    else r.started >= start)
+               for r in runs)
 
 
 def due_state(job: Job, runs: list[RunRecord], now: datetime,
@@ -196,7 +201,8 @@ def _last(runs: list[RunRecord]) -> RunRecord | None:
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
                  now: datetime) -> list[JobStatus]:
     out = []
-    hasher = cached_hasher(store.hash_cache())  # one cache read per listing
+    cache = store.hash_cache()  # one read and at most one write per listing
+    hasher = cached_hasher(cache)
     for job in cfg.jobs:
         runs = store.runs(job.id, now)
         out.append(JobStatus(
@@ -214,4 +220,5 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             last_check=next((r.started for r in runs
                              if r.outcome == "no_new_data"), None),
         ))
+    cache.flush()
     return out

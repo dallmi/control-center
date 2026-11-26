@@ -46,6 +46,13 @@ is rewritten to pin whichever interpreter ran the installer. It overwrites the
 program files and `control-center.cmd`, and never touches `jobs.toml` or
 `state/`. Restart `serve` afterwards.
 
+Upgrading to content hashes: `jobs.toml` is never touched, so add
+`name_period` to the GEDULD check in the live `jobs.toml` by hand:
+
+```toml
+  { check = 'new_file', glob = 'mappings\Geduld\*.xlsx', kind = 'input', name_period = 'GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})' },
+```
+
 ## Commands
 
 | Command | What it does |
@@ -86,7 +93,13 @@ name tells which month it holds, for example
 `name_period = 'GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})'` (named groups `y` and
 `m`; single quotes, so no backslashes are needed). A month job then counts as
 done only once a file of the current month was processed, so a corrected
-November file processed on 1 December leaves December due.
+November file processed on 1 December leaves December due. Every new input
+must end up under such a month name after the steps; if one does not (for
+GEDULD: a file for that month already exists, so step 1 leaves the new export
+alone), the run fails with "new input not renamed to a month file name" and
+the next attempt tries again. To replace a month's file, overwrite it or move
+the old one away first. A cloud-only or unreadable file is never skipped: it
+counts as new by its name, size and time, so the run surfaces the cause.
 
 ## Nights, sessions and schedules
 

@@ -12,8 +12,8 @@ from control_center.checks import (
     content_hash,
     expand_glob,
     fingerprint,
-    input_periods,
     legacy_seen_hashes,
+    month_files,
     unmet,
 )
 from control_center.config import Check
@@ -269,22 +269,42 @@ def test_file_vanishing_before_hashing_is_skipped(tmp_path):
     assert res.fingerprints == [content_hash(tmp_path / "b.csv")]
 
 
-def test_unreadable_file_is_named_in_detail(tmp_path):
-    (tmp_path / "locked.xlsx").write_text("x")
+def test_unreadable_unseen_file_is_new_by_legacy_fingerprint(tmp_path):
+    locked = tmp_path / "locked.xlsx"
+    locked.write_text("x")
 
     def hasher(p):
-        raise PermissionError(13, "Access is denied")
-    res = _pre([Check("new_file", "*.xlsx", "input")], tmp_path,
-               hasher=hasher)[0]
-    assert not res.ok
-    assert res.detail.startswith("no new file for *.xlsx")
-    assert "cannot read 1 file(s): locked.xlsx" in res.detail
-    (tmp_path / "fine.xlsx").write_text("y")
-    res = _pre([Check("new_file", "*.xlsx", "input")], tmp_path,
-               hasher=lambda p: hasher(p) if p.name == "locked.xlsx"
-               else content_hash(p))[0]
+        if p.name == "locked.xlsx":
+            raise PermissionError(13, "sharing violation")
+        return content_hash(p)
+    chk = [Check("new_file", "*.xlsx", "input")]
+    res = _pre(chk, tmp_path, hasher=hasher)[0]
     assert res.ok
+    assert res.fingerprints == [fingerprint(locked)]
     assert res.detail == "1 new file(s); cannot read 1 file(s): locked.xlsx"
+    # Seen by that fingerprint after a success: not new again.
+    assert not _pre(chk, tmp_path, seen={fingerprint(locked)},
+                    hasher=hasher)[0].ok
+    (tmp_path / "fine.xlsx").write_text("y")
+    res = _pre(chk, tmp_path, hasher=hasher)[0]
+    assert res.detail == "2 new file(s); cannot read 1 file(s): locked.xlsx"
+
+
+def test_cloud_only_file_is_never_hashed(tmp_path):
+    cloud = tmp_path / "export.csv"
+    cloud.write_text("placeholder")
+    calls = []
+
+    def hasher(p):
+        calls.append(p)
+        return content_hash(p)
+    chk = [Check("new_file", "*.csv", "input")]
+    res = _pre(chk, tmp_path, cloud=lambda p: p == cloud, hasher=hasher)[0]
+    assert res.ok and res.fingerprints == [fingerprint(cloud)]
+    res = _pre(chk, tmp_path, seen={fingerprint(cloud)},
+               cloud=lambda p: p == cloud, hasher=hasher)[0]
+    assert not res.ok
+    assert calls == []
 
 
 def test_legacy_seen_hashes(tmp_path):
@@ -295,36 +315,90 @@ def test_legacy_seen_hashes(tmp_path):
     (tmp_path / "unseen.xlsx").write_bytes(b"new")
     seen = {fingerprint(old), fingerprint(known), content_hash(known)}
     checks = [Check("new_file", "*.xlsx", "input"), Check("exists", "x")]
-    assert legacy_seen_hashes(checks, tmp_path, seen, content_hash) \
-        == {content_hash(old)}
+    no_cloud = lambda p: False
+    assert legacy_seen_hashes(checks, tmp_path, seen, content_hash,
+                              no_cloud) == {content_hash(old)}
+    calls = []
+    assert legacy_seen_hashes(checks, tmp_path, seen,
+                              lambda p: calls.append(p) or "h",
+                              lambda p: True) == set()
+    assert calls == []  # cloud-only: never opened
 
 
 RX = "GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})"
+NO_CLOUD = lambda p: False
 
 
-def test_input_periods_from_names_of_new_inputs(tmp_path):
+def _ged_pre(tmp_path, seen=frozenset()):
+    chk = [Check("new_file", "*.xlsx", "input", RX)]
+    return chk, _pre(chk, tmp_path, seen=set(seen))
+
+
+def test_month_files_finds_renamed_input(tmp_path):
+    october = tmp_path / "GEDULD_2026_10_31.xlsx"
+    october.write_bytes(b"october")
     raw = tmp_path / "export.xlsx"
     raw.write_bytes(b"november")
-    new = {content_hash(raw)}
+    chk, pre = _ged_pre(tmp_path, {content_hash(october)})
     raw.rename(tmp_path / "GEDULD_2026_11_30.xlsx")  # what step 1 does
-    (tmp_path / "GEDULD_2026_10_31.xlsx").write_bytes(b"october")  # old
-    (tmp_path / "GEDULD_2026_13_01.xlsx").write_bytes(b"november")  # bad month
-    checks = [Check("new_file", "*.xlsx", "input", RX)]
-    assert input_periods(checks, [new], tmp_path, content_hash) == ["2026-11"]
-    plain = [Check("new_file", "*.xlsx", "input")]
-    assert input_periods(plain, [new], tmp_path, content_hash) == []
+    got = month_files(chk, pre, tmp_path, content_hash, NO_CLOUD)
+    assert got.periods == ["2026-11"]
+    assert got.missing == []
+    assert got.ids == {content_hash(tmp_path / "GEDULD_2026_11_30.xlsx")}
 
 
-def test_input_periods_only_hashes_files_whose_name_matches(tmp_path):
-    (tmp_path / "GEDULD_2026_12_01.xlsx").write_bytes(b"dec")
-    (tmp_path / "unrelated.xlsx").write_bytes(b"other")
+def test_month_files_reports_input_left_unrenamed(tmp_path):
+    (tmp_path / "GEDULD_2026_11_30.xlsx").write_bytes(b"november v1")
+    (tmp_path / "export.xlsx").write_bytes(b"november v2")
+    chk, pre = _ged_pre(tmp_path, {content_hash(tmp_path / "GEDULD_2026_11_30.xlsx")})
+    # step 1 found the target taken and left export.xlsx as it was
+    got = month_files(chk, pre, tmp_path, content_hash, NO_CLOUD)
+    assert got.periods == []
+    assert got.missing == ["export.xlsx"]
+
+
+def test_month_files_ignores_bad_month(tmp_path):
+    raw = tmp_path / "export.xlsx"
+    raw.write_bytes(b"x")
+    chk, pre = _ged_pre(tmp_path)
+    raw.rename(tmp_path / "GEDULD_2026_13_01.xlsx")
+    got = month_files(chk, pre, tmp_path, content_hash, NO_CLOUD)
+    assert got.periods == [] and got.missing == ["export.xlsx"]
+
+
+def test_month_files_only_hashes_same_size_and_mtime(tmp_path):
+    (tmp_path / "GEDULD_2026_10_31.xlsx").write_bytes(b"older, other size")
+    raw = tmp_path / "export.xlsx"
+    raw.write_bytes(b"dec")
+    chk, pre = _ged_pre(tmp_path, {content_hash(tmp_path / "GEDULD_2026_10_31.xlsx")})
+    raw.rename(tmp_path / "GEDULD_2026_12_31.xlsx")
     calls = []
 
     def hasher(p):
         calls.append(p.name)
         return content_hash(p)
-    checks = [Check("new_file", "*.xlsx", "input", RX)]
-    got = input_periods(checks, [{content_hash(tmp_path / "GEDULD_2026_12_01.xlsx")}],
-                        tmp_path, hasher)
-    assert got == ["2026-12"]
-    assert calls == ["GEDULD_2026_12_01.xlsx"]
+    got = month_files(chk, pre, tmp_path, hasher, NO_CLOUD)
+    assert got.periods == ["2026-12"]
+    assert calls == ["GEDULD_2026_12_31.xlsx"]
+
+
+def test_month_files_legacy_identified_input_matched_by_size_and_mtime(tmp_path):
+    raw = tmp_path / "export.xlsx"
+    raw.write_bytes(b"locked at check time")
+    chk = [Check("new_file", "*.xlsx", "input", RX)]
+
+    def locked(p):
+        raise PermissionError(13, "sharing violation")
+    pre = _pre(chk, tmp_path, hasher=locked)
+    assert pre[0].fingerprints == [fingerprint(raw)]
+    raw.rename(tmp_path / "GEDULD_2026_11_30.xlsx")
+    got = month_files(chk, pre, tmp_path, locked, NO_CLOUD)
+    assert got.periods == ["2026-11"] and got.missing == []
+    assert fingerprint(tmp_path / "GEDULD_2026_11_30.xlsx") in got.ids
+
+
+def test_month_files_without_name_period_is_empty(tmp_path):
+    (tmp_path / "export.xlsx").write_bytes(b"x")
+    chk = [Check("new_file", "*.xlsx", "input")]
+    got = month_files(chk, _pre(chk, tmp_path), tmp_path, content_hash, NO_CLOUD)
+    assert got.periods == [] and got.missing == [] and got.ids == set()

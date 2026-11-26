@@ -728,16 +728,36 @@ def test_legacy_seen_inputs_get_their_hash_on_success(tmp_path, env):
 
 
 RX = "GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})"
-# Step 1 of GEDULD: rename the raw export to the name written in it.
-RENAME = py("import os; p = os.path.join('in', 'export.xlsx'); "
-            "name = open(p).read().split()[0]; "
-            "os.replace(p, os.path.join('in', name + '.xlsx'))")
+# Behaves like profile_geduld_xlsx.py --rename: the target name comes from
+# the snapshot date inside the file, an existing target is never
+# overwritten ("not renamed: target exists"), and the step exits 0 anyway.
+RENAME_STEP = """
+import os, re
+for name in sorted(os.listdir('in')):
+    if not name.endswith('.xlsx') or re.fullmatch(r'GEDULD_\\d{4}_\\d{2}_\\d{2}\\.xlsx', name):
+        continue
+    words = open(os.path.join('in', name)).read().split()
+    if not words or not re.fullmatch(r'\\d{4}-\\d{2}-\\d{2}', words[0]):
+        print(name, 'no snapshot date')
+        continue
+    target = 'GEDULD_' + words[0].replace('-', '_') + '.xlsx'
+    if os.path.exists(os.path.join('in', target)):
+        print(name, 'not renamed: target exists')
+        continue
+    os.rename(os.path.join('in', name), os.path.join('in', target))
+    print(name, 'renamed to', target)
+"""
 
 
 def _geduld(tmp_path, schedule=Schedule("days", "business", None, ("18:00",))):
     (tmp_path / "in").mkdir(exist_ok=True)
+    (tmp_path / "rename_step.py").write_text(RENAME_STEP)
+    if os.name == "nt":
+        cmd = subprocess.list2cmdline([sys.executable, "rename_step.py"])
+    else:
+        cmd = f"{shlex.quote(sys.executable)} rename_step.py"
     return Job(id="g", name="GEDULD", cwd=tmp_path, period="month",
-               schedule=schedule, steps=(Step("Rename", RENAME),),
+               schedule=schedule, steps=(Step("Rename", cmd),),
                pre=(Check("new_file", "in/*.xlsx", "input", RX),), post=(),
                vars={}, group=None, follow_up="", remind_from_day=5)
 
@@ -746,9 +766,9 @@ def test_runner_records_periods_from_renamed_input(tmp_path, env):
     store, plat = env
     job = _geduld(tmp_path)
     october = tmp_path / "in" / "GEDULD_2026_10_31.xlsx"
-    october.write_text("october")
+    october.write_text("2026-10-31 october")
     store.write_seen("g", {content_hash(october)})  # processed last month
-    (tmp_path / "in" / "export.xlsx").write_text("GEDULD_2026_11_30 data")
+    (tmp_path / "in" / "export.xlsx").write_text("2026-11-30 data")
     rec = run(make_cfg(tmp_path, job), "g", "manual", store, plat)
     assert rec.outcome == "succeeded", rec.reason
     assert (tmp_path / "in" / "GEDULD_2026_11_30.xlsx").exists()
@@ -757,26 +777,60 @@ def test_runner_records_periods_from_renamed_input(tmp_path, env):
     assert store.get("g", rec.run_id, datetime.now()).periods == ["2026-11"]
 
 
-def test_success_without_month_in_name_says_so(tmp_path, env):
+def test_input_without_month_name_fails_and_is_retried(tmp_path, env):
     store, plat = env
     job = _geduld(tmp_path)
-    (tmp_path / "in" / "export.xlsx").write_text("Unnamed data")
+    raw = tmp_path / "in" / "export.xlsx"
+    raw.write_text("no date inside")
     rec = run(make_cfg(tmp_path, job), "g", "scheduled", store, plat)
-    assert rec.outcome == "succeeded"
-    assert rec.periods == []
-    assert "no month" in rec.reason
-    assert plat.notifications == [("GEDULD: succeeded", rec.reason)]
+    assert rec.outcome == "failed"
+    assert rec.reason == ("new input not renamed to a month file name "
+                          "(target exists?): export.xlsx")
+    assert plat.notifications == [("GEDULD: failed", rec.reason)]
+    assert content_hash(raw) not in store.read_seen("g")
+    assert run(make_cfg(tmp_path, job), "g", "manual", store,
+               plat).outcome == "failed"  # still new: retried
+
+
+def test_replacement_dropped_next_to_month_file_fails_until_fixed(tmp_path, env):
+    """C1: the rename step leaves the new export alone (target exists) and
+    the later steps would rebuild from the old file. That must not be a
+    success, and the new export must stay new."""
+    store, plat = env
+    job = _geduld(tmp_path)
+    cfg = make_cfg(tmp_path, job)
+    month = tmp_path / "in" / "GEDULD_2026_11_30.xlsx"
+    (tmp_path / "in" / "export.xlsx").write_text("2026-11-30 first")
+    assert run(cfg, "g", "manual", store, plat).outcome == "succeeded"
+    assert month.read_text() == "2026-11-30 first"
+
+    corrected = tmp_path / "in" / "export (1).xlsx"
+    corrected.write_text("2026-11-30 corrected")
+    rec = run(cfg, "g", "scheduled", store, plat)
+    assert rec.outcome == "failed"
+    assert rec.reason.endswith("(target exists?): export (1).xlsx")
+    assert ("GEDULD: failed", rec.reason) in plat.notifications
+    assert content_hash(corrected) not in store.read_seen("g")
+
+    # The owner fixes it by hand: old month file away, corrected one named.
+    month.unlink()
+    corrected.rename(month)
+    fixed = run(cfg, "g", "manual", store, plat)
+    assert fixed.outcome == "succeeded", fixed.reason
+    assert fixed.periods == ["2026-11"]
+    assert run(cfg, "g", "manual", store, plat).outcome == "no_new_data"
 
 
 def test_owner_timeline_geduld(tmp_path, env):
-    """Nov 10 done; Nov 28 replaced file processed by the next attempt;
-    Dec 1 nothing new; Dec 6 overdue and reminded."""
+    """Nov 10 done; a corrected export dropped next to the month file fails
+    loudly; once the old file is moved away it is processed; Dec 1 nothing
+    new; Dec 6 overdue and reminded."""
     from control_center.remind import reminder_lines
     from control_center.status import due_state
     store, plat = env
     job = _geduld(tmp_path)
     cfg = make_cfg(tmp_path, job)
-    export = tmp_path / "in" / "export.xlsx"
+    inbox = tmp_path / "in"
 
     def sched(day, hm="18:00"):
         t = datetime.fromisoformat(f"{day}T{hm}:00")
@@ -786,43 +840,108 @@ def test_owner_timeline_geduld(tmp_path, env):
         t = datetime.fromisoformat(f"{day}T{hm}:00")
         return due_state(job, store.runs("g", t), t, frozenset())
 
-    export.write_text("GEDULD_2026_11_10 first")
+    (inbox / "export.xlsx").write_text("2026-11-30 first")
     nov10 = sched("2026-11-10")
     assert nov10.outcome == "succeeded" and nov10.periods == ["2026-11"]
     assert due("2026-11-10", "19:00").state == "done"
     assert sched("2026-11-11").outcome == "no_new_data"
     assert due("2026-11-11", "19:00").state == "done"
 
-    # The owner drops a corrected November export on Saturday the 28th.
-    export.write_text("GEDULD_2026_11_28 corrected")
+    # Saturday the 28th: a corrected export lands next to the month file.
+    (inbox / "export.xlsx").write_text("2026-11-30 corrected")
     assert sched("2026-11-28") is None  # business-day schedule: no attempt
-    nov30 = sched("2026-11-30")  # Monday: the next attempt processes it
-    assert nov30.outcome == "succeeded" and nov30.periods == ["2026-11"]
-    assert (tmp_path / "in" / "GEDULD_2026_11_28.xlsx").exists()
+    nov30 = sched("2026-11-30")  # Monday: target exists -> failed, notified
+    assert nov30.outcome == "failed"
+    assert "export.xlsx" in nov30.reason
+    assert due("2026-11-30", "19:00").state == "done"  # Nov 10 still holds
 
+    # The owner moves the old month file away; the next attempt processes it.
+    (inbox / "GEDULD_2026_11_30.xlsx").unlink()
     dec1 = sched("2026-12-01")
-    assert dec1.outcome == "no_new_data"
-    assert due("2026-12-01", "19:00").state == "due"
+    assert dec1.outcome == "succeeded" and dec1.periods == ["2026-11"]
+    assert (inbox / "GEDULD_2026_11_30.xlsx").read_text() == "2026-11-30 corrected"
+    assert due("2026-12-01", "19:00").state == "due"  # December not done
+
+    assert sched("2026-12-02").outcome == "no_new_data"
     assert due("2026-12-06", "10:00").state == "overdue"
     t = datetime(2026, 12, 6, 10, 0)
-    lines = reminder_lines(cfg, store, t, None)
+    # The Nov 30 failure was in the reminder at sign-in on Dec 1.
+    assert ("GEDULD: failed - " + nov30.reason) in reminder_lines(
+        cfg, store, datetime(2026, 12, 1, 8, 30), datetime(2026, 11, 30, 8, 30))
+    lines = reminder_lines(cfg, store, t, datetime(2026, 12, 1, 8, 30))
     assert lines == ["GEDULD not run this month - no new file for in/*.xlsx"]
 
 
-def test_owner_timeline_replaced_on_attempt_day(tmp_path, env):
-    """With a daily schedule the 18:00 attempt on the 28th itself runs."""
+def test_owner_overwrites_month_file_on_attempt_day(tmp_path, env):
+    """Copying the corrected file over the month file itself works, and with
+    a daily schedule the 18:00 attempt on the 28th runs it."""
     store, plat = env
     job = _geduld(tmp_path, Schedule("days", "daily", None, ("18:00",)))
     cfg = make_cfg(tmp_path, job)
-    export = tmp_path / "in" / "export.xlsx"
-    export.write_text("GEDULD_2026_11_10 first")
+    (tmp_path / "in" / "export.xlsx").write_text("2026-11-30 first")
     t10 = datetime(2026, 11, 10, 18, 0)
     assert run(cfg, "g", "scheduled", store, plat,
                now=lambda: t10).outcome == "succeeded"
-    export.write_text("GEDULD_2026_11_10 corrected")  # same target name
+    (tmp_path / "in" / "GEDULD_2026_11_30.xlsx").write_text("2026-11-30 fixed")
     t28 = datetime(2026, 11, 28, 18, 0)
     rec = run(cfg, "g", "scheduled", store, plat, now=lambda: t28)
     assert rec.outcome == "succeeded" and rec.periods == ["2026-11"]
+
+
+def test_unreadable_input_runs_instead_of_no_new_data(tmp_path, env,
+                                                      monkeypatch):
+    """I2: a file that cannot be hashed (sharing violation) is new by its
+    legacy fingerprint; the run proceeds and records that fingerprint."""
+    from control_center import checks
+    store, plat = env
+    job = _input_job(tmp_path)
+    f = tmp_path / "in" / "a.csv"
+    f.write_text("being copied")
+    real = checks.content_hash
+
+    def locked(p):
+        if p.name == "a.csv":
+            raise PermissionError(13, "sharing violation")
+        return real(p)
+    monkeypatch.setattr(checks, "content_hash", locked)
+    cfg = make_cfg(tmp_path, job)
+    rec = run(cfg, "j", "scheduled", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert (tmp_path / "ran.txt").exists()
+    assert fingerprint(f) in store.read_seen("j")
+    assert run(cfg, "j", "manual", store, plat).outcome == "no_new_data"
+
+
+def test_cloud_only_input_is_not_hashed_and_blocks(tmp_path, env):
+    """I3: a OneDrive placeholder is never opened; it counts as new, so
+    files_local blocks with 'only in the cloud' and notifies."""
+    store, plat = env
+    (tmp_path / "in").mkdir()
+    f = tmp_path / "in" / "a.csv"
+    f.write_text("placeholder")
+    plat.cloud_only.add(f)
+    job = make_job(tmp_path, [Step("A", py("open('ran.txt', 'w')"))],
+                   pre=[Check("new_file", "in/*.csv", "input"),
+                        Check("files_local", "in/*.csv")])
+    rec = run(make_cfg(tmp_path, job), "j", "scheduled", store, plat)
+    assert rec.outcome == "skipped"
+    assert "only in the cloud" in rec.reason
+    assert plat.notifications == [("Job: skipped", rec.reason)]
+    cache = store.root / "hash-cache.json"
+    assert not cache.exists() or "a.csv" not in cache.read_text()
+
+
+def test_legacy_migration_skips_cloud_only_files(tmp_path, env):
+    store, plat = env
+    job = _input_job(tmp_path)
+    old = tmp_path / "in" / "old.csv"
+    old.write_text("october")
+    plat.cloud_only.add(old)
+    store.write_seen("j", {fingerprint(old)})
+    (tmp_path / "in" / "new.csv").write_text("november")
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded"
+    assert content_hash(old) not in store.read_seen("j")
 
 
 def test_heartbeat_continues_while_hashing_inputs(tmp_path, env, monkeypatch):

@@ -317,10 +317,15 @@ def _load_job(raw: dict, ctx, env) -> Job:
                                or not isinstance(remind, int)
                                or not 1 <= remind <= 31):
         raise ConfigError(f"{w}: remind_from_day must be an integer 1..31")
+    pre = _load_checks(raw.get("pre"), "pre", PRE_CHECKS, jid, ctx, env)
+    if period != "month" and any(c.name_period for c in pre):
+        raise ConfigError(
+            f"{w}: name_period marks a month as done, so it needs "
+            "period = 'month'")
     return Job(
         id=jid, name=name, cwd=cwd, period=period, schedule=schedule,
         steps=tuple(steps),
-        pre=_load_checks(raw.get("pre"), "pre", PRE_CHECKS, jid, ctx, env),
+        pre=pre,
         post=_load_checks(raw.get("post"), "post", POST_CHECKS, jid, ctx,
                           env),
         vars=vars_, group=group,

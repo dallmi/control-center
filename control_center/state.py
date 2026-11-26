@@ -8,6 +8,7 @@ this machine, by whether the owning process still exists.
 import hashlib
 import json
 import os
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -23,6 +24,7 @@ REPLACE_RETRY_DELAY = 0.2
 LOCK_OS_RETRIES = 3
 LOCK_RETRY_DELAY = 0.2
 HASH_CACHE_MAX = 2000  # entries kept in hash-cache.json, newest last
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 class _Unavailable(Exception):
@@ -120,8 +122,9 @@ class RunRecord:
     steps: list[StepResult] = field(default_factory=list)
     checks: list[dict] = field(default_factory=list)
     # "YYYY-MM" months read from the names of the inputs a successful run
-    # processed (new_file checks with name_period).
-    periods: list[str] = field(default_factory=list)
+    # processed (new_file checks with name_period). None: not recorded (a
+    # record from before this field, or a job without name_period).
+    periods: list[str] | None = None
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -145,7 +148,8 @@ class RunRecord:
             reason=d.get("reason", ""),
             steps=[StepResult(**s) for s in d.get("steps", [])],
             checks=list(d.get("checks", [])),
-            periods=list(d.get("periods", [])),
+            periods=(list(d["periods"]) if isinstance(d.get("periods"), list)
+                     else None),
         )
 
 
@@ -153,21 +157,25 @@ class HashCache:
     """Content hashes keyed by "path|size|mtime_ns", so a large input on a
     network share is read once, not on every status poll.
 
-    Best effort: a missing or corrupt file counts as empty, and a failed
-    write only costs a re-read later. Each instance reads the file once;
-    a write merges with what other processes wrote meanwhile.
+    Best effort: a missing or corrupt file counts as empty, values that are
+    not SHA-256 hex are ignored, and a failed write only costs a re-read
+    later. Each instance reads the file once; `put` only remembers, and
+    `flush` writes all new entries at once, merged with what other
+    processes wrote meanwhile.
     """
 
     def __init__(self, path: Path):
         self.path = path
         self._data: dict[str, str] | None = None
+        self._new: dict[str, str] = {}
 
     def _read(self) -> dict[str, str]:
         data = _read_json(self.path)
         if not isinstance(data, dict):
             return {}
         return {k: v for k, v in data.items()
-                if isinstance(k, str) and isinstance(v, str)}
+                if isinstance(k, str) and isinstance(v, str)
+                and _SHA256_HEX.fullmatch(v)}
 
     def get(self, key: str) -> str | None:
         if self._data is None:
@@ -178,10 +186,18 @@ class HashCache:
         if self._data is None:
             self._data = self._read()
         self._data[key] = digest
+        self._new.pop(key, None)
+        self._new[key] = digest
+
+    def flush(self) -> None:
+        if not self._new:
+            return
         merged = self._read()
-        merged.pop(key, None)
-        merged[key] = digest  # newest last, so trimming drops the oldest
+        for key, digest in self._new.items():
+            merged.pop(key, None)
+            merged[key] = digest  # newest last, so trimming drops the oldest
         keep = list(merged.items())[-HASH_CACHE_MAX:]
+        self._new = {}
         try:
             _write_atomic(self.path, json.dumps(dict(keep)))
         except OSError:

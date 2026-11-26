@@ -12,8 +12,8 @@ from datetime import datetime
 from typing import BinaryIO, Callable
 
 from control_center.checks import (
-    CheckResult, cached_hasher, evaluate_post, evaluate_pre, input_periods,
-    legacy_seen_hashes, unmet,
+    CheckResult, cached_hasher, evaluate_post, evaluate_pre,
+    legacy_seen_hashes, month_files, unmet,
 )
 from control_center.commands import build_command, step_env
 from control_center.config import Config, Job, Settings, Step
@@ -81,7 +81,8 @@ class _Run:
         self.monotonic = monotonic
         self.proc: subprocess.Popen | None = None
         self.last_beat = monotonic()
-        self._hash = cached_hasher(store.hash_cache())
+        self._cache = store.hash_cache()
+        self._hash = cached_hasher(self._cache)
 
     def hasher(self, p) -> str:
         """Content hash of an input. Reading many large files on a share
@@ -119,6 +120,7 @@ class _Run:
         self.rec.reason = reason
         self.rec.ended = self.now()
         self.rec.heartbeat = self.rec.ended
+        self._cache.flush()  # best effort, never raises OSError
         for attempt in range(1, FINISH_ATTEMPTS + 1):
             try:
                 self.store.save(self.rec)
@@ -141,6 +143,7 @@ class _Run:
         pre = evaluate_pre(job.pre, job.cwd, seen,
                            is_cloud_only=self.platform.is_cloud_only,
                            http_get=self.http_get, hasher=self.hasher)
+        self._cache.flush()
         rec.checks = [r.to_dict() for r in pre]
         missing_input = unmet(pre, "input")
         if missing_input:
@@ -174,22 +177,29 @@ class _Run:
                         + "; ".join(r.target for r in not_written))
             return
 
-        new = [set(r.fingerprints) if r.check == "new_file" else set()
-               for r in pre]
-        hashes = set().union(*new)
-        if hashes:
+        ids = {i for r in pre if r.check == "new_file" for i in r.fingerprints}
+        if ids:
+            cloud = self.platform.is_cloud_only
+            months = month_files(job.pre, pre, job.cwd, self.hasher, cloud)
+            if months.missing:
+                # Step 1 left a new export under its own name (for GEDULD:
+                # a file for that month already exists). Later steps only
+                # read month-named files, so this run did not process it:
+                # fail loudly and keep it new, so the next attempt retries.
+                self.finish("failed",
+                            "new input not renamed to a month file name "
+                            "(target exists?): " + ", ".join(months.missing))
+                return
+            if month_from_names(job):
+                rec.periods = months.periods
             # Content hashes: an input a step renamed keeps its hash and so
             # stays seen. Inputs seen only by a legacy fingerprint get their
             # hash too, so identical copies of them count as seen as well.
-            hashes |= legacy_seen_hashes(job.pre, job.cwd, seen, self.hasher)
-            rec.periods = input_periods(job.pre, new, job.cwd, self.hasher)
-            self.store.write_seen(job.id, hashes)
-        reason = ""
-        if month_from_names(job) and not rec.periods:
-            # Visible on the page and in the notification: this run did not
-            # mark any month done.
-            reason = "no month found in the new input file names (name_period)"
-        self.finish("succeeded", reason)
+            ids |= months.ids
+            ids |= legacy_seen_hashes(job.pre, job.cwd, seen, self.hasher,
+                                      cloud)
+            self.store.write_seen(job.id, ids)
+        self.finish("succeeded")
 
     def run_step(self, i: int, step: Step,
                  log: BinaryIO) -> tuple[str, str] | None:

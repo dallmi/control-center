@@ -20,6 +20,24 @@ HTTP_TIMEOUT = 20.0
 _SEPS = {"/", "\\", os.sep} | ({os.altsep} if os.altsep else set())
 LOCK_FILE_PREFIX = "~$"  # Excel's owner file next to an open workbook
 HASH_CHUNK = 1 << 20
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class InputFile:
+    """A new input as found by a new_file check."""
+    name: str
+    size: int
+    mtime_ns: int
+    id: str  # content hash, or the legacy fingerprint when not read
+
+
+@dataclass(frozen=True)
+class MonthFiles:
+    """Where the new inputs of name_period checks are after the steps."""
+    periods: list[str]  # sorted "YYYY-MM" of the month files they now are
+    missing: list[str]  # original names of inputs not under a month name
+    ids: set[str]       # identities of those month files, for seen
 
 
 @dataclass
@@ -29,18 +47,25 @@ class CheckResult:
     kind: str
     ok: bool
     detail: str
-    # new_file: content hashes of the new inputs (the name predates hashes)
+    # new_file: identities of the new inputs, a content hash or (for a
+    # file that is cloud-only or could not be read) the legacy fingerprint
     fingerprints: list[str] = field(default_factory=list)
+    inputs: list[InputFile] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        d.pop("inputs")
+        return d
 
 
 def fingerprint(p: Path) -> str:
     """Legacy identity of an input (name, size, mtime in seconds). seen
     files written before content hashes hold these; they still count."""
-    st = p.stat()
-    return f"{p.name}|{st.st_size}|{int(st.st_mtime)}"
+    return _legacy(p.name, p.stat())
+
+
+def _legacy(name: str, st: os.stat_result) -> str:
+    return f"{name}|{st.st_size}|{int(st.st_mtime)}"
 
 
 def content_hash(p: Path) -> str:
@@ -58,7 +83,7 @@ class _Cache(Protocol):
 
 
 def cached_hasher(cache: _Cache,
-                  hash_file: Callable[[Path], str] = content_hash,
+                  hash_file: Callable[[Path], str] | None = None,
                   ) -> Callable[[Path], str]:
     """A hasher that reads a file only when its path, size and mtime are
     not in `cache` yet. A file that changes while it is read is hashed but
@@ -68,7 +93,7 @@ def cached_hasher(cache: _Cache,
         key = f"{p}|{st.st_size}|{st.st_mtime_ns}"
         digest = cache.get(key)
         if digest is None:
-            digest = hash_file(p)
+            digest = (hash_file or content_hash)(p)
             after = p.stat()
             if (after.st_size, after.st_mtime_ns) == (st.st_size, st.st_mtime_ns):
                 cache.put(key, digest)
@@ -77,51 +102,91 @@ def cached_hasher(cache: _Cache,
 
 
 def legacy_seen_hashes(checks: Sequence[Check], cwd: Path, seen: set[str],
-                       hasher: Callable[[Path], str]) -> set[str]:
+                       hasher: Callable[[Path], str],
+                       is_cloud_only: Callable[[Path], bool]) -> set[str]:
     """Hashes of new_file matches that are seen only by their legacy
     fingerprint, so they are recognised by content from now on (an
-    identical copy with a new mtime then counts as seen, too)."""
+    identical copy with a new mtime then counts as seen, too). Cloud-only
+    files are never opened: they stay legacy-seen."""
     found = set()
     for c in checks:
         if c.check != "new_file":
             continue
         for p in expand_glob(c.target, cwd):
             try:
-                if fingerprint(p) in seen:
+                if fingerprint(p) in seen and not is_cloud_only(p):
                     found.add(hasher(p))
             except OSError:
                 continue  # vanished or unreadable: stays legacy-seen
     return found - seen
 
 
-def input_periods(checks: Sequence[Check], new_hashes: Sequence[set[str]],
-                  cwd: Path, hasher: Callable[[Path], str]) -> list[str]:
-    """Sorted "YYYY-MM" months read by each new_file check's name_period
-    from the files that match it now and hold one of that check's new
-    inputs (`new_hashes` lines up with `checks`). Run after the steps, so
-    an input a step renamed is found under its new name."""
-    months = set()
-    for c, hashes in zip(checks, new_hashes):
-        if c.check != "new_file" or not c.name_period or not hashes:
+def _month_of(rx: re.Pattern, name: str) -> str | None:
+    m = rx.search(name)
+    if m is None:
+        return None
+    try:
+        year, month = int(m.group("y")), int(m.group("m"))
+    except (TypeError, ValueError):
+        return None  # an optional group that did not take part
+    if not (1 <= month <= 12 and 1000 <= year <= 9999):
+        return None
+    return f"{year:04d}-{month:02d}"
+
+
+def month_files(checks: Sequence[Check], results: Sequence[CheckResult],
+                cwd: Path, hasher: Callable[[Path], str],
+                is_cloud_only: Callable[[Path], bool]) -> MonthFiles:
+    """Find each new input of a name_period check (`results` line up with
+    `checks`) under a file name that carries a month, after the steps.
+
+    Only files whose name gives a month and whose size and mtime equal a
+    new input's are candidates (a rename keeps both), so old month files
+    are not read. A candidate that can be read must have the input's
+    hash; a cloud-only or unreadable one, or an input known only by its
+    legacy fingerprint, is matched by size and mtime.
+    """
+    periods: set[str] = set()
+    missing: list[str] = []
+    ids: set[str] = set()
+    for c, r in zip(checks, results):
+        if c.check != "new_file" or not c.name_period or not r.inputs:
             continue
         rx = re.compile(c.name_period)
+        by_sig: dict[tuple[int, int], list[InputFile]] = {}
+        for inp in r.inputs:
+            by_sig.setdefault((inp.size, inp.mtime_ns), []).append(inp)
+        found: set[str] = set()
         for p in expand_glob(c.target, cwd):
-            m = rx.search(p.name)
-            if m is None:
+            month = _month_of(rx, p.name)
+            if month is None:
                 continue
             try:
-                year, month = int(m.group("y")), int(m.group("m"))
-            except (TypeError, ValueError):
-                continue  # an optional group that did not take part
-            if not (1 <= month <= 12 and 1000 <= year <= 9999):
-                continue
-            try:
-                if hasher(p) not in hashes:
-                    continue
+                st = p.stat()
             except OSError:
                 continue
-            months.add(f"{year:04d}-{month:02d}")
-    return sorted(months)
+            cands = by_sig.get((st.st_size, st.st_mtime_ns))
+            if not cands:
+                continue
+            digest = None
+            if not is_cloud_only(p):
+                try:
+                    digest = hasher(p)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    digest = None
+            matched = [i for i in cands if digest is None
+                       or not _HEX64.fullmatch(i.id) or i.id == digest]
+            if not matched:
+                continue
+            found.update(i.id for i in matched)
+            periods.add(month)
+            # The legacy fingerprint only when the content is unknown: it
+            # would also match a same-size overwrite within the same second.
+            ids.add(digest if digest is not None else _legacy(p.name, st))
+        missing += [i.name for i in r.inputs if i.id not in found]
+    return MonthFiles(sorted(periods), missing, ids)
 
 
 def expand_glob(target: str, cwd: Path) -> list[Path]:
@@ -151,25 +216,40 @@ def _resolve(target: str, cwd: Path) -> Path:
 
 
 def _new_inputs(target: str, cwd: Path, seen: set[str],
-                hasher: Callable[[Path], str]) -> tuple[list[str], list[str]]:
-    """(hashes of unseen contents, names of files that could not be read).
-    A file is seen when its hash or its legacy fingerprint is in `seen`;
-    the cheap fingerprint is tried first, so old inputs are not read. A
-    file vanishing between the glob and the read is skipped."""
-    new: list[str] = []
+                hasher: Callable[[Path], str],
+                is_cloud_only: Callable[[Path], bool],
+                ) -> tuple[list[InputFile], list[str]]:
+    """(unseen inputs, names of files that could not be read).
+
+    A file is seen when its legacy fingerprint (tried first, so old inputs
+    are not read) or its content hash is in `seen`. A cloud-only file is
+    never opened, and a file that cannot be read (a sharing violation)
+    is not dropped: both count by their legacy fingerprint. A file
+    vanishing between the glob and the read is skipped.
+    """
+    new: list[InputFile] = []
     unreadable: list[str] = []
     for p in expand_glob(target, cwd):
         try:
-            if fingerprint(p) in seen:
-                continue
-            digest = hasher(p)
+            st = p.stat()
         except FileNotFoundError:
             continue
         except OSError:
             unreadable.append(p.name)
             continue
-        if digest not in seen and digest not in new:
-            new.append(digest)
+        ident = _legacy(p.name, st)
+        if ident in seen:
+            continue
+        if not is_cloud_only(p):
+            try:
+                ident = hasher(p)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unreadable.append(p.name)  # stays new by its fingerprint
+        if ident in seen or any(i.id == ident for i in new):
+            continue
+        new.append(InputFile(p.name, st.st_size, st.st_mtime_ns, ident))
     return new, unreadable
 
 
@@ -177,15 +257,18 @@ def _eval_pre_one(c: Check, cwd: Path, seen: set[str],
                   is_cloud_only: Callable[[Path], bool],
                   http_get: Callable[[str, float], int | None],
                   hasher: Callable[[Path], str]) -> CheckResult:
-    def res(ok: bool, detail: str, fps: list[str] | None = None) -> CheckResult:
-        return CheckResult(c.check, c.target, c.kind, ok, detail, fps or [])
+    def res(ok: bool, detail: str) -> CheckResult:
+        return CheckResult(c.check, c.target, c.kind, ok, detail)
 
     if c.check == "new_file":
-        new, unreadable = _new_inputs(c.target, cwd, seen, hasher)
+        new, unreadable = _new_inputs(c.target, cwd, seen, hasher,
+                                      is_cloud_only)
         note = (f"; cannot read {len(unreadable)} file(s): "
                 f"{', '.join(unreadable)}" if unreadable else "")
         if new:
-            return res(True, f"{len(new)} new file(s){note}", new)
+            return CheckResult(c.check, c.target, c.kind, True,
+                               f"{len(new)} new file(s){note}",
+                               [i.id for i in new], new)
         return res(False, f"no new file for {c.target}{note}")
     if c.check == "files_local":
         matches = expand_glob(c.target, cwd)
@@ -214,7 +297,8 @@ def evaluate_pre(checks: Sequence[Check], cwd: Path, seen: set[str], *,
                  hasher: Callable[[Path], str] = content_hash,
                  ) -> list[CheckResult]:
     """Evaluate every precondition; never short-circuits. `hasher` gives a
-    file's content hash (pass a cached_hasher to avoid re-reading)."""
+    file's content hash (pass a cached_hasher to avoid re-reading);
+    `is_cloud_only` also keeps new_file from opening OneDrive placeholders."""
     return [_eval_pre_one(c, cwd, seen, is_cloud_only, http_get, hasher)
             for c in checks]
 
