@@ -180,7 +180,7 @@ class _Run:
 
         cmd = self.build(step, self.cfg.settings)
         self.proc = subprocess.Popen(
-            cmd, cwd=self.job.cwd, env=step_env(self.job, os.environ),
+            cmd, cwd=self.job.cwd, env=step_env(self.job, os.environ, self.cfg.settings),
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             **_popen_options())
         cancelled = False

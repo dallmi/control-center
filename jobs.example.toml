@@ -21,7 +21,7 @@ holidays   = []                   # optional, 'YYYY-MM-DD'; business days are Mo
 id       = 'cplan'
 name     = 'CPLAN daily'
 group    = 'cplan'                # jobs in one group never run at the same time
-cwd      = '{projects}\cplan'
+cwd      = '{projects}\cplan\postgres'
 period   = 'day'                  # day | month: one success per period is enough
 schedule = { days = 'business', times = ['07:30', '09:00', '11:00'] }
 vars     = { CPLAN_PYTHON = '{conda_python}' }
@@ -43,7 +43,7 @@ follow_up = 'Re-paste into Agent Builder only if instructions.md, description.tx
 [[job]]
 id       = 'geduld'
 name     = 'GEDULD monthly'
-cwd      = '{projects}\search'
+cwd      = '{projects}\SearchAnalytics'
 period   = 'month'
 schedule = { days = 'business', times = ['18:00'] }
 remind_from_day = 5               # reminder from the 5th if still not done
@@ -72,21 +72,23 @@ steps = [
   { name = 'Daily analytics', cmd = 'python UnifiedPipeline\scripts\3_daily_analytics_bulk.py' },
   { name = 'Combine output',  cmd = 'python UnifiedPipeline\scripts\4_combine_output.py' },
   { name = 'To parquet',      cmd = 'python UnifiedPipeline\scripts\5_to_parquet.py' },
-  { name = 'Build dashboard', cmd = 'python UnifiedPipeline\scripts\build_standalone.py' },
+  # If your pipeline has UnifiedPipeline\scripts\build_standalone.py, add:
+  # { name = 'Build dashboard', cmd = 'python UnifiedPipeline\scripts\build_standalone.py' },
+  # and check UnifiedPipeline\output\brightcove_dashboard_standalone.html in post.
 ]
 pre = [
   { check = 'exists',         path = 'secrets.json' },
   { check = 'http_reachable', url = 'https://cms.api.brightcove.com/v1/accounts' },
 ]
 post = [
-  { check = 'modified', path = 'UnifiedPipeline\output\brightcove_dashboard_standalone.html' },
+  { check = 'modified', glob = 'UnifiedPipeline\output\parquet\facts\*.parquet' },
 ]
 
 [[job]]
 id       = 'cplan_stop'
 name     = 'CPLAN stop servers'
 group    = 'cplan'
-cwd      = '{projects}\cplan'
+cwd      = '{projects}\cplan\postgres'
 period   = 'day'
 schedule = 'manual'
 steps = [

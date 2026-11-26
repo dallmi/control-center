@@ -101,9 +101,14 @@ def main():
         act = act if act.exists() else None
     print()
     print("Settings")
-    print(" ", mark(act is not None), "conda activate  ",
-          act if act is not None else str(Path(s.conda_root) / "condabin" / "conda.bat")
-          + "  (also looked for Scripts\\activate.bat, Library\\bin\\conda.bat)")
+    if act is not None:
+        print(" ", mark(True), "conda activate  ", act)
+    elif Path(s.conda_python).exists():
+        print(" ", mark(True), "conda activate  ",
+              "no activation script - the env is activated via PATH (fine)")
+    else:
+        print(" ", mark(False), "conda activate  ",
+              "no activation script and no env python - check conda_root/conda_env")
     print(" ", mark(Path(s.conda_python).exists()), "conda python    ", s.conda_python)
     print(" ", mark(bool(s.onedrive) and Path(s.onedrive).exists()), "OneDrive        ", s.onedrive or "(not set)")
     for job in cfg.jobs:

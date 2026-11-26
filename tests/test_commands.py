@@ -32,14 +32,27 @@ def test_other_unchanged():
     assert inner_command(Step("x", "dir /b")) == "dir /b"
 
 
-def test_build_command_exact():
+def _condabin_exists(monkeypatch):
+    import control_center.commands as commands
+    monkeypatch.setattr(commands, "activation_script",
+                        lambda s: s.conda_root / "condabin" / "conda.bat")
+
+
+def test_build_command_exact(monkeypatch):
+    _condabin_exists(monkeypatch)
     settings = make_settings("C:\\A\\Anaconda")
     bat = str(settings.conda_root / "condabin" / "conda.bat")
     assert build_command(Step("x", "s.py"), settings) == (
         f'cmd /c "call {bat} activate Analytics && python s.py"')
 
 
-def test_spaces_are_quoted():
+def test_no_activation_script_runs_command_as_is():
+    settings = make_settings("D:\\nowhere\\Anaconda")
+    assert build_command(Step("x", "s.py"), settings) == 'cmd /c "python s.py"'
+
+
+def test_spaces_are_quoted(monkeypatch):
+    _condabin_exists(monkeypatch)
     settings = make_settings("D:\\Tools\\A B (x)\\Anaconda")
     bat = str(settings.conda_root / "condabin" / "conda.bat")
     out = build_command(Step("x", '"my dir\\run.ps1" -X'), settings)
@@ -93,3 +106,30 @@ def test_activation_falls_back_to_library_conda(tmp_path):
     bat = str(s.conda_root / "Library" / "bin" / "conda.bat")
     assert build_command(Step("x", "s.py"), s) == (
         f'cmd /c "call {quote(bat)} activate Analytics && python s.py"')
+
+
+def test_step_env_path_activation_without_script(tmp_path):
+    import os
+    s = _settings_with(tmp_path)  # no activation script at all
+    py = s.conda_python
+    py.parent.mkdir(parents=True)
+    py.write_text("")
+    job = Job(id="j", name="J", cwd=Path("."), period="day",
+              schedule=Schedule(kind="manual"), steps=(), pre=(), post=(),
+              vars={}, group=None, follow_up="", remind_from_day=None)
+    env = step_env(job, {"Path": "orig"}, s)
+    parts = env["Path"].split(os.pathsep)
+    assert parts[0] == str(py.parent)
+    assert str(py.parent / "Library" / "bin") in parts
+    assert parts[-1] == "orig"
+    assert env["CONDA_PREFIX"] == str(py.parent)
+    assert env["CONDA_DEFAULT_ENV"] == "Analytics"
+
+
+def test_step_env_unchanged_when_script_exists(tmp_path):
+    s = _settings_with(tmp_path, "Scripts/activate.bat")
+    job = Job(id="j", name="J", cwd=Path("."), period="day",
+              schedule=Schedule(kind="manual"), steps=(), pre=(), post=(),
+              vars={}, group=None, follow_up="", remind_from_day=None)
+    env = step_env(job, {"PATH": "orig"}, s)
+    assert env["PATH"] == "orig" and "CONDA_PREFIX" not in env

@@ -1,6 +1,7 @@
 """Build the Windows command line for one job step."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Mapping
 
@@ -56,27 +57,56 @@ def activation_script(settings: Settings) -> Path | None:
     return None
 
 
-def activation_command(settings: Settings) -> str:
-    """cmd.exe command that activates the configured environment."""
+def activation_command(settings: Settings) -> str | None:
+    """cmd.exe command that activates the configured environment, or None
+    when the installation has no activation script (see path_activation)."""
     script = activation_script(settings)
-    if script is not None and script.name.lower() == "activate.bat":
+    if script is None:
+        return None
+    if script.name.lower() == "activate.bat":
         env_dir = str(settings.conda_python.parent)
         return f"call {quote(str(script))} {quote(env_dir)}"
-    # conda.bat (condabin or Library\bin); when nothing exists, keep the
-    # condabin path so the failure names the expected location.
-    bat = script if script is not None else settings.conda_root / "condabin" / "conda.bat"
-    return f"call {quote(str(bat))} activate {settings.conda_env}"
+    return f"call {quote(str(script))} activate {settings.conda_env}"
 
 
 def build_command(step: Step, settings: Settings) -> str:
-    """Full cmd.exe command line: activate the conda env, then run the step."""
-    payload = f"{activation_command(settings)} && {inner_command(step)}"
+    """Full cmd.exe command line: activate the conda env, then run the step.
+
+    Without an activation script the environment is activated through the
+    process environment instead (step_env), so the command runs as is."""
+    activate = activation_command(settings)
+    inner = inner_command(step)
+    payload = f"{activate} && {inner}" if activate else inner
     return f'cmd /c "{payload}"'
 
 
-def step_env(job: Job, base: Mapping[str, str]) -> dict[str, str]:
-    """Environment for a step process."""
+def path_activation(settings: Settings) -> list[str]:
+    """The folders `conda activate` puts in front of PATH on Windows."""
+    env_dir = settings.conda_python.parent
+    return [str(env_dir),
+            str(env_dir / "Library" / "mingw-w64" / "bin"),
+            str(env_dir / "Library" / "usr" / "bin"),
+            str(env_dir / "Library" / "bin"),
+            str(env_dir / "Scripts"),
+            str(env_dir / "bin")]
+
+
+def step_env(job: Job, base: Mapping[str, str],
+             settings: Settings | None = None) -> dict[str, str]:
+    """Environment for a step process.
+
+    When the conda installation has no activation script but the
+    environment's python exists (environments stored apart from the conda
+    install), activate it the way conda does: env folders first on PATH,
+    CONDA_PREFIX and CONDA_DEFAULT_ENV set."""
     env = dict(base)
+    if (settings is not None and activation_script(settings) is None
+            and settings.conda_python.exists()):
+        key = next((k for k in env if k.upper() == "PATH"), "PATH")
+        prefix = os.pathsep.join(path_activation(settings))
+        env[key] = prefix + (os.pathsep + env[key] if env.get(key) else "")
+        env["CONDA_PREFIX"] = str(settings.conda_python.parent)
+        env["CONDA_DEFAULT_ENV"] = settings.conda_env
     env.update(job.vars)
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
