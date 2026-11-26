@@ -232,3 +232,42 @@ def test_without_name_period_month_rule_is_unchanged():
     assert due_state(j, runs, at("2026-12-06", "10:00"), HOLS).state == "done"
     s = due_state(j, [], at("2026-12-04", "10:00"), HOLS)
     assert s == DueState("due", "")
+
+
+# ------------------------------------------------ last run vs. last check
+
+def _listing(tmp_path, outcomes):
+    store = StateStore(tmp_path / "state", "m", lambda pid: True)
+    for outcome, started in outcomes:
+        r = store.new_run("a", "scheduled", ["s"], 1, started)
+        r.outcome = outcome
+        store.save(r)
+    cfg = Config(tmp_path / "jobs.toml",
+                 Settings("", Path("."), "e", Path("."), "08:30", 8790, HOLS, ""),
+                 (job(id="a"),))
+    (st,) = job_statuses(cfg, store, FakePlatform(), at(MON, "12:00"))
+    return st
+
+
+def test_last_skips_later_no_new_data(tmp_path):
+    st = _listing(tmp_path, [("succeeded", at(MON, "07:30")),
+                             ("no_new_data", at(MON, "09:00")),
+                             ("no_new_data", at(MON, "11:00"))])
+    assert st.last.outcome == "succeeded"
+    assert st.last.started == at(MON, "07:30")
+    d = st.to_dict()
+    assert d["last"]["outcome"] == "succeeded"
+    assert d["last_check"] == "2026-11-30T11:00:00"
+
+
+def test_last_is_no_new_data_when_nothing_else(tmp_path):
+    st = _listing(tmp_path, [("no_new_data", at(MON, "07:30"))])
+    assert st.last.outcome == "no_new_data"
+    assert st.to_dict()["last_check"] == "2026-11-30T07:30:00"
+
+
+def test_last_check_none_without_no_new_data(tmp_path):
+    st = _listing(tmp_path, [("failed", at(MON, "07:30"))])
+    assert st.last.outcome == "failed"
+    assert st.to_dict()["last_check"] is None
+    assert _listing(tmp_path / "x", []).to_dict()["last_check"] is None

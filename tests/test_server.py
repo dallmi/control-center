@@ -346,3 +346,28 @@ def test_schedule_puts_are_serialised(env, monkeypatch):
         t.join()
     assert results == [200, 200, 200]
     assert active["max"] == 1
+
+
+def _put_run(store, outcome, started):
+    r = store.new_run("alpha", "scheduled", ["s"], 1, started)
+    r.outcome = outcome
+    store.save(r)
+
+
+def test_jobs_listing_last_hides_later_no_new_data(env):
+    client, _, store, _ = env
+    _put_run(store, "succeeded", NOW.replace(hour=7, minute=30))
+    _put_run(store, "no_new_data", NOW.replace(hour=9, minute=0))
+    status, data = client.json("GET", "/api/jobs")
+    (job,) = data["jobs"]
+    assert job["last"]["outcome"] == "succeeded"
+    assert job["last_check"] == "2026-11-30T09:00:00"
+
+
+def test_jobs_listing_only_no_new_data(env):
+    client, _, store, _ = env
+    _put_run(store, "no_new_data", NOW.replace(hour=9, minute=0))
+    status, data = client.json("GET", "/api/jobs")
+    (job,) = data["jobs"]
+    assert job["last"]["outcome"] == "no_new_data"
+    assert job["last_check"] == "2026-11-30T09:00:00"

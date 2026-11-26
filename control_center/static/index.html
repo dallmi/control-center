@@ -27,6 +27,7 @@ section { margin-bottom: var(--sp-5); }
 #jobs tbody tr.job:hover td, #jobs tbody tr.job:hover + tr.sub td { background: var(--surface); }
 #jobs tbody tr.selected td, #jobs tbody tr.selected + tr.sub td { background: var(--surface-alt); }
 #jobs tbody tr.has-sub td { border-bottom: none; }
+#jobs .last-check { font-size: 0.75rem; }
 #jobs tbody tr.sub td { padding-top: 0; color: var(--grey-5); font-size: 0.75rem; padding-left: 1.75rem; }
 #jobs td.action { text-align: right; width: 1%; white-space: nowrap; }
 .job-name { color: var(--black); }
@@ -363,6 +364,17 @@ section { margin-bottom: var(--sp-5); }
       ? "No jobs to show until jobs.toml is fixed." : "No jobs configured in jobs.toml.";
   }
 
+  // "checked 11:00 - no new data" when an empty attempt came after `last`.
+  function lastCheckLine(job) {
+    var checked = parseTime(job.last_check);
+    if (!checked || job.running) { return null; }
+    var last = job.last ? parseTime(job.last.started) : null;
+    if (last && checked <= last) { return null; }
+    var ref = state.now || new Date();
+    var at = dayNumber(checked) === dayNumber(ref) ? clock(checked) : when(checked, true);
+    return el("div", { className: "ds-muted last-check", text: "checked " + at + " - no new data" });
+  }
+
   function renderJobRow(body, job) {
     var unmet = job.unmet || [];
     var blocking = unmet.filter(function (u) { return u.kind !== "input"; });
@@ -396,7 +408,7 @@ section { margin-bottom: var(--sp-5); }
     }, [
       el("td", {}, [el("span", { className: "job-name", text: job.name })]),
       el("td", { className: "nowrap", text: job.schedule }),
-      el("td", { className: "nowrap", text: lastCell }),
+      el("td", { className: "nowrap" }, [lastCell, lastCheckLine(job)]),
       el("td", {}, [outcome]),
       el("td", {}, [stateNode(job)]),
       el("td", { className: "action" }, [runBtn])
@@ -445,7 +457,7 @@ section { margin-bottom: var(--sp-5); }
 
   function historyKey(job) {
     return [job.running ? job.running.run_id : "", job.last ? job.last.run_id : "",
-            job.last ? job.last.outcome : ""].join("|");
+            job.last ? job.last.outcome : "", job.last_check || ""].join("|");
   }
 
   async function loadDetail() {

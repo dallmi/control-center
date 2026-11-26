@@ -27,3 +27,9 @@ def test_vendored_css_defines_tokens_and_table():
     css = CSS.read_text(encoding="ascii")
     assert "--grey-1" in css
     assert ".ds-table" in css
+
+
+def test_page_shows_last_check_line():
+    html = PAGE.read_text(encoding="ascii")
+    assert "job.last_check" in html
+    assert "no new data" in html

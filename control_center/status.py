@@ -136,6 +136,8 @@ class JobStatus:
     follow_up: str = ""
     period: str = "day"
     schedule_raw: Schedule = field(default_factory=lambda: Schedule("manual"))
+    # Start of the newest no_new_data attempt, shown under `last` when newer.
+    last_check: datetime | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -156,6 +158,8 @@ class JobStatus:
                 "n": self.schedule_raw.n,
                 "times": list(self.schedule_raw.times),
             },
+            "last_check": (self.last_check.isoformat(timespec="seconds")
+                           if self.last_check else None),
         }
 
 
@@ -180,6 +184,15 @@ def _unmet_now(job: Job, store: StateStore, platform: Platform,
     return [r for r in results if not r.ok]
 
 
+def _last(runs: list[RunRecord]) -> RunRecord | None:
+    """Newest finished run that did something; a no_new_data attempt only
+    when there is nothing else, so later empty attempts never hide a
+    morning success or failure."""
+    finished = [r for r in runs if r.outcome != "running"]
+    return next((r for r in finished if r.outcome != "no_new_data"),
+                finished[0] if finished else None)
+
+
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
                  now: datetime) -> list[JobStatus]:
     out = []
@@ -191,12 +204,14 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             name=job.name,
             schedule=schedule_text(job.schedule),
             due=due_state(job, runs, now, cfg.settings.holidays),
-            last=next((r for r in runs if r.outcome != "running"), None),
+            last=_last(runs),
             running=next((r for r in runs if r.outcome == "running"), None),
             next_attempt=next_attempt(job.schedule, now, cfg.settings.holidays),
             unmet=_unmet_now(job, store, platform, hasher),
             follow_up=job.follow_up,
             period=job.period,
             schedule_raw=job.schedule,
+            last_check=next((r.started for r in runs
+                             if r.outcome == "no_new_data"), None),
         ))
     return out

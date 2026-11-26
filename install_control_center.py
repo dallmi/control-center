@@ -3128,6 +3128,7 @@ section { margin-bottom: var(--sp-5); }
 #jobs tbody tr.job:hover td, #jobs tbody tr.job:hover + tr.sub td { background: var(--surface); }
 #jobs tbody tr.selected td, #jobs tbody tr.selected + tr.sub td { background: var(--surface-alt); }
 #jobs tbody tr.has-sub td { border-bottom: none; }
+#jobs .last-check { font-size: 0.75rem; }
 #jobs tbody tr.sub td { padding-top: 0; color: var(--grey-5); font-size: 0.75rem; padding-left: 1.75rem; }
 #jobs td.action { text-align: right; width: 1%; white-space: nowrap; }
 .job-name { color: var(--black); }
@@ -3464,6 +3465,17 @@ section { margin-bottom: var(--sp-5); }
       ? "No jobs to show until jobs.toml is fixed." : "No jobs configured in jobs.toml.";
   }
 
+  // "checked 11:00 - no new data" when an empty attempt came after `last`.
+  function lastCheckLine(job) {
+    var checked = parseTime(job.last_check);
+    if (!checked || job.running) { return null; }
+    var last = job.last ? parseTime(job.last.started) : null;
+    if (last && checked <= last) { return null; }
+    var ref = state.now || new Date();
+    var at = dayNumber(checked) === dayNumber(ref) ? clock(checked) : when(checked, true);
+    return el("div", { className: "ds-muted last-check", text: "checked " + at + " - no new data" });
+  }
+
   function renderJobRow(body, job) {
     var unmet = job.unmet || [];
     var blocking = unmet.filter(function (u) { return u.kind !== "input"; });
@@ -3497,7 +3509,7 @@ section { margin-bottom: var(--sp-5); }
     }, [
       el("td", {}, [el("span", { className: "job-name", text: job.name })]),
       el("td", { className: "nowrap", text: job.schedule }),
-      el("td", { className: "nowrap", text: lastCell }),
+      el("td", { className: "nowrap" }, [lastCell, lastCheckLine(job)]),
       el("td", {}, [outcome]),
       el("td", {}, [stateNode(job)]),
       el("td", { className: "action" }, [runBtn])
@@ -3546,7 +3558,7 @@ section { margin-bottom: var(--sp-5); }
 
   function historyKey(job) {
     return [job.running ? job.running.run_id : "", job.last ? job.last.run_id : "",
-            job.last ? job.last.outcome : ""].join("|");
+            job.last ? job.last.outcome : "", job.last_check || ""].join("|");
   }
 
   async function loadDetail() {
@@ -3964,6 +3976,8 @@ class JobStatus:
     follow_up: str = ""
     period: str = "day"
     schedule_raw: Schedule = field(default_factory=lambda: Schedule("manual"))
+    # Start of the newest no_new_data attempt, shown under `last` when newer.
+    last_check: datetime | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -3984,6 +3998,8 @@ class JobStatus:
                 "n": self.schedule_raw.n,
                 "times": list(self.schedule_raw.times),
             },
+            "last_check": (self.last_check.isoformat(timespec="seconds")
+                           if self.last_check else None),
         }
 
 
@@ -4008,6 +4024,15 @@ def _unmet_now(job: Job, store: StateStore, platform: Platform,
     return [r for r in results if not r.ok]
 
 
+def _last(runs: list[RunRecord]) -> RunRecord | None:
+    """Newest finished run that did something; a no_new_data attempt only
+    when there is nothing else, so later empty attempts never hide a
+    morning success or failure."""
+    finished = [r for r in runs if r.outcome != "running"]
+    return next((r for r in finished if r.outcome != "no_new_data"),
+                finished[0] if finished else None)
+
+
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
                  now: datetime) -> list[JobStatus]:
     out = []
@@ -4019,13 +4044,15 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             name=job.name,
             schedule=schedule_text(job.schedule),
             due=due_state(job, runs, now, cfg.settings.holidays),
-            last=next((r for r in runs if r.outcome != "running"), None),
+            last=_last(runs),
             running=next((r for r in runs if r.outcome == "running"), None),
             next_attempt=next_attempt(job.schedule, now, cfg.settings.holidays),
             unmet=_unmet_now(job, store, platform, hasher),
             follow_up=job.follow_up,
             period=job.period,
             schedule_raw=job.schedule,
+            last_check=next((r.started for r in runs
+                             if r.outcome == "no_new_data"), None),
         ))
     return out
 '''
