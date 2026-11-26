@@ -40,7 +40,8 @@ class FakePlatform:
         self.notifications.append((title, body))
 
     def list_tasks(self, prefix: str) -> list[str]:
-        return sorted(n for n in self.tasks if n.startswith(prefix))
+        return sorted(n for n in self.tasks
+                      if n.lower().startswith(prefix.lower()))
 
     def register_task(self, spec: TaskSpec) -> None:
         self.tasks[spec.name] = spec

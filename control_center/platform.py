@@ -7,6 +7,8 @@ import os
 import signal
 import socket
 import subprocess
+import tempfile
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Protocol
@@ -59,14 +61,15 @@ WEEKDAYS = "Monday,Tuesday,Wednesday,Thursday,Friday"
 
 
 def ps_quote(text: str) -> str:
-    """Single-quoted PowerShell literal; quotes doubled, non-ASCII escaped."""
+    """Single-quoted PowerShell literal; quotes doubled, control and
+    non-ASCII characters escaped as [char] codes (one line, ASCII)."""
     out = []
     for ch in str(text):
         if ch == "'":
             out.append("''")
-        elif ord(ch) < 128:
+        elif 0x20 <= ord(ch) < 128:
             out.append(ch)
-        else:
+        else:  # control characters and non-ASCII
             for unit in _utf16_units(ch):
                 out.append("' + [char]0x%04X + '" % unit)
     literal = "'" + "".join(out) + "'"
@@ -80,40 +83,55 @@ def _utf16_units(ch: str) -> list[int]:
 
 
 def register_script(spec: TaskSpec) -> str:
-    """PowerShell that (re)registers one task for the current user."""
-    lines = ["$ErrorActionPreference = 'Continue'"]
+    """PowerShell that (re)registers one task for the current user.
+
+    Any failure prints the error and exits 1; success exits 0.
+    """
+    body = []
     names = []
     for i, trig in enumerate(spec.triggers):
         var = f"$t{i}"
         names.append(var)
         if trig.kind == "daily":
-            lines.append(f"{var} = New-ScheduledTaskTrigger -Daily "
-                         f"-At {trig.time}")
+            body.append(f"{var} = New-ScheduledTaskTrigger -Daily "
+                        f"-At {trig.time} -ErrorAction Stop")
         elif trig.kind == "weekdays":
-            lines.append(f"{var} = New-ScheduledTaskTrigger -Weekly "
-                         f"-DaysOfWeek {WEEKDAYS} -At {trig.time}")
+            body.append(f"{var} = New-ScheduledTaskTrigger -Weekly "
+                        f"-DaysOfWeek {WEEKDAYS} -At {trig.time} "
+                        f"-ErrorAction Stop")
         elif trig.kind == "logon":
-            lines.append(f"{var} = New-ScheduledTaskTrigger -AtLogOn")
+            body.append(f'{var} = New-ScheduledTaskTrigger -AtLogOn -User '
+                        f'"$env:USERDOMAIN\\$env:USERNAME" '
+                        f'-ErrorAction Stop')
         else:
             raise ValueError(f"unknown trigger kind '{trig.kind}'")
-    lines.append(
+    body.append(
         f"$action = New-ScheduledTaskAction -Execute {ps_quote(spec.execute)}"
         f" -Argument {ps_quote(spec.arguments)}"
-        f" -WorkingDirectory {ps_quote(spec.workdir)}")
-    lines.append(
+        f" -WorkingDirectory {ps_quote(spec.workdir)} -ErrorAction Stop")
+    body.append(
         "$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable "
         "-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
         "-MultipleInstances IgnoreNew "
-        "-ExecutionTimeLimit (New-TimeSpan -Hours 6)")
-    lines.append(
+        "-ExecutionTimeLimit (New-TimeSpan -Hours 6) -ErrorAction Stop")
+    body.append(
         '$principal = New-ScheduledTaskPrincipal '
         '-UserId "$env:USERDOMAIN\\$env:USERNAME" '
-        '-LogonType Interactive -RunLevel Limited')
+        '-LogonType Interactive -RunLevel Limited -ErrorAction Stop')
     trig_arg = f" -Trigger @({', '.join(names)})" if names else ""
-    lines.append(
+    body.append(
         f"Register-ScheduledTask -TaskName {ps_quote(spec.name)} "
         f"-Action $action{trig_arg} -Settings $settings "
         f"-Principal $principal -Force -ErrorAction Stop | Out-Null")
+    return _guarded(body)
+
+
+def _guarded(body: list[str]) -> str:
+    """Wrap statements so any error prints and exits 1; success exits 0."""
+    lines = ["$ErrorActionPreference = 'Continue'", "try {"]
+    lines += ["    " + ln for ln in body]
+    lines += ["} catch {", "    Write-Output ($_ | Out-String)",
+              "    exit 1", "}", "exit 0"]
     return "\n".join(lines) + "\n"
 
 
@@ -152,8 +170,7 @@ def toast_script(title: str, body: str) -> str:
 def shortcut_script(path: str, target: str, arguments: str,
                     workdir: str) -> str:
     """PowerShell that writes a .lnk into the user's Startup folder."""
-    return "\n".join([
-        "$ErrorActionPreference = 'Continue'",
+    return _guarded([
         f"$name = {ps_quote(path)}",
         "if (-not $name.EndsWith('.lnk')) { $name = $name + '.lnk' }",
         "$startup = [Environment]::GetFolderPath('Startup')",
@@ -164,8 +181,30 @@ def shortcut_script(path: str, target: str, arguments: str,
         f"$sc.Arguments = {ps_quote(arguments)}",
         f"$sc.WorkingDirectory = {ps_quote(workdir)}",
         "$sc.Save()",
-        "if (-not (Test-Path -LiteralPath $link)) { exit 1 }",
-    ]) + "\n"
+        "if (-not (Test-Path -LiteralPath $link)) "
+        "{ throw 'shortcut was not created' }",
+    ])
+
+
+def parse_task_names(stdout: str, prefix: str) -> list[str]:
+    """Task names from `schtasks /Query /FO CSV /NH` output, filtered by
+    prefix (case-insensitive), leading backslash stripped, no duplicates."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for line in (stdout or "").splitlines():
+        if not line.startswith('"'):
+            continue
+        try:
+            first = next(csv.reader([line]))[0]
+        except (StopIteration, csv.Error, IndexError):
+            continue
+        name = first.lstrip("\\")
+        if name == "TaskName" or not name.lower().startswith(prefix.lower()):
+            continue
+        if name.lower() not in seen:
+            seen.add(name.lower())
+            names.append(name)
+    return names
 
 
 # ------------------------------------------------------------------ Windows
@@ -186,20 +225,33 @@ class WindowsPlatform:
             flags |= getattr(subprocess, n, 0)
         return flags
 
-    def _run(self, argv: list[str], stdin: str | None = None
+    def _run(self, argv: list[str], timeout: float | None = None
              ) -> subprocess.CompletedProcess:
         return subprocess.run(
-            argv, input=stdin, capture_output=True, text=True,
-            encoding="utf-8", errors="replace",
+            argv, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=timeout,
             creationflags=self._flags("CREATE_NO_WINDOW"))
 
-    def _powershell(self, script: str) -> subprocess.CompletedProcess:
-        return self._run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-             "-Command", "-"], stdin=script)
+    def _run_ps(self, script: str) -> subprocess.CompletedProcess:
+        """Run a script from a temp .ps1 file (no stdin console mode)."""
+        path = Path(tempfile.gettempdir()) / f"cc-{uuid.uuid4().hex}.ps1"
+        try:
+            path.write_text(script, encoding="utf-8-sig", newline="\r\n")
+            return self._run(
+                ["powershell", "-NoProfile", "-NonInteractive",
+                 "-ExecutionPolicy", "Bypass", "-File", str(path)],
+                timeout=60)
+        finally:
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
-    def _powershell_checked(self, script: str, what: str) -> None:
-        r = self._powershell(script)
+    def _ps_checked(self, script: str, what: str) -> None:
+        try:
+            r = self._run_ps(script)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{what} failed: timed out after 60 s")
         if r.returncode != 0:
             raise RuntimeError(
                 f"{what} failed (exit {r.returncode}): "
@@ -207,30 +259,17 @@ class WindowsPlatform:
 
     def notify(self, title: str, body: str) -> None:
         try:
-            self._powershell(toast_script(title, body))
+            self._run_ps(toast_script(title, body))
         except Exception as e:  # a notification must never break a run
             print(f"notify failed: {e}")
 
     def list_tasks(self, prefix: str) -> list[str]:
         r = self._run(["schtasks", "/Query", "/FO", "CSV", "/NH"])
-        names: list[str] = []
-        for line in (r.stdout or "").splitlines():
-            if not line.startswith('"'):
-                continue
-            try:
-                first = next(csv.reader([line]))[0]
-            except (StopIteration, csv.Error, IndexError):
-                continue
-            name = first.lstrip("\\")
-            if name == "TaskName" or not name.startswith(prefix):
-                continue
-            if name not in names:
-                names.append(name)
-        return names
+        return parse_task_names(r.stdout, prefix)
 
     def register_task(self, spec: TaskSpec) -> None:
-        self._powershell_checked(register_script(spec),
-                                 f"registering task {spec.name}")
+        self._ps_checked(register_script(spec),
+                         f"registering task {spec.name}")
 
     def delete_task(self, name: str) -> None:
         r = self._run(["schtasks", "/Delete", "/TN", name, "/F"])
@@ -242,30 +281,47 @@ class WindowsPlatform:
     def kill_tree(self, pid: int) -> None:
         self._run(["taskkill", "/T", "/F", "/PID", str(int(pid))])
 
+    @staticmethod
+    def _kernel32():
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL,
+                                  wintypes.DWORD]
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.GetExitCodeProcess.argtypes = [wintypes.HANDLE,
+                                         ctypes.POINTER(wintypes.DWORD)]
+        k.GetExitCodeProcess.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+        k.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+        k.GetFileAttributesW.restype = wintypes.DWORD
+        return k
+
     def pid_alive(self, pid: int) -> bool:
         import ctypes
-        kernel32 = ctypes.windll.kernel32
-        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        from ctypes import wintypes
+        k = self._kernel32()
+        handle = k.OpenProcess(0x1000, False, int(pid))
         if not handle:
-            return kernel32.GetLastError() == 5  # access denied: exists
+            return ctypes.get_last_error() == 5  # access denied: exists
         try:
-            code = ctypes.c_ulong()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            code = wintypes.DWORD()
+            if not k.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return False
             return code.value == self._STILL_ACTIVE
         finally:
-            kernel32.CloseHandle(handle)
+            k.CloseHandle(handle)
 
     def is_cloud_only(self, path: Path) -> bool:
-        import ctypes
-        attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
-        if attrs in (0xFFFFFFFF, -1):
+        attrs = self._kernel32().GetFileAttributesW(str(path))
+        if attrs == 0xFFFFFFFF:
             return False
         return bool(attrs & self._CLOUD_ATTRS)
 
     def create_startup_shortcut(self, name: str, target: str, arguments: str,
                                 workdir: str) -> None:
-        self._powershell_checked(
+        self._ps_checked(
             shortcut_script(name, target, arguments, workdir),
             f"creating startup shortcut {name}")
 

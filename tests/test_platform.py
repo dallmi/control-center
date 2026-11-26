@@ -1,7 +1,9 @@
 import json
+import subprocess
+from pathlib import Path
 
 from control_center.platform import (
-    PosixPlatform, TaskSpec, TaskTrigger, current_platform, register_script,
+    PosixPlatform, TaskSpec, WindowsPlatform, parse_task_names, ps_quote, TaskTrigger, current_platform, register_script,
     shortcut_script, toast_script,
 )
 
@@ -100,3 +102,83 @@ def test_current_platform_is_posix_here(tmp_path):
     import os
     if os.name != "nt":
         assert isinstance(current_platform(tmp_path), PosixPlatform)
+
+
+def test_register_script_fails_loudly():
+    s = register_script(_spec(triggers=[TaskTrigger("daily", "08:00"),
+                                        TaskTrigger("logon", "")]))
+    assert "exit 1" in s and s.rstrip().endswith("exit 0")
+    assert "} catch {" in s
+    for line in s.splitlines():
+        if "New-ScheduledTask" in line or "Register-ScheduledTask" in line:
+            assert "-ErrorAction Stop" in line, line
+    assert '-AtLogOn -User "$env:USERDOMAIN\\$env:USERNAME"' in s
+
+
+def test_shortcut_script_fails_loudly():
+    s = shortcut_script("n", "t", "a", "w")
+    assert "exit 1" in s and "throw" in s
+
+
+def test_ps_quote_has_no_raw_control_chars():
+    q = ps_quote("a\nb\r\tc")
+    assert "\n" not in q and "\r" not in q and "\t" not in q
+    assert "[char]0x000A" in q and "[char]0x000D" in q
+
+
+def test_parse_task_names():
+    out = "\n".join([
+        '"\\CC-a","N/A","Ready"',
+        '"\\cc-b","N/A","Ready"',
+        '"\\CC-A","N/A","Ready"',
+        '"\\Microsoft\\Windows\\X","N/A","Ready"',
+        '"\\Other","N/A","Ready"',
+        'INFO: There are no scheduled tasks presently available.',
+        '"TaskName","Next Run Time","Status"',
+        '',
+    ])
+    assert parse_task_names(out, "CC-") == ["CC-a", "cc-b"]
+    assert parse_task_names("", "CC-") == []
+
+
+def test_windows_runs_script_from_file(monkeypatch):
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen["argv"] = argv
+        seen["kw"] = kw
+        path = Path(argv[argv.index("-File") + 1])
+        seen["path"] = path
+        seen["text"] = path.read_bytes()
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    WindowsPlatform().register_task(_spec())
+    argv = seen["argv"]
+    assert "-File" in argv and "-Command" not in argv
+    assert "-NonInteractive" in argv
+    assert seen["path"].suffix == ".ps1"
+    assert seen["text"].startswith(b"\xef\xbb\xbf")
+    assert seen["kw"]["timeout"] == 60
+    assert not seen["path"].exists()
+
+
+def test_windows_register_failure_raises(monkeypatch):
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "boom", ""))
+    try:
+        WindowsPlatform().register_task(_spec())
+    except RuntimeError as e:
+        assert "boom" in str(e)
+    else:
+        raise AssertionError("expected RuntimeError")
+
+
+def test_windows_notify_never_raises(monkeypatch, capsys):
+    def boom(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 60)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    WindowsPlatform().notify("t", "b")
+    assert "notify failed" in capsys.readouterr().out

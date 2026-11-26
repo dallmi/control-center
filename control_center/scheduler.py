@@ -51,14 +51,15 @@ def sync_schedules(cfg: Config, platform: Platform, python_exe: Path,
                    app_dir: Path) -> SyncResult:
     """Register every desired task; delete CC-* tasks that are not desired."""
     desired = desired_tasks(cfg, python_exe, app_dir)
-    wanted = {s.name for s in desired}
+    wanted = {s.name.lower() for s in desired}
     registered = []
     for spec in desired:
         platform.register_task(spec)
         registered.append(spec.name)
     removed = []
     for name in platform.list_tasks(TASK_PREFIX):
-        if name.startswith(TASK_PREFIX) and name not in wanted:
+        if (name.lower().startswith(TASK_PREFIX.lower())
+                and name.lower() not in wanted):
             platform.delete_task(name)
             removed.append(name)
     return SyncResult(registered, removed)

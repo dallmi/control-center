@@ -51,3 +51,11 @@ def test_task_python_prefers_pythonw(tmp_path):
     assert task_python(py) == py
     (tmp_path / "pythonw.exe").write_text("")
     assert task_python(py) == tmp_path / "pythonw.exe"
+
+
+def test_sync_matches_task_names_case_insensitively():
+    fake = FakePlatform()
+    fake.tasks["cc-cplan"] = TaskSpec("cc-cplan", "e", "a", "w", ())
+    res = sync_schedules(_cfg(), fake, PY, APP)
+    assert "cc-cplan" not in res.removed
+    assert "cc-cplan" in fake.tasks
