@@ -1,10 +1,14 @@
-"""Command line: python -m control_center serve|run|remind|sync-schedules|init."""
+"""Command line: python -m control_center serve|run|remind|sync-schedules|init.
+
+Without a command it serves (a double-clicked control-center.cmd opens the UI).
+"""
 from __future__ import annotations
 
 import argparse
 import os
 import shutil
 import sys
+import traceback
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -53,6 +57,28 @@ def _scheduling_error(platform: Platform, err: Exception) -> None:
     platform.notify("Control Center: scheduling error", str(err))
 
 
+def _crashed(platform: Platform, state_root: Path, what: str,
+             err: Exception) -> int:
+    """Report an unexpected error of a run or the reminder. Under pythonw
+    nobody sees a console, so: a notification plus a traceback appended to
+    state/cli-errors.log. Never raises."""
+    text = "".join(traceback.format_exception(err))
+    print(text)  # a no-op under pythonw, where stdout is None
+    try:
+        state_root.mkdir(parents=True, exist_ok=True)
+        with open(state_root / "cli-errors.log", "a", encoding="utf-8") as f:
+            f.write(f"=== {datetime.now().isoformat(timespec='seconds')} "
+                    f"{what}\n{text}\n")
+    except Exception:
+        pass
+    try:
+        platform.notify(f"Control Center: {what} could not run",
+                        f"{type(err).__name__}: {err}")
+    except Exception:
+        pass
+    return 1
+
+
 def _init(platform: Platform, app_dir: Path) -> int:
     jobs = app_dir / "jobs.toml"
     if jobs.exists():
@@ -98,7 +124,8 @@ def _serve(args, platform: Platform, app_dir: Path) -> int:
 
 def main(argv: list[str] | None = None, *, platform: Platform | None = None,
          app_dir: Path | None = None) -> int:
-    args = _parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    args = _parser().parse_args(argv or ["serve"])
     app_dir = Path(app_dir) if app_dir else Path(__file__).resolve().parent.parent
     state_root = app_dir / "state"
     platform = platform or current_platform(state_root)
@@ -139,6 +166,11 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
         print(f"configuration error: {err}")
         platform.notify("Control Center: configuration error", str(err))
         return 2
+    except Exception as err:
+        if args.command not in ("run", "remind"):
+            raise  # interactive commands show the traceback in the console
+        what = args.job if args.command == "run" else "remind"
+        return _crashed(platform, state_root, what, err)
 
 
 if __name__ == "__main__":

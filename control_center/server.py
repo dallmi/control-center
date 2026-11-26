@@ -276,11 +276,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _start(self, job_id: str) -> dict:
         srv = self.server
-        self._require_job(job_id)
-        lock = srv.store.acquire(job_id, os.getpid(), srv.now())
-        if lock is None:
-            raise _error(409, f"job '{job_id}' is already running")
-        lock.release()  # the runner takes the real lock
+        job = self._require_job(job_id).job(job_id)
+        # Probe the locks the runner will take, so a busy job or group gets
+        # a visible 409 instead of a runner that quietly does nothing.
+        probes = [(job_id, f"job '{job_id}' is already running")]
+        if job.group:
+            probes.append((f"group-{job.group}",
+                           f"another {job.group} job is running"))
+        for name, message in probes:
+            lock = srv.store.acquire(name, os.getpid(), srv.now())
+            if lock is None:
+                raise _error(409, message)
+            lock.release()  # the runner takes the real lock
         srv.platform.spawn_detached(
             [sys.executable, "-m", "control_center", "run", job_id,
              "--trigger", "manual"], srv.app_dir)

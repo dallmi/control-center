@@ -307,6 +307,19 @@ def test_schedule_reload_failure_409(env, monkeypatch):
     assert status == 409 and "boom" in data["error"]
 
 
+def test_run_conflict_when_group_member_runs(env):
+    client, plat, store, tmp_path = env
+    write_config(tmp_path, JOB.replace("schedule =", "group = 'cplan'\nschedule ="))
+    lock = store.acquire("group-cplan", 1, NOW)
+    assert lock is not None
+    status, data = client.json("POST", "/api/jobs/alpha/run")
+    assert status == 409
+    assert data["error"] == "another cplan job is running"
+    assert plat.spawned == []
+    assert store.acquire("alpha", 2, NOW) is not None  # probe released it
+    lock.release()
+
+
 def test_schedule_puts_are_serialised(env, monkeypatch):
     client, _, _, _ = env
     from control_center import server as srv

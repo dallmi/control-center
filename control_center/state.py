@@ -19,6 +19,28 @@ STALE_AFTER = timedelta(minutes=3)
 KEEP_RUNS = 50
 REPLACE_ATTEMPTS = 5
 REPLACE_RETRY_DELAY = 0.2
+LOCK_OS_RETRIES = 3
+LOCK_RETRY_DELAY = 0.2
+
+
+class _Unavailable(Exception):
+    """A lock file operation kept failing with an OS error."""
+
+
+def _os_retry(action):
+    """Run `action`; a share hiccup or a file pending delete (PermissionError
+    or another OSError) is retried LOCK_OS_RETRIES times before giving up
+    with _Unavailable. FileExistsError and FileNotFoundError carry meaning
+    for the caller and pass straight through."""
+    for attempt in range(LOCK_OS_RETRIES + 1):
+        try:
+            return action()
+        except (FileExistsError, FileNotFoundError):
+            raise
+        except OSError as exc:
+            if attempt == LOCK_OS_RETRIES:
+                raise _Unavailable(str(exc)) from exc
+            time.sleep(LOCK_RETRY_DELAY)
 
 
 def machine_id(computer_name: str) -> str:
@@ -259,13 +281,25 @@ class StateStore:
             return False  # vanished; the retry loop will try to create it
         return age > STALE_AFTER.total_seconds()
 
+    def _create_lock(self, path: Path, pid: int, now: datetime) -> None:
+        with open(path, "x", encoding="utf-8", newline="\n") as f:
+            f.write(self._lock_text(pid, now))
+
     def acquire(self, name: str, pid: int, now: datetime) -> Lock | None:
+        """Take the named lock, or None when it is held. A lock file that
+        cannot be created or taken over (an OS error that persists through
+        the retries) counts as held."""
+        try:
+            return self._acquire(name, pid, now)
+        except _Unavailable:
+            return None
+
+    def _acquire(self, name: str, pid: int, now: datetime) -> Lock | None:
         path = self.root / "locks" / f"{name}.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
         for _ in range(3):
             try:
-                with open(path, "x", encoding="utf-8", newline="\n") as f:
-                    f.write(self._lock_text(pid, now))
+                _os_retry(lambda: self._create_lock(path, pid, now))
                 return Lock(self, path, pid)
             except FileExistsError:
                 pass
@@ -276,7 +310,7 @@ class StateStore:
             # Stale takeover: only the process whose rename succeeds proceeds.
             graveyard = path.with_name(f"{path.name}.stale-{uuid.uuid4().hex}")
             try:
-                os.rename(path, graveyard)
+                _os_retry(lambda: os.rename(path, graveyard))
             except FileNotFoundError:
                 return None  # someone else won the takeover
             if not self._lock_is_stale(graveyard, now):

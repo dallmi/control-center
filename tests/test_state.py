@@ -223,3 +223,51 @@ def test_write_atomic_gives_up_and_cleans_tmp(tmp_path, monkeypatch):
         state._write_atomic(target, "{}")
     assert len(calls) == state.REPLACE_ATTEMPTS
     assert list(tmp_path.iterdir()) == []
+
+
+def _flaky_open(monkeypatch, failures):
+    """Patch open() in state: the first `failures` calls raise PermissionError
+    (a share hiccup, a file pending delete); later calls are real."""
+    import builtins
+    calls = []
+
+    def fake(*a, **k):
+        calls.append(a[0])
+        if len(calls) <= failures:
+            raise PermissionError(13, "Access is denied")
+        return builtins.open(*a, **k)
+
+    monkeypatch.setattr(state, "open", fake, raising=False)
+    monkeypatch.setattr(state, "LOCK_RETRY_DELAY", 0)
+    return calls
+
+
+def test_acquire_permission_error_counts_as_held(tmp_path, monkeypatch):
+    store, _ = make_store(tmp_path)
+    calls = _flaky_open(monkeypatch, failures=100)
+    assert store.acquire("job", 1, T0) is None
+    assert len(calls) == 1 + state.LOCK_OS_RETRIES
+
+
+def test_acquire_retries_transient_permission_error(tmp_path, monkeypatch):
+    store, _ = make_store(tmp_path)
+    calls = _flaky_open(monkeypatch, failures=2)
+    lock = store.acquire("job", 1, T0)
+    assert lock is not None
+    assert len(calls) == 3
+
+
+def test_acquire_takeover_rename_denied_counts_as_held(tmp_path, monkeypatch):
+    store, flag = make_store(tmp_path)
+    assert store.acquire("job", 1, T0) is not None
+    flag["alive"] = False  # stale: a takeover is attempted
+    renames = []
+
+    def denied(src, dst):
+        renames.append(dst)
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(state.os, "rename", denied)
+    monkeypatch.setattr(state, "LOCK_RETRY_DELAY", 0)
+    assert store.acquire("job", 2, T0) is None
+    assert len(renames) == 1 + state.LOCK_OS_RETRIES

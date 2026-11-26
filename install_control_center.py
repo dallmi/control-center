@@ -16,13 +16,17 @@ FILES = {}
 
 FILES['control_center/__init__.py'] = r''''''
 
-FILES['control_center/__main__.py'] = r'''"""Command line: python -m control_center serve|run|remind|sync-schedules|init."""
+FILES['control_center/__main__.py'] = r'''"""Command line: python -m control_center serve|run|remind|sync-schedules|init.
+
+Without a command it serves (a double-clicked control-center.cmd opens the UI).
+"""
 from __future__ import annotations
 
 import argparse
 import os
 import shutil
 import sys
+import traceback
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -71,6 +75,28 @@ def _scheduling_error(platform: Platform, err: Exception) -> None:
     platform.notify("Control Center: scheduling error", str(err))
 
 
+def _crashed(platform: Platform, state_root: Path, what: str,
+             err: Exception) -> int:
+    """Report an unexpected error of a run or the reminder. Under pythonw
+    nobody sees a console, so: a notification plus a traceback appended to
+    state/cli-errors.log. Never raises."""
+    text = "".join(traceback.format_exception(err))
+    print(text)  # a no-op under pythonw, where stdout is None
+    try:
+        state_root.mkdir(parents=True, exist_ok=True)
+        with open(state_root / "cli-errors.log", "a", encoding="utf-8") as f:
+            f.write(f"=== {datetime.now().isoformat(timespec='seconds')} "
+                    f"{what}\n{text}\n")
+    except Exception:
+        pass
+    try:
+        platform.notify(f"Control Center: {what} could not run",
+                        f"{type(err).__name__}: {err}")
+    except Exception:
+        pass
+    return 1
+
+
 def _init(platform: Platform, app_dir: Path) -> int:
     jobs = app_dir / "jobs.toml"
     if jobs.exists():
@@ -116,7 +142,8 @@ def _serve(args, platform: Platform, app_dir: Path) -> int:
 
 def main(argv: list[str] | None = None, *, platform: Platform | None = None,
          app_dir: Path | None = None) -> int:
-    args = _parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    args = _parser().parse_args(argv or ["serve"])
     app_dir = Path(app_dir) if app_dir else Path(__file__).resolve().parent.parent
     state_root = app_dir / "state"
     platform = platform or current_platform(state_root)
@@ -157,6 +184,11 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
         print(f"configuration error: {err}")
         platform.notify("Control Center: configuration error", str(err))
         return 2
+    except Exception as err:
+        if args.command not in ("run", "remind"):
+            raise  # interactive commands show the traceback in the console
+        what = args.job if args.command == "run" else "remind"
+        return _crashed(platform, state_root, what, err)
 
 
 if __name__ == "__main__":
@@ -2067,11 +2099,18 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _start(self, job_id: str) -> dict:
         srv = self.server
-        self._require_job(job_id)
-        lock = srv.store.acquire(job_id, os.getpid(), srv.now())
-        if lock is None:
-            raise _error(409, f"job '{job_id}' is already running")
-        lock.release()  # the runner takes the real lock
+        job = self._require_job(job_id).job(job_id)
+        # Probe the locks the runner will take, so a busy job or group gets
+        # a visible 409 instead of a runner that quietly does nothing.
+        probes = [(job_id, f"job '{job_id}' is already running")]
+        if job.group:
+            probes.append((f"group-{job.group}",
+                           f"another {job.group} job is running"))
+        for name, message in probes:
+            lock = srv.store.acquire(name, os.getpid(), srv.now())
+            if lock is None:
+                raise _error(409, message)
+            lock.release()  # the runner takes the real lock
         srv.platform.spawn_detached(
             [sys.executable, "-m", "control_center", "run", job_id,
              "--trigger", "manual"], srv.app_dir)
@@ -2170,6 +2209,28 @@ STALE_AFTER = timedelta(minutes=3)
 KEEP_RUNS = 50
 REPLACE_ATTEMPTS = 5
 REPLACE_RETRY_DELAY = 0.2
+LOCK_OS_RETRIES = 3
+LOCK_RETRY_DELAY = 0.2
+
+
+class _Unavailable(Exception):
+    """A lock file operation kept failing with an OS error."""
+
+
+def _os_retry(action):
+    """Run `action`; a share hiccup or a file pending delete (PermissionError
+    or another OSError) is retried LOCK_OS_RETRIES times before giving up
+    with _Unavailable. FileExistsError and FileNotFoundError carry meaning
+    for the caller and pass straight through."""
+    for attempt in range(LOCK_OS_RETRIES + 1):
+        try:
+            return action()
+        except (FileExistsError, FileNotFoundError):
+            raise
+        except OSError as exc:
+            if attempt == LOCK_OS_RETRIES:
+                raise _Unavailable(str(exc)) from exc
+            time.sleep(LOCK_RETRY_DELAY)
 
 
 def machine_id(computer_name: str) -> str:
@@ -2410,13 +2471,25 @@ class StateStore:
             return False  # vanished; the retry loop will try to create it
         return age > STALE_AFTER.total_seconds()
 
+    def _create_lock(self, path: Path, pid: int, now: datetime) -> None:
+        with open(path, "x", encoding="utf-8", newline="\n") as f:
+            f.write(self._lock_text(pid, now))
+
     def acquire(self, name: str, pid: int, now: datetime) -> Lock | None:
+        """Take the named lock, or None when it is held. A lock file that
+        cannot be created or taken over (an OS error that persists through
+        the retries) counts as held."""
+        try:
+            return self._acquire(name, pid, now)
+        except _Unavailable:
+            return None
+
+    def _acquire(self, name: str, pid: int, now: datetime) -> Lock | None:
         path = self.root / "locks" / f"{name}.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
         for _ in range(3):
             try:
-                with open(path, "x", encoding="utf-8", newline="\n") as f:
-                    f.write(self._lock_text(pid, now))
+                _os_retry(lambda: self._create_lock(path, pid, now))
                 return Lock(self, path, pid)
             except FileExistsError:
                 pass
@@ -2427,7 +2500,7 @@ class StateStore:
             # Stale takeover: only the process whose rename succeeds proceeds.
             graveyard = path.with_name(f"{path.name}.stale-{uuid.uuid4().hex}")
             try:
-                os.rename(path, graveyard)
+                _os_retry(lambda: os.rename(path, graveyard))
             except FileNotFoundError:
                 return None  # someone else won the takeover
             if not self._lock_is_stale(graveyard, now):

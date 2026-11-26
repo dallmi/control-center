@@ -132,3 +132,65 @@ def test_build_for_os_selects_builder():
     assert cli._build_for_os("nt") is build_command
     posix = cli._build_for_os("posix")
     assert posix(Step("s", "echo hi"), None) == "echo hi"
+
+
+# ------------------------------------------------ catch-all (final review)
+
+def _raise(exc):
+    def f(*a, **k):
+        raise exc
+    return f
+
+
+def test_run_crash_notifies_logs_and_exits_1(tmp_path, monkeypatch):
+    write_config(tmp_path, job_toml("ok", "print('fine')"))
+    monkeypatch.setattr(cli, "run_job", _raise(OSError("share gone")))
+    plat = FakePlatform()
+    assert cli.main(["run", "ok"], platform=plat, app_dir=tmp_path) == 1
+    assert plat.notifications == [
+        ("Control Center: ok could not run", "OSError: share gone")]
+    log = (tmp_path / "state" / "cli-errors.log").read_text(encoding="utf-8")
+    assert "Traceback" in log and "OSError: share gone" in log
+    assert log.startswith("=== 20")  # timestamped entry
+
+
+def test_remind_crash_notifies_logs_and_exits_1(tmp_path, monkeypatch):
+    write_config(tmp_path, job_toml("ok", "print('fine')"))
+    monkeypatch.setattr(cli, "remind", _raise(KeyError("x")))
+    plat = FakePlatform()
+    assert cli.main(["remind"], platform=plat, app_dir=tmp_path) == 1
+    assert plat.notifications == [
+        ("Control Center: remind could not run", "KeyError: 'x'")]
+    assert "KeyError" in (tmp_path / "state" / "cli-errors.log").read_text(
+        encoding="utf-8")
+
+
+def test_crash_log_failure_never_raises(tmp_path, monkeypatch):
+    write_config(tmp_path, job_toml("ok", "print('fine')"))
+    (tmp_path / "state").write_text("a file, so no log can go below it")
+    monkeypatch.setattr(cli, "run_job", _raise(RuntimeError("boom")))
+    plat = FakePlatform()
+    assert cli.main(["run", "ok"], platform=plat, app_dir=tmp_path) == 1
+    assert plat.notifications[0][0] == "Control Center: ok could not run"
+
+
+def test_scheduled_trigger_reaches_run_job(tmp_path, monkeypatch):
+    write_config(tmp_path, job_toml("ok", "print('fine')"))
+    seen = []
+    monkeypatch.setattr(cli, "run_job",
+                        lambda cfg, job, trigger, *a, **k:
+                        seen.append((job, trigger)))
+    assert cli.main(["run", "ok", "--trigger", "scheduled"],
+                    platform=FakePlatform(), app_dir=tmp_path) == 0
+    assert cli.main(["run", "ok"], platform=FakePlatform(),
+                    app_dir=tmp_path) == 0
+    assert seen == [("ok", "scheduled"), ("ok", "manual")]
+
+
+def test_no_command_serves(tmp_path, monkeypatch):
+    seen = []
+    monkeypatch.setattr(cli, "_serve",
+                        lambda args, platform, app_dir:
+                        seen.append(args.no_browser) or 0)
+    assert cli.main([], platform=FakePlatform(), app_dir=tmp_path) == 0
+    assert seen == [False]
