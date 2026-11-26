@@ -94,6 +94,15 @@ a missed attempt runs later the same day. A missed attempt of an Nth-business-da
 or day-N schedule is not run on a later day; the job then shows as overdue and
 the reminder says so, so start it with Run.
 
+## Troubleshooting paths
+
+A step failing with "The system cannot find the path specified" means a path in
+`jobs.toml` is wrong (the conda location, a job's `cwd`, or a step's script).
+Copy `tools/check_paths.py` next to `control-center.cmd` and run it with the
+same interpreter (`python check_paths.py`). It prints OK / MISSING for the conda
+activation script, every job folder, every step's script and every folder the
+checks look in. Fix each MISSING line in `jobs.toml`.
+
 ## Manual checklist on Windows
 
 The Windows adapters are tested with fakes; verify them by hand on the work

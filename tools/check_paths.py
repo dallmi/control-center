@@ -1,0 +1,99 @@
+"""Check every path the Control Center uses, as configured in jobs.toml.
+
+Copy this file next to control-center.cmd (the folder holding jobs.toml and
+the control_center package) and run it with the same interpreter:
+
+    python check_paths.py
+
+It prints OK / MISSING for: the conda activation script, each job's working
+folder, the script each step starts, and the folders the checks look in.
+Nothing is changed.
+"""
+import glob
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from control_center.config import ConfigError, load_config  # noqa: E402
+
+
+def mark(ok):
+    return "OK      " if ok else "MISSING "
+
+
+def first_token(cmd):
+    cmd = cmd.strip()
+    if cmd.startswith('"'):
+        end = cmd.find('"', 1)
+        return cmd[1:end] if end > 0 else cmd[1:]
+    return cmd.split()[0] if cmd else ""
+
+
+def script_of(cmd):
+    """The file a step starts: the .ps1/.py itself, or the script after 'python'."""
+    tok = first_token(cmd)
+    if tok.lower() in ("python", "python.exe", "py"):
+        rest = cmd.strip()[len(tok):].strip()
+        return first_token(rest) if rest else None
+    if tok.lower().endswith((".ps1", ".py", ".cmd", ".bat")):
+        return tok
+    return None
+
+
+def folder_of(target):
+    """The fixed (non-wildcard) folder part of a glob or path."""
+    parts = target.replace("/", "\\").split("\\")
+    fixed = []
+    for p in parts[:-1]:
+        if any(c in p for c in "*?["):
+            break
+        fixed.append(p)
+    return "\\".join(fixed) if fixed else None
+
+
+def main():
+    toml = HERE / "jobs.toml"
+    print("jobs.toml:", toml)
+    try:
+        cfg = load_config(toml)
+    except ConfigError as e:
+        print("CONFIG ERROR:", e)
+        return 1
+    s = cfg.settings
+    conda_bat = Path(s.conda_root) / "condabin" / "conda.bat"
+    print()
+    print("Settings")
+    print(" ", mark(conda_bat.exists()), "conda.bat       ", conda_bat)
+    print(" ", mark(Path(s.conda_python).exists()), "conda python    ", s.conda_python)
+    print(" ", mark(bool(s.onedrive) and Path(s.onedrive).exists()), "OneDrive        ", s.onedrive or "(not set)")
+    for job in cfg.jobs:
+        print()
+        print("Job", job.id, "-", job.name)
+        cwd = Path(job.cwd)
+        print(" ", mark(cwd.is_dir()), "folder          ", cwd)
+        for i, step in enumerate(job.steps, 1):
+            script = script_of(step.cmd)
+            if script is None:
+                print("  (no file)  step", i, step.name, "-", step.cmd)
+                continue
+            p = Path(script) if os.path.isabs(script) else cwd / script
+            print(" ", mark(p.exists()), "step %d %-9s" % (i, step.name[:9]), p)
+        for chk in list(job.pre) + list(job.post):
+            if chk.check == "http_reachable":
+                continue
+            target = chk.target
+            full = target if os.path.isabs(target) else str(cwd / target)
+            folder = folder_of(full)
+            if folder:
+                n = len(glob.glob(full))
+                print(" ", mark(Path(folder).is_dir()), "%-16s" % chk.check, folder, "(%d match)" % n)
+    print()
+    print("Fix every MISSING line in jobs.toml (cwd, steps) or in [settings].")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
