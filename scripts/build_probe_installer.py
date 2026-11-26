@@ -41,7 +41,7 @@ def main(argv):
         print("wrote", target / name)
     print()
     print("Next, in that folder:")
-    print('  probe.cmd -BrightcoveDir "C:\\\\...\\\\Brightcove"   then press Win+L at once')
+    print('  probe.cmd -BrightcoveDir "H:\\\\...\\\\brightcove_ori"   (locks the session itself)')
     print("  probe.cmd -Mode report")
     return 0
 
