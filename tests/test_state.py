@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 
 from control_center.state import (
-    KEEP_RUNS, RunRecord, StateStore, StepResult, machine_id,
+    KEEP_RUNS, STALE_AFTER, RunRecord, StateStore, StepResult, machine_id,
 )
 
 T0 = datetime(2026, 3, 2, 9, 0, 0)
@@ -149,3 +149,39 @@ def test_last_remind(tmp_path):
     assert store.last_remind() is None
     store.set_last_remind(T0)
     assert store.last_remind() == T0
+
+
+def _lock_file(store, name="job"):
+    return store.root / "locks" / f"{name}.lock"
+
+
+def test_empty_lock_fresh_mtime_is_held(tmp_path):
+    store, _ = make_store(tmp_path)
+    p = _lock_file(store)
+    p.parent.mkdir(parents=True)
+    p.write_text("")
+    now = datetime.fromtimestamp(p.stat().st_mtime)
+    assert store.acquire("job", 1, now) is None
+    assert p.exists()
+
+
+def test_empty_lock_old_mtime_is_stale(tmp_path):
+    store, _ = make_store(tmp_path)
+    p = _lock_file(store)
+    p.parent.mkdir(parents=True)
+    p.write_text("")
+    now = datetime.fromtimestamp(p.stat().st_mtime) + STALE_AFTER + timedelta(seconds=5)
+    assert store.acquire("job", 1, now) is not None
+    assert not list(p.parent.glob("*.stale-*"))
+
+
+def test_second_takeover_finds_fresh_lock(tmp_path):
+    store, flag = make_store(tmp_path)
+    store.acquire("job", 1, T0)
+    flag["alive"] = False
+    first = store.acquire("job", 2, T0)
+    assert first is not None
+    flag["alive"] = True
+    assert store.acquire("job", 3, T0) is None
+    assert _lock_file(store).exists()
+    assert not list(_lock_file(store).parent.glob("*.stale-*"))

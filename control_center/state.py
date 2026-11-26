@@ -7,6 +7,7 @@ this machine, by whether the owning process still exists.
 import hashlib
 import json
 import os
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -27,7 +28,7 @@ def _iso(dt: datetime) -> str:
 
 def _write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(text, encoding="utf-8", newline="\n")
     os.replace(tmp, path)
 
@@ -212,30 +213,53 @@ class StateStore:
         return json.dumps({"machine": self.machine, "pid": pid,
                            "heartbeat": _iso(now)})
 
+    def _lock_is_stale(self, path: Path, now: datetime) -> bool:
+        """Judge a lock file; empty/unparsable content counts as held until
+        its mtime is older than STALE_AFTER (it may be mid-creation)."""
+        data = _read_json(path)
+        try:
+            return self._is_stale(data["machine"], data["pid"],
+                                  datetime.fromisoformat(data["heartbeat"]), now)
+        except (KeyError, TypeError, ValueError):
+            pass
+        try:
+            age = now.timestamp() - path.stat().st_mtime
+        except FileNotFoundError:
+            return False  # vanished; the retry loop will try to create it
+        return age > STALE_AFTER.total_seconds()
+
     def acquire(self, name: str, pid: int, now: datetime) -> Lock | None:
         path = self.root / "locks" / f"{name}.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
+        for _ in range(3):
             try:
                 with open(path, "x", encoding="utf-8", newline="\n") as f:
                     f.write(self._lock_text(pid, now))
                 return Lock(self, path, pid)
             except FileExistsError:
-                data = _read_json(path)
-                if data is not None:
+                pass
+            if not self._lock_is_stale(path, now):
+                if path.exists():
+                    return None
+                continue
+            # Stale takeover: only the process whose rename succeeds proceeds.
+            graveyard = path.with_name(f"{path.name}.stale-{uuid.uuid4().hex}")
+            try:
+                os.rename(path, graveyard)
+            except FileNotFoundError:
+                return None  # someone else won the takeover
+            if not self._lock_is_stale(graveyard, now):
+                # We moved a live lock a racing winner had just created; put it back.
+                if not path.exists():
                     try:
-                        stale = self._is_stale(
-                            data["machine"], data["pid"],
-                            datetime.fromisoformat(data["heartbeat"]), now)
-                    except (KeyError, TypeError, ValueError):
-                        stale = True
-                    if not stale:
-                        return None
-                # Stale or unreadable: replace it, then retry the exclusive create.
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
+                        os.rename(graveyard, path)
+                    except OSError:
+                        pass
+                return None
+            try:
+                graveyard.unlink()
+            except OSError:
+                pass
         return None
 
     # -- seen inputs --------------------------------------------------
