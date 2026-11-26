@@ -1,7 +1,12 @@
 # Scheduling probe (throwaway spike)
 
 Checks on the work machine, without admin rights, whether the Control Center can
-rely on Windows Task Scheduler. Copy `probe.cmd` and `probe.ps1` into any folder.
+rely on Windows Task Scheduler.
+
+**Getting it onto the work machine** (no git, no downloads): copy the content of
+`install_probe.py` into a new file of that name, then run `python install_probe.py`.
+It writes `probe.ps1` and `probe.cmd` next to itself. The installer is generated —
+after changing a probe file, run `python scripts/build_probe_installer.py`.
 
 | Step | When | What |
 |---|---|---|

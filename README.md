@@ -9,6 +9,12 @@ Status: design phase. The first artefact is a throwaway probe that checks what
 Task Scheduler allows on the target machine — see
 [`spike/schedule-probe/`](spike/schedule-probe/README.md).
 
+## Tests
+
+```bash
+python -m pytest -q tests
+```
+
 ## Repository safety
 
 This repository must stay safe to publish. Activate the checks once per clone:
