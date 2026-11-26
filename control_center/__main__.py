@@ -1,0 +1,135 @@
+"""Command line: python -m control_center serve|run|remind|sync-schedules|init."""
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+import webbrowser
+from datetime import datetime
+from pathlib import Path
+
+from control_center.config import Config, ConfigError, load_config
+from control_center.platform import Platform, current_platform
+from control_center.remind import remind
+from control_center.runner import run_job
+from control_center.scheduler import SyncResult, sync_schedules, task_python
+from control_center.state import StateStore, machine_id
+
+OK_OUTCOMES = ("succeeded", "no_new_data")
+SHORTCUT_NAME = "Control Center sign-in"
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="control_center")
+    sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("serve", help="start the local web UI")
+    s.add_argument("--no-browser", action="store_true")
+    r = sub.add_parser("run", help="run one job once")
+    r.add_argument("job")
+    r.add_argument("--trigger", choices=("manual", "scheduled"),
+                   default="manual")
+    sub.add_parser("remind", help="sync schedules, then show the reminder")
+    sub.add_parser("sync-schedules", help="register jobs with Task Scheduler")
+    sub.add_parser("init", help="create jobs.toml and the sign-in shortcut")
+    return p
+
+
+def _sync(cfg: Config, platform: Platform, app_dir: Path) -> SyncResult:
+    return sync_schedules(cfg, platform, Path(sys.executable), app_dir)
+
+
+def _scheduling_error(platform: Platform, err: Exception) -> None:
+    print(f"scheduling error: {err}")
+    platform.notify("Control Center: scheduling error", str(err))
+
+
+def _init(platform: Platform, app_dir: Path) -> int:
+    jobs = app_dir / "jobs.toml"
+    if jobs.exists():
+        print("kept existing jobs.toml")
+    else:
+        shutil.copyfile(app_dir / "jobs.example.toml", jobs)
+        print("created jobs.toml from jobs.example.toml - edit it before use")
+    platform.create_startup_shortcut(
+        name=SHORTCUT_NAME,
+        target=str(task_python(Path(sys.executable))),
+        arguments="-m control_center remind",
+        workdir=str(app_dir))
+    print(f"startup shortcut '{SHORTCUT_NAME}' created")
+    return 0
+
+
+def _serve(args, platform: Platform, store: StateStore, app_dir: Path) -> int:
+    port = 8790
+    try:
+        cfg = load_config(app_dir / "jobs.toml")
+    except ConfigError as err:
+        print(f"configuration error: {err}")  # the server shows it as well
+    else:
+        port = cfg.settings.port
+        try:
+            _sync(cfg, platform, app_dir)
+        except RuntimeError as err:
+            _scheduling_error(platform, err)
+    from control_center.server import make_server  # built in a later task
+    server = make_server(app_dir=app_dir, platform=platform, store=store,
+                         port=port)
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    print(f"Control Center at {url}")
+    if not args.no_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def main(argv: list[str] | None = None, *, platform: Platform | None = None,
+         app_dir: Path | None = None) -> int:
+    args = _parser().parse_args(argv)
+    app_dir = Path(app_dir) if app_dir else Path(__file__).resolve().parent.parent
+    state_root = app_dir / "state"
+    platform = platform or current_platform(state_root)
+    store = StateStore(root=state_root,
+                       machine=machine_id(platform.computer_name()),
+                       pid_alive=platform.pid_alive)
+
+    if args.command == "init":
+        return _init(platform, app_dir)
+    if args.command == "serve":
+        return _serve(args, platform, store, app_dir)
+
+    try:
+        cfg = load_config(app_dir / "jobs.toml")
+        if args.command == "run":
+            rec = run_job(cfg, args.job, args.trigger, store, platform)
+            if rec is None or rec.outcome in OK_OUTCOMES:
+                return 0
+            return 1
+        if args.command == "remind":
+            try:
+                _sync(cfg, platform, app_dir)
+            except RuntimeError as err:
+                _scheduling_error(platform, err)
+            remind(cfg, store, platform, datetime.now())
+            return 0
+        # sync-schedules
+        try:
+            result = _sync(cfg, platform, app_dir)
+        except RuntimeError as err:
+            _scheduling_error(platform, err)
+            return 1
+        print("registered: " + (", ".join(result.registered) or "-"))
+        print("removed: " + (", ".join(result.removed) or "-"))
+        return 0
+    except ConfigError as err:
+        print(f"configuration error: {err}")
+        platform.notify("Control Center: configuration error", str(err))
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
