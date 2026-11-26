@@ -1,0 +1,151 @@
+from datetime import datetime, timedelta
+
+from control_center.state import (
+    KEEP_RUNS, RunRecord, StateStore, StepResult, machine_id,
+)
+
+T0 = datetime(2026, 3, 2, 9, 0, 0)
+
+
+def make_store(tmp_path, alive=True, machine="m1"):
+    flag = {"alive": alive}
+    store = StateStore(tmp_path / "state", machine, lambda pid: flag["alive"])
+    return store, flag
+
+
+def test_machine_id():
+    mid = machine_id("PC-01")
+    assert len(mid) == 8
+    assert mid == machine_id("PC-01")
+    assert mid != machine_id("PC-02")
+
+
+def test_record_roundtrip(tmp_path):
+    store, _ = make_store(tmp_path)
+    rec = store.new_run("job", "manual", ["a", "b"], 42, T0)
+    rec.steps[0] = StepResult("a", "ok", 0, "2026-03-02T09:00:01", "2026-03-02T09:00:05")
+    rec.checks = [{"name": "c", "ok": True}]
+    rec.outcome = "succeeded"
+    rec.ended = T0 + timedelta(seconds=9)
+    rec.reason = "done"
+    store.save(rec)
+    back = store.get("job", rec.run_id, T0)
+    assert back == rec
+    assert RunRecord.from_dict(rec.to_dict()) == rec
+    assert rec.to_dict()["started"] == "2026-03-02T09:00:00"
+
+
+def test_run_id_collision_suffix(tmp_path):
+    store, _ = make_store(tmp_path)
+    ids = [store.new_run("job", "manual", [], 1, T0).run_id for _ in range(3)]
+    assert ids == ["20260302-090000", "20260302-090000-2", "20260302-090000-3"]
+
+
+def test_interrupted_when_pid_gone_same_machine(tmp_path):
+    store, flag = make_store(tmp_path)
+    store.new_run("job", "manual", [], 7, T0)
+    assert store.runs("job", T0)[0].outcome == "running"
+    flag["alive"] = False
+    rec = store.runs("job", T0)[0]
+    assert rec.outcome == "interrupted"
+    on_disk = store.runs("job", T0)[0]
+    assert on_disk.outcome == "interrupted"
+    flag["alive"] = True
+    assert store.runs("job", T0)[0].outcome == "running"  # not rewritten
+
+
+def test_foreign_machine_running_is_trusted_until_heartbeat_stale(tmp_path):
+    store, flag = make_store(tmp_path, alive=False)
+    rec = RunRecord("job", "20260302-090000", "manual", "other", 1, T0, T0)
+    store.save(rec)
+    assert store.runs("job", T0 + timedelta(minutes=1))[0].outcome == "running"
+    assert store.runs("job", T0 + timedelta(minutes=4))[0].outcome == "interrupted"
+
+
+def test_runs_newest_first(tmp_path):
+    store, _ = make_store(tmp_path)
+    a = store.new_run("job", "manual", [], 1, T0)
+    b = store.new_run("job", "manual", [], 1, T0 + timedelta(minutes=5))
+    assert [r.run_id for r in store.runs("job", T0)] == [b.run_id, a.run_id]
+    assert store.runs("nope", T0) == []
+
+
+def test_lock_exclusive_and_stale_takeover(tmp_path):
+    store, flag = make_store(tmp_path)
+    lock = store.acquire("job", 1, T0)
+    assert lock is not None
+    assert store.acquire("job", 2, T0) is None
+    flag["alive"] = False
+    taken = store.acquire("job", 2, T0)
+    assert taken is not None
+    flag["alive"] = True
+    taken.release()
+    again = store.acquire("job", 3, T0)
+    assert again is not None
+    # old holder releasing must not delete the new holder's lock
+    lock.release()
+    assert store.acquire("job", 4, T0) is None
+
+
+def test_lock_stale_by_heartbeat_and_refresh(tmp_path):
+    store, _ = make_store(tmp_path)
+    lock = store.acquire("job", 1, T0)
+    later = T0 + timedelta(minutes=2)
+    lock.refresh(later)
+    assert store.acquire("job", 2, T0 + timedelta(minutes=4)) is None
+    assert store.acquire("job", 2, T0 + timedelta(minutes=6)) is not None
+
+
+def test_no_new_data_keeps_only_latest(tmp_path):
+    store, _ = make_store(tmp_path)
+    ids = []
+    for i in range(3):
+        rec = store.new_run("job", "auto", [], 1, T0 + timedelta(minutes=i))
+        rec.outcome = "no_new_data"
+        store.save(rec)
+        ids.append(rec.run_id)
+    ok = store.new_run("job", "auto", [], 1, T0 + timedelta(minutes=9))
+    ok.outcome = "succeeded"
+    store.save(ok)
+    got = {r.run_id for r in store.runs("job", T0)}
+    assert got == {ids[2], ok.run_id}
+
+
+def test_prune_keeps_50_and_deletes_logs(tmp_path):
+    store, _ = make_store(tmp_path)
+    ids = []
+    for i in range(KEEP_RUNS + 5):
+        rec = store.new_run("job", "auto", [], 1, T0 + timedelta(minutes=i))
+        rec.outcome = "succeeded"
+        store.log_path("job", rec.run_id).parent.mkdir(parents=True, exist_ok=True)
+        store.log_path("job", rec.run_id).write_text("x")
+        store.save(rec)
+        ids.append(rec.run_id)
+    runs = store.runs("job", T0)
+    assert len(runs) == KEEP_RUNS
+    assert runs[0].run_id == ids[-1]
+    assert not store.log_path("job", ids[0]).exists()
+    assert store.log_path("job", ids[-1]).exists()
+
+
+def test_seen_union(tmp_path):
+    store, _ = make_store(tmp_path)
+    assert store.read_seen("job") == set()
+    store.write_seen("job", {"a", "b"})
+    store.write_seen("job", {"b", "c"})
+    assert store.read_seen("job") == {"a", "b", "c"}
+
+
+def test_cancel_flag(tmp_path):
+    store, _ = make_store(tmp_path)
+    assert not store.cancel_requested("job", "r1")
+    store.request_cancel("job", "r1")
+    assert store.cancel_requested("job", "r1")
+    assert not store.cancel_requested("job", "r2")
+
+
+def test_last_remind(tmp_path):
+    store, _ = make_store(tmp_path)
+    assert store.last_remind() is None
+    store.set_last_remind(T0)
+    assert store.last_remind() == T0

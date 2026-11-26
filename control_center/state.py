@@ -1,0 +1,276 @@
+"""File-based state store: run records, logs, locks with heartbeat, seen inputs.
+
+State lives as plain files (possibly on a network drive shared by several
+machines), so liveness is judged by heartbeat age and, for records written by
+this machine, by whether the owning process still exists.
+"""
+import hashlib
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Callable
+
+HEARTBEAT_EVERY = timedelta(seconds=30)
+STALE_AFTER = timedelta(minutes=3)
+KEEP_RUNS = 50
+
+
+def machine_id(computer_name: str) -> str:
+    return hashlib.sha256(computer_name.encode("utf-8")).hexdigest()[:8]
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="seconds")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    os.replace(tmp, path)
+
+
+def _read_json(path: Path):
+    """Return parsed JSON, or None if the file is missing or unreadable."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+@dataclass
+class StepResult:
+    name: str
+    status: str = "pending"  # pending, running, ok, failed, not_run
+    exit_code: int | None = None
+    started: str | None = None
+    ended: str | None = None
+
+
+@dataclass
+class RunRecord:
+    job_id: str
+    run_id: str
+    trigger: str
+    machine: str
+    pid: int
+    started: datetime
+    heartbeat: datetime
+    outcome: str = "running"
+    ended: datetime | None = None
+    reason: str = ""
+    steps: list[StepResult] = field(default_factory=list)
+    checks: list[dict] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["started"] = _iso(self.started)
+        d["heartbeat"] = _iso(self.heartbeat)
+        d["ended"] = _iso(self.ended) if self.ended else None
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "RunRecord":
+        return cls(
+            job_id=d["job_id"],
+            run_id=d["run_id"],
+            trigger=d["trigger"],
+            machine=d["machine"],
+            pid=d["pid"],
+            started=datetime.fromisoformat(d["started"]),
+            heartbeat=datetime.fromisoformat(d["heartbeat"]),
+            outcome=d.get("outcome", "running"),
+            ended=datetime.fromisoformat(d["ended"]) if d.get("ended") else None,
+            reason=d.get("reason", ""),
+            steps=[StepResult(**s) for s in d.get("steps", [])],
+            checks=list(d.get("checks", [])),
+        )
+
+
+class Lock:
+    def __init__(self, store: "StateStore", path: Path, pid: int):
+        self._store = store
+        self._path = path
+        self._pid = pid
+
+    def _held_by_me(self) -> bool:
+        data = _read_json(self._path)
+        return bool(data) and data.get("machine") == self._store.machine \
+            and data.get("pid") == self._pid
+
+    def refresh(self, now: datetime) -> None:
+        if self._held_by_me():
+            _write_atomic(self._path, self._store._lock_text(self._pid, now))
+
+    def release(self) -> None:
+        if self._held_by_me():
+            try:
+                self._path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+class StateStore:
+    def __init__(self, root: Path, machine: str, pid_alive: Callable[[int], bool]):
+        self.root = Path(root)
+        self.machine = machine
+        self.pid_alive = pid_alive
+
+    # -- liveness -----------------------------------------------------
+
+    def _is_stale(self, machine: str, pid: int, heartbeat: datetime,
+                  now: datetime) -> bool:
+        if now - heartbeat > STALE_AFTER:
+            return True
+        return machine == self.machine and not self.pid_alive(pid)
+
+    # -- run records --------------------------------------------------
+
+    def _runs_dir(self, job_id: str) -> Path:
+        return self.root / "runs" / job_id
+
+    def _record_path(self, job_id: str, run_id: str) -> Path:
+        return self._runs_dir(job_id) / f"{run_id}.json"
+
+    def log_path(self, job_id: str, run_id: str) -> Path:
+        return self.root / "logs" / job_id / f"{run_id}.log"
+
+    def new_run(self, job_id: str, trigger: str, step_names: list[str],
+                pid: int, now: datetime) -> RunRecord:
+        base = now.strftime("%Y%m%d-%H%M%S")
+        self._runs_dir(job_id).mkdir(parents=True, exist_ok=True)
+        n = 1
+        while True:
+            run_id = base if n == 1 else f"{base}-{n}"
+            rec = RunRecord(job_id, run_id, trigger, self.machine, pid, now, now,
+                            steps=[StepResult(s) for s in step_names])
+            try:
+                # "x" reserves the id atomically, even across machines.
+                with open(self._record_path(job_id, run_id), "x",
+                          encoding="utf-8", newline="\n") as f:
+                    json.dump(rec.to_dict(), f, indent=2)
+                return rec
+            except FileExistsError:
+                n += 1
+
+    def save(self, rec: RunRecord) -> None:
+        _write_atomic(self._record_path(rec.job_id, rec.run_id),
+                      json.dumps(rec.to_dict(), indent=2))
+        if rec.outcome == "no_new_data":
+            for other in self._load_all(rec.job_id):
+                if other.run_id != rec.run_id and other.outcome == "no_new_data":
+                    self._delete_run(other.job_id, other.run_id)
+        self.prune(rec.job_id)
+
+    def _load_all(self, job_id: str) -> list[RunRecord]:
+        recs = []
+        d = self._runs_dir(job_id)
+        if not d.is_dir():
+            return recs
+        for p in d.glob("*.json"):
+            data = _read_json(p)
+            if not data:
+                continue
+            try:
+                recs.append(RunRecord.from_dict(data))
+            except (KeyError, TypeError, ValueError):
+                continue
+        recs.sort(key=lambda r: (r.started, r.run_id), reverse=True)
+        return recs
+
+    def _view(self, rec: RunRecord, now: datetime) -> RunRecord:
+        if rec.outcome == "running" and self._is_stale(
+                rec.machine, rec.pid, rec.heartbeat, now):
+            rec.outcome = "interrupted"
+        return rec
+
+    def runs(self, job_id: str, now: datetime) -> list[RunRecord]:
+        return [self._view(r, now) for r in self._load_all(job_id)]
+
+    def get(self, job_id: str, run_id: str, now: datetime) -> RunRecord:
+        data = _read_json(self._record_path(job_id, run_id))
+        if data is None:
+            raise FileNotFoundError(f"no run {job_id}/{run_id}")
+        return self._view(RunRecord.from_dict(data), now)
+
+    def _delete_run(self, job_id: str, run_id: str) -> None:
+        for p in (self._record_path(job_id, run_id), self.log_path(job_id, run_id)):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+
+    def prune(self, job_id: str) -> None:
+        for rec in self._load_all(job_id)[KEEP_RUNS:]:
+            self._delete_run(job_id, rec.run_id)
+
+    # -- locks --------------------------------------------------------
+
+    def _lock_text(self, pid: int, now: datetime) -> str:
+        return json.dumps({"machine": self.machine, "pid": pid,
+                           "heartbeat": _iso(now)})
+
+    def acquire(self, name: str, pid: int, now: datetime) -> Lock | None:
+        path = self.root / "locks" / f"{name}.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(2):
+            try:
+                with open(path, "x", encoding="utf-8", newline="\n") as f:
+                    f.write(self._lock_text(pid, now))
+                return Lock(self, path, pid)
+            except FileExistsError:
+                data = _read_json(path)
+                if data is not None:
+                    try:
+                        stale = self._is_stale(
+                            data["machine"], data["pid"],
+                            datetime.fromisoformat(data["heartbeat"]), now)
+                    except (KeyError, TypeError, ValueError):
+                        stale = True
+                    if not stale:
+                        return None
+                # Stale or unreadable: replace it, then retry the exclusive create.
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+        return None
+
+    # -- seen inputs --------------------------------------------------
+
+    def read_seen(self, job_id: str) -> set[str]:
+        data = _read_json(self.root / "seen" / f"{job_id}.json")
+        return set(data) if isinstance(data, list) else set()
+
+    def write_seen(self, job_id: str, fingerprints: set[str]) -> None:
+        merged = self.read_seen(job_id) | set(fingerprints)
+        _write_atomic(self.root / "seen" / f"{job_id}.json",
+                      json.dumps(sorted(merged)))
+
+    # -- cancel flags -------------------------------------------------
+
+    def _cancel_path(self, job_id: str, run_id: str) -> Path:
+        return self.root / "cancel" / f"{job_id}-{run_id}"
+
+    def cancel_requested(self, job_id: str, run_id: str) -> bool:
+        return self._cancel_path(job_id, run_id).exists()
+
+    def request_cancel(self, job_id: str, run_id: str) -> None:
+        p = self._cancel_path(job_id, run_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+
+    # -- reminder -----------------------------------------------------
+
+    def last_remind(self) -> datetime | None:
+        data = _read_json(self.root / "remind.json")
+        try:
+            return datetime.fromisoformat(data["last_remind"])
+        except (TypeError, KeyError, ValueError):
+            return None
+
+    def set_last_remind(self, at: datetime) -> None:
+        _write_atomic(self.root / "remind.json",
+                      json.dumps({"last_remind": _iso(at)}))
