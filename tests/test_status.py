@@ -1,0 +1,151 @@
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from control_center.config import Check, Config, Job, Schedule, Settings, Step
+from control_center.state import RunRecord, StateStore
+from control_center.status import (
+    DueState, due_state, job_statuses, schedule_text,
+)
+from tests.fakes import FakePlatform
+
+HOLS = frozenset()
+CPLAN_S = Schedule("days", "business", None, ("07:30", "09:00", "11:00"))
+BC_S = Schedule("business_day", None, 1, ("18:00",))
+GED_S = Schedule("days", "business", None, ("18:00",))
+
+
+def job(id="j", period="day", schedule=CPLAN_S, remind=None, pre=(), name=None):
+    return Job(id, name or id, Path("."), period, schedule,
+               (Step("s", "x"),), tuple(pre), (), {}, None, "", remind)
+
+
+def rec(outcome, started, trigger="scheduled", checks=None, reason="", job_id="j"):
+    return RunRecord(job_id, started.strftime("%H%M%S"), trigger, "m", 1,
+                     started, started, outcome=outcome, reason=reason,
+                     checks=checks or [])
+
+
+def at(day, hm):
+    return datetime.fromisoformat(f"{day}T{hm}:00")
+
+
+MON = "2026-11-30"  # Monday
+
+
+def test_manual():
+    j = job(schedule=Schedule("manual"))
+    assert due_state(j, [], at(MON, "10:00"), HOLS) == DueState("manual")
+
+
+def test_cplan_times():
+    j = job()
+    assert due_state(j, [], at(MON, "07:00"), HOLS).state == "not_due"
+    assert due_state(j, [], at(MON, "08:00"), HOLS).state == "due"
+    assert due_state(j, [], at("2026-11-28", "12:00"), HOLS).state == "not_due"
+
+
+def test_cplan_no_new_data_failed_done():
+    j = job()
+    nnd = [rec("no_new_data", at(MON, "11:00")), rec("no_new_data", at(MON, "09:00"))]
+    s = due_state(j, nnd, at(MON, "11:30"), HOLS)
+    assert s == DueState("no_new_data", "no export today")
+    failed = [rec("failed", at(MON, "09:00"))]
+    assert due_state(j, failed, at(MON, "11:30"), HOLS).state == "overdue"
+    mixed = [rec("no_new_data", at(MON, "11:00")), rec("failed", at(MON, "09:00"))]
+    assert due_state(j, mixed, at(MON, "11:30"), HOLS).state == "overdue"
+    ok = [rec("succeeded", at(MON, "07:31"))]
+    assert due_state(j, ok, at(MON, "11:30"), HOLS).state == "done"
+    assert due_state(j, [], at(MON, "11:30"), HOLS).state == "overdue"
+
+
+def test_running_is_due_never_overdue():
+    j = job()
+    s = due_state(j, [rec("running", at(MON, "11:00"))], at(MON, "11:30"), HOLS)
+    assert s == DueState("due", "running")
+
+
+def test_interrupted_is_not_success():
+    j = job()
+    s = due_state(j, [rec("interrupted", at(MON, "09:00"))], at(MON, "11:30"), HOLS)
+    assert s.state == "overdue"
+
+
+def test_brightcove_like():
+    j = job(period="month", schedule=BC_S)
+    d1 = "2026-12-01"
+    assert due_state(j, [], at(d1, "09:00"), HOLS).state == "not_due"
+    assert due_state(j, [], at(d1, "18:30"), HOLS).state == "overdue"
+    run = [rec("running", at(d1, "18:00"))]
+    assert due_state(j, run, at(d1, "18:30"), HOLS).state == "due"
+    assert due_state(j, [], at("2026-12-02", "10:00"), HOLS).state == "overdue"
+    ok = [rec("succeeded", at(d1, "18:00"))]
+    assert due_state(j, ok, at("2026-12-02", "10:00"), HOLS).state == "done"
+    assert due_state(j, [], at(d1, "18:00"), HOLS).state == "due"
+    assert due_state(j, [], at("2026-11-01", "10:00"), HOLS).state == "not_due"
+
+
+def test_month_fixed_day():
+    j = job(period="month", schedule=Schedule("day", None, 3, ("18:30",)))
+    assert due_state(j, [], at("2026-12-02", "20:00"), HOLS).state == "not_due"
+    assert due_state(j, [], at("2026-12-03", "19:00"), HOLS).state == "overdue"
+    assert due_state(j, [], at("2026-12-03", "10:00"), HOLS).state == "not_due"
+    assert due_state(j, [], at("2026-12-03", "18:00"), HOLS).state == "not_due"
+    feb = job(period="month", schedule=Schedule("day", None, 31, ("18:30",)))
+    assert due_state(feb, [], at("2026-02-28", "20:00"), HOLS).state == "not_due"
+
+
+def test_geduld_like():
+    j = job(period="month", schedule=GED_S, remind=5)
+    assert due_state(j, [], at("2026-12-03", "10:00"), HOLS).state == "due"
+    assert due_state(j, [], at("2026-12-06", "10:00"), HOLS).state == "overdue"
+    nnd = [rec("no_new_data", at("2026-12-03", "18:00"),
+               checks=[{"ok": False, "kind": "input", "detail": "no new file for X"}])]
+    s = due_state(j, nnd, at("2026-12-06", "10:00"), HOLS)
+    assert s == DueState("overdue", "no new file for X")
+    s = due_state(j, nnd, at("2026-12-04", "10:00"), HOLS)
+    assert s == DueState("due", "no new file for X")
+
+
+def test_run_crossing_midnight_counts_for_start_day():
+    runs = [rec("succeeded", at("2026-11-30", "23:50"))]
+    now = at("2026-12-01", "08:00")
+    assert due_state(job(period="month", schedule=BC_S), runs, now, HOLS).state != "done"
+    assert due_state(job(), runs, now, HOLS).state != "done"
+
+
+def test_schedule_text():
+    assert schedule_text(Schedule("manual")) == "manual"
+    assert schedule_text(CPLAN_S) == "workdays 07:30 (+2)"
+    assert schedule_text(Schedule("days", "daily", None, ("06:00",))) == "daily 06:00"
+    assert schedule_text(BC_S) == "1st business day 18:00"
+    assert schedule_text(Schedule("business_day", None, 2, ("08:00",))) == "2nd business day 08:00"
+    assert schedule_text(Schedule("business_day", None, 3, ("08:00",))) == "3rd business day 08:00"
+    assert schedule_text(Schedule("business_day", None, 11, ("08:00",))) == "11th business day 08:00"
+    assert schedule_text(Schedule("day", None, 3, ("18:30",))) == "day 3, 18:30"
+
+
+def test_job_statuses(tmp_path):
+    store = StateStore(tmp_path / "state", "m", lambda pid: True)
+    cloud = tmp_path / "a.csv"
+    cloud.write_text("x")
+    pre = (Check("files_local", str(tmp_path / "*.csv"), "input"),
+           Check("http_reachable", "http://127.0.0.1:1/x", "blocking"),
+           Check("exists", str(tmp_path / "missing"), "blocking"))
+    j = job(id="a", name="Alpha", pre=pre)
+    cfg = Config(tmp_path / "jobs.toml",
+                 Settings("", Path("."), "e", Path("."), "08:30", 8790, HOLS, ""),
+                 (j,))
+    now = at(MON, "08:00")
+    r = store.new_run("a", "scheduled", ["s"], 1, now - timedelta(hours=1))
+    r.outcome = "failed"
+    store.save(r)
+    plat = FakePlatform(cloud_only={cloud})
+    (st,) = job_statuses(cfg, store, plat, now)
+    assert st.name == "Alpha" and st.schedule == "workdays 07:30 (+2)"
+    assert st.due.state == "due"
+    assert st.last.outcome == "failed" and st.running is None
+    assert st.next_attempt == at(MON, "09:00")
+    assert [u.check for u in st.unmet] == ["files_local", "exists"]
+    d = st.to_dict()
+    assert d["next_attempt"] == "2026-11-30T09:00:00"
+    assert d["due"] == {"state": "due", "detail": ""}

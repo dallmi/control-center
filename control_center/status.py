@@ -1,0 +1,169 @@
+"""Due state and per-job status (what the owner sees as done/due/overdue)."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime
+
+from control_center.checks import CheckResult, evaluate_pre
+from control_center.config import Config, Job, Schedule
+from control_center.periods import (
+    attempts_on, is_attempt_day, next_attempt, nth_business_day, period_start,
+)
+from control_center.platform import Platform
+from control_center.state import RunRecord, StateStore
+
+
+@dataclass
+class DueState:
+    state: str  # manual, not_due, due, overdue, done, no_new_data
+    detail: str = ""
+
+
+def _unmet_input_detail(rec: RunRecord) -> str:
+    for c in rec.checks:
+        if not c.get("ok", True) and c.get("kind") == "input":
+            return str(c.get("detail", ""))
+    return ""
+
+
+def _month_target_date(job: Job, now: datetime, holidays) -> date | None:
+    s = job.schedule
+    if s.kind == "business_day":
+        return nth_business_day(now.year, now.month, s.n, holidays)
+    try:
+        return date(now.year, now.month, s.n)
+    except ValueError:
+        return None  # the month has no such day
+
+
+def due_state(job: Job, runs: list[RunRecord], now: datetime,
+              holidays) -> DueState:
+    """Decide the due state. `runs` are newest first (StateStore.runs).
+
+    A run belongs to the period of its start time, so a run crossing
+    midnight counts for the day it started.
+    """
+    s = job.schedule
+    if s.kind == "manual":
+        return DueState("manual")
+    start = period_start(job.period, now)
+    in_period = [r for r in runs if r.started >= start]
+    if any(r.outcome == "succeeded" for r in in_period):
+        return DueState("done")
+    if any(r.outcome == "running" for r in in_period):
+        return DueState("due", "running")
+
+    if job.period == "day":
+        attempts = attempts_on(s, now.date(), holidays)
+        if not attempts or now < attempts[0]:
+            return DueState("not_due")
+        if now <= attempts[-1]:
+            return DueState("due")
+        today = [r for r in in_period if r.started.date() == now.date()]
+        scheduled = [r for r in today if r.trigger == "scheduled"]
+        if (scheduled and scheduled[0].outcome == "no_new_data"
+                and not any(r.outcome in ("failed", "skipped") for r in today)):
+            return DueState("no_new_data", "no export today")
+        return DueState("overdue")
+
+    # period == "month"
+    if s.kind == "days":
+        detail = ""
+        if runs and runs[0].outcome == "no_new_data":
+            detail = _unmet_input_detail(runs[0])
+        if job.remind_from_day is not None and now.day >= job.remind_from_day:
+            return DueState("overdue", detail)
+        return DueState("due", detail)
+    target = _month_target_date(job, now, holidays)
+    if target is None or now.date() < target:
+        return DueState("not_due")
+    attempts = attempts_on(s, target, holidays)
+    if not attempts or (now.date() == target and now < attempts[0]):
+        return DueState("not_due")
+    if now.date() == target and now <= attempts[-1]:
+        return DueState("due")
+    return DueState("overdue")
+
+
+def _ordinal(n: int) -> str:
+    if 10 <= n % 100 <= 20:
+        return f"{n}th"
+    return f"{n}" + {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+
+
+def schedule_text(s: Schedule) -> str:
+    if s.kind == "manual":
+        return "manual"
+    times = sorted(s.times)
+    clock = times[0] + (f" (+{len(times) - 1})" if len(times) > 1 else "")
+    if s.kind == "days":
+        return f"{'workdays' if s.days == 'business' else 'daily'} {clock}"
+    if s.kind == "business_day":
+        return f"{_ordinal(s.n)} business day {clock}"
+    return f"day {s.n}, {clock}"
+
+
+@dataclass
+class JobStatus:
+    job_id: str
+    name: str
+    schedule: str
+    due: DueState
+    last: RunRecord | None
+    running: RunRecord | None
+    next_attempt: datetime | None
+    unmet: list[CheckResult] = field(default_factory=list)
+    follow_up: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "job_id": self.job_id,
+            "name": self.name,
+            "schedule": self.schedule,
+            "due": {"state": self.due.state, "detail": self.due.detail},
+            "last": self.last.to_dict() if self.last else None,
+            "running": self.running.to_dict() if self.running else None,
+            "next_attempt": (self.next_attempt.isoformat(timespec="seconds")
+                             if self.next_attempt else None),
+            "unmet": [u.to_dict() for u in self.unmet],
+            "follow_up": self.follow_up,
+        }
+
+
+def _never_called(url: str, timeout: float) -> int | None:
+    raise AssertionError("http_get must not be called in a status listing")
+
+
+def _unmet_now(job: Job, store: StateStore, platform: Platform) -> list[CheckResult]:
+    """Read-only precondition check; http_reachable is deferred to run time."""
+    local = [c for c in job.pre if c.check != "http_reachable"]
+    done = iter(evaluate_pre(local, job.cwd, store.read_seen(job.id),
+                             is_cloud_only=platform.is_cloud_only,
+                             http_get=_never_called))
+    results = []
+    for c in job.pre:
+        if c.check == "http_reachable":
+            results.append(CheckResult(c.check, c.target, c.kind, True,
+                                       "checked at run time"))
+        else:
+            results.append(next(done))
+    return [r for r in results if not r.ok]
+
+
+def job_statuses(cfg: Config, store: StateStore, platform: Platform,
+                 now: datetime) -> list[JobStatus]:
+    out = []
+    for job in cfg.jobs:
+        runs = store.runs(job.id, now)
+        out.append(JobStatus(
+            job_id=job.id,
+            name=job.name,
+            schedule=schedule_text(job.schedule),
+            due=due_state(job, runs, now, cfg.settings.holidays),
+            last=next((r for r in runs if r.outcome != "running"), None),
+            running=next((r for r in runs if r.outcome == "running"), None),
+            next_attempt=next_attempt(job.schedule, now, cfg.settings.holidays),
+            unmet=_unmet_now(job, store, platform),
+            follow_up=job.follow_up,
+        ))
+    return out
