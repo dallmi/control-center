@@ -339,3 +339,47 @@ def test_save_schedule_keeps_bom_and_crlf(tmp_path):
     assert data.startswith(b"\xef\xbb\xbf[settings]")
     assert b"schedule = { day = 2, times = ['08:00'] }\r\n" in data
     assert data.count(b"\n") == data.count(b"\r\n")
+
+
+# ------------------------------------------------ name_period (content hashes)
+
+GED_RX = "GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})"
+
+
+def test_name_period_loaded(tmp_path):
+    pre = ("[ { check = 'new_file', glob = 'in\\*.xlsx', kind = 'input', "
+           f"name_period = '{GED_RX}' }} ]")
+    cfg = load_config(write_config(tmp_path, job_block(pre=pre)), env=ENV)
+    (chk,) = cfg.job("j1").pre
+    assert chk == Check("new_file", "in\\*.xlsx", "input", GED_RX)
+    assert chk.name_period == GED_RX
+    plain = Check("new_file", "x", "input")
+    assert plain.name_period is None
+
+
+@pytest.mark.parametrize("check, needles", [
+    ("{ check = 'new_file', glob = 'a', name_period = 'GEDULD_[0-9]{4}' }",
+     ["j1", "name_period", "(?P<y>", "(?P<m>"]),
+    ("{ check = 'new_file', glob = 'a', name_period = '(?P<y>[0-9]{4})' }",
+     ["j1", "name_period", "(?P<m>"]),
+    ("{ check = 'new_file', glob = 'a', name_period = '(?P<y>[0-9]{4}' }",
+     ["j1", "name_period", "regular expression"]),
+    ("{ check = 'new_file', glob = 'a', name_period = 5 }",
+     ["j1", "name_period", "string"]),
+    (f"{{ check = 'exists', path = 'a', name_period = '{GED_RX}' }}",
+     ["j1", "name_period", "new_file"]),
+])
+def test_name_period_rejected(tmp_path, check, needles):
+    p = write_config(tmp_path, job_block(pre=f"[ {check} ]"))
+    with pytest.raises(ConfigError) as exc:
+        load_config(p, env=ENV)
+    for n in needles:
+        assert n in str(exc.value)
+
+
+def test_example_geduld_has_name_period():
+    cfg = load_config(ROOT / "jobs.example.toml",
+                      env={"OneDriveCommercial": "O", "LOCALAPPDATA": "L"})
+    (chk,) = cfg.job("geduld").pre
+    assert chk.check == "new_file" and chk.kind == "input"
+    assert chk.name_period == GED_RX

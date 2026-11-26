@@ -53,7 +53,10 @@ steps = [
   { name = 'Build dashboard', cmd = 'python scripts\build_standalone_dashboard.py' },
 ]
 pre = [
-  { check = 'new_file', glob = 'mappings\Geduld\*.xlsx', kind = 'input' },
+  # name_period: the month a file holds, read from its name after step 1
+  # renamed it (GEDULD_2026_11_30.xlsx -> 2026-11). The month counts as done
+  # only once a file of that month was processed.
+  { check = 'new_file', glob = 'mappings\Geduld\*.xlsx', kind = 'input', name_period = 'GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})' },
 ]
 post = [
   { check = 'modified', path = 'output\hr_history.parquet' },

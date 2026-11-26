@@ -253,6 +253,10 @@ done. `schedule` forms: `{ days = 'business' | 'daily', times = [...] }`,
 
 1. **Already done?** A scheduled attempt in a period that already has a
    succeeded run ends at once without a record (manual runs always proceed).
+   This applies only to jobs without a `new_file` input check: those run
+   their preconditions at every attempt, so a replaced export is processed
+   promptly, and end as **no new data** when nothing new is there
+   (amended 2026-11-26).
 2. **Lock.** One run per job, and per `group`. The lock file holds machine id
    (short hash of the computer name), PID and a heartbeat the runner refreshes
    every 30 s. A lock is stale when its heartbeat is older than 3 minutes, or
@@ -269,10 +273,15 @@ done. `schedule` forms: `{ days = 'business' | 'daily', times = [...] }`,
    **failed** at that step; later steps are marked not run.
 5. **Postconditions.** Checked after the last step; a failure ends the run as
    **failed** with the reason "exited 0 but did not write …" (anti-goal 1).
-6. **Seen inputs.** Only after success, the fingerprints (name, size,
-   modification time) of the files that satisfied `new_file` are stored in
-   `seen/<job>.json`. A file counts as new when its fingerprint is not there —
-   so an export copied by Explorer with an old timestamp is still detected.
+6. **Seen inputs.** Only after success, the content hashes (SHA-256) of the
+   files that satisfied `new_file` are stored in `seen/<job>.json`. A file
+   counts as new when its hash is not there — so an export copied by Explorer
+   with an old timestamp is still detected, an identical copy or a renamed
+   input is not. Entries in the earlier `name|size|mtime` form still count as
+   seen. Hashes are cached in `hash-cache.json` by path, size and mtime, so a
+   large input is read once. With `name_period` on the check, the run also
+   records the months (`periods`) read from the names of the inputs it
+   processed (amended 2026-11-26).
 7. **Record.** Written at start and updated after every step with the heartbeat.
    A record still "running" whose heartbeat is stale shows as **interrupted**.
 8. **Notify.** A Windows notification for every scheduled run that ends
@@ -301,7 +310,7 @@ Analytics environment has 3.12) and is started with that interpreter.
 
 | Check | Meaning |
 |---|---|
-| `new_file glob` | at least one match whose fingerprint is not in `seen/<job>.json` |
+| `new_file glob` | at least one match whose content hash (or legacy fingerprint) is not in `seen/<job>.json`; optional `name_period` regex with groups `y`, `m`: a month job is done only when a succeeded run processed a file of the current month |
 | `files_local glob` | at least one match, none is a cloud-only OneDrive placeholder (file attributes `0x400000` or `0x1000`) |
 | `exists path` | path exists |
 | `http_reachable url` | any HTTP response within 20 s through the system proxy |

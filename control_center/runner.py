@@ -12,13 +12,15 @@ from datetime import datetime
 from typing import BinaryIO, Callable
 
 from control_center.checks import (
-    CheckResult, evaluate_post, evaluate_pre, renamed_inputs, unmet,
+    CheckResult, cached_hasher, evaluate_post, evaluate_pre, input_periods,
+    legacy_seen_hashes, unmet,
 )
 from control_center.commands import build_command, step_env
 from control_center.config import Config, Job, Settings, Step
-from control_center.periods import is_attempt_day, period_start
+from control_center.periods import is_attempt_day
 from control_center.platform import Platform
 from control_center.state import HEARTBEAT_EVERY, Lock, RunRecord, StateStore
+from control_center.status import month_from_names, period_done
 
 FINISH_ATTEMPTS = 5
 FINISH_RETRY_DELAY = 1.0
@@ -29,10 +31,15 @@ def _iso(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
 
 
+def _input_driven(job: Job) -> bool:
+    """A job that runs whenever a new input file is there, even in a
+    period that is already done (a replaced export is processed promptly;
+    without new input the attempt ends as no_new_data)."""
+    return any(c.check == "new_file" and c.kind == "input" for c in job.pre)
+
+
 def _already_done(job: Job, store: StateStore, at: datetime) -> bool:
-    since = period_start(job.period, at)
-    return any(r.outcome == "succeeded" and r.started >= since
-               for r in store.runs(job.id, at))
+    return period_done(job, store.runs(job.id, at), at)
 
 
 def _should_notify(trigger: str, outcome: str) -> bool:
@@ -74,6 +81,14 @@ class _Run:
         self.monotonic = monotonic
         self.proc: subprocess.Popen | None = None
         self.last_beat = monotonic()
+        self._hash = cached_hasher(store.hash_cache())
+
+    def hasher(self, p) -> str:
+        """Content hash of an input. Reading many large files on a share
+        can take minutes, so the heartbeat goes on between files."""
+        if self.monotonic() - self.last_beat >= HEARTBEAT_EVERY.total_seconds():
+            self.beat()
+        return self._hash(p)
 
     # -- bookkeeping --------------------------------------------------
 
@@ -122,9 +137,10 @@ class _Run:
 
     def execute(self) -> None:
         job, rec = self.job, self.rec
-        pre = evaluate_pre(job.pre, job.cwd, self.store.read_seen(job.id),
+        seen = self.store.read_seen(job.id)
+        pre = evaluate_pre(job.pre, job.cwd, seen,
                            is_cloud_only=self.platform.is_cloud_only,
-                           http_get=self.http_get)
+                           http_get=self.http_get, hasher=self.hasher)
         rec.checks = [r.to_dict() for r in pre]
         missing_input = unmet(pre, "input")
         if missing_input:
@@ -158,13 +174,22 @@ class _Run:
                         + "; ".join(r.target for r in not_written))
             return
 
-        fps = {fp for r in pre if r.check == "new_file" for fp in r.fingerprints}
-        if fps:
-            # A step may rename its input in place (same size and mtime):
-            # remember the new name too, or it would count as new next time.
-            fps |= renamed_inputs(job.pre, job.cwd, fps)
-            self.store.write_seen(job.id, fps)
-        self.finish("succeeded")
+        new = [set(r.fingerprints) if r.check == "new_file" else set()
+               for r in pre]
+        hashes = set().union(*new)
+        if hashes:
+            # Content hashes: an input a step renamed keeps its hash and so
+            # stays seen. Inputs seen only by a legacy fingerprint get their
+            # hash too, so identical copies of them count as seen as well.
+            hashes |= legacy_seen_hashes(job.pre, job.cwd, seen, self.hasher)
+            rec.periods = input_periods(job.pre, new, job.cwd, self.hasher)
+            self.store.write_seen(job.id, hashes)
+        reason = ""
+        if month_from_names(job) and not rec.periods:
+            # Visible on the page and in the notification: this run did not
+            # mark any month done.
+            reason = "no month found in the new input file names (name_period)"
+        self.finish("succeeded", reason)
 
     def run_step(self, i: int, step: Step,
                  log: BinaryIO) -> tuple[str, str] | None:
@@ -258,7 +283,7 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
         if not is_attempt_day(job.schedule, at.date(), cfg.settings.holidays):
             print(f"{job.id}: {at.date()} is not an attempt day; nothing to do")
             return None
-        if _already_done(job, store, at):
+        if not _input_driven(job) and _already_done(job, store, at):
             print(f"{job.id}: already succeeded this {job.period}; "
                   "nothing to do")
             return None

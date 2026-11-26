@@ -271,3 +271,76 @@ def test_acquire_takeover_rename_denied_counts_as_held(tmp_path, monkeypatch):
     monkeypatch.setattr(state, "LOCK_RETRY_DELAY", 0)
     assert store.acquire("job", 2, T0) is None
     assert len(renames) == 1 + state.LOCK_OS_RETRIES
+
+
+# -- periods and the hash cache ---------------------------------------
+
+def test_record_periods_roundtrip_and_default(tmp_path):
+    store, _ = make_store(tmp_path)
+    rec = store.new_run("job", "manual", ["a"], 1, T0)
+    assert rec.periods == []
+    rec.periods = ["2026-11"]
+    rec.outcome = "succeeded"
+    store.save(rec)
+    assert store.get("job", rec.run_id, T0).periods == ["2026-11"]
+    old = rec.to_dict()
+    del old["periods"]  # a record written before the field existed
+    assert RunRecord.from_dict(old).periods == []
+
+
+def test_hash_cache_persists_across_instances(tmp_path):
+    store, _ = make_store(tmp_path)
+    cache = store.hash_cache()
+    assert cache.get("k") is None
+    cache.put("k", "h1")
+    assert cache.get("k") == "h1"
+    assert (store.root / "hash-cache.json").is_file()
+    assert store.hash_cache().get("k") == "h1"
+
+
+def test_hash_cache_merges_with_other_writers(tmp_path):
+    store, _ = make_store(tmp_path)
+    a, b = store.hash_cache(), store.hash_cache()
+    a.get("x")  # both loaded before either writes
+    b.get("x")
+    a.put("ka", "ha")
+    b.put("kb", "hb")
+    fresh = store.hash_cache()
+    assert fresh.get("ka") == "ha" and fresh.get("kb") == "hb"
+
+
+def test_hash_cache_corrupt_file_is_ignored(tmp_path):
+    store, _ = make_store(tmp_path)
+    path = store.root / "hash-cache.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{not json")
+    cache = store.hash_cache()
+    assert cache.get("k") is None
+    cache.put("k", "h")
+    assert store.hash_cache().get("k") == "h"
+    path.write_text('["a list", 1]')
+    assert store.hash_cache().get("k") is None
+    path.write_text('{"k": 5, "j": "ok"}')
+    c = store.hash_cache()
+    assert c.get("k") is None and c.get("j") == "ok"
+
+
+def test_hash_cache_write_failure_is_ignored(tmp_path, monkeypatch):
+    store, _ = make_store(tmp_path)
+
+    def down(*a, **k):
+        raise OSError(64, "The specified network name is no longer available")
+    monkeypatch.setattr(state, "_write_atomic", down)
+    cache = store.hash_cache()
+    cache.put("k", "h")  # no exception
+    assert cache.get("k") == "h"  # still known for this evaluation
+
+
+def test_hash_cache_is_bounded(tmp_path, monkeypatch):
+    monkeypatch.setattr(state, "HASH_CACHE_MAX", 3)
+    store, _ = make_store(tmp_path)
+    cache = store.hash_cache()
+    for i in range(5):
+        cache.put(f"k{i}", f"h{i}")
+    fresh = store.hash_cache()
+    assert [fresh.get(f"k{i}") for i in range(5)] == [None, None, "h2", "h3", "h4"]

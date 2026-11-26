@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-from control_center.checks import CheckResult, evaluate_pre
+from control_center.checks import CheckResult, cached_hasher, evaluate_pre
 from control_center.config import Config, Job, Schedule
 from control_center.periods import (
     attempts_on, is_attempt_day, next_attempt, nth_business_day, period_start,
@@ -36,19 +36,37 @@ def _month_target_date(job: Job, now: datetime, holidays) -> date | None:
         return None  # the month has no such day
 
 
+def month_from_names(job: Job) -> bool:
+    """A month job whose new_file input names carry the month they hold."""
+    return job.period == "month" and any(
+        c.check == "new_file" and c.name_period for c in job.pre)
+
+
+def period_done(job: Job, runs: list[RunRecord], now: datetime) -> bool:
+    """Has the period of `now` been done?
+
+    Normally: a succeeded run started in the period (a run crossing
+    midnight counts for the day it started). For a month job that reads
+    the month from its input names: a succeeded run processed a file of
+    this month, whenever that run started.
+    """
+    if month_from_names(job):
+        month = now.strftime("%Y-%m")
+        return any(r.outcome == "succeeded" and month in r.periods
+                   for r in runs)
+    start = period_start(job.period, now)
+    return any(r.outcome == "succeeded" and r.started >= start for r in runs)
+
+
 def due_state(job: Job, runs: list[RunRecord], now: datetime,
               holidays) -> DueState:
-    """Decide the due state. `runs` are newest first (StateStore.runs).
-
-    A run belongs to the period of its start time, so a run crossing
-    midnight counts for the day it started.
-    """
+    """Decide the due state. `runs` are newest first (StateStore.runs)."""
     s = job.schedule
     if s.kind == "manual":
         return DueState("manual")
     start = period_start(job.period, now)
     in_period = [r for r in runs if r.started >= start]
-    if any(r.outcome == "succeeded" for r in in_period):
+    if period_done(job, runs, now):
         return DueState("done")
     if any(r.outcome == "running" for r in in_period):
         return DueState("due", "running")
@@ -71,6 +89,8 @@ def due_state(job: Job, runs: list[RunRecord], now: datetime,
         detail = ""
         if runs and runs[0].outcome == "no_new_data":
             detail = _unmet_input_detail(runs[0])
+        if not detail and month_from_names(job):
+            detail = f"no file for {now.strftime('%Y-%m')} processed yet"
         if job.remind_from_day is not None and now.day >= job.remind_from_day:
             return DueState("overdue", detail)
         return DueState("due", detail)
@@ -143,12 +163,13 @@ def _never_called(url: str, timeout: float) -> int | None:
     raise AssertionError("http_get must not be called in a status listing")
 
 
-def _unmet_now(job: Job, store: StateStore, platform: Platform) -> list[CheckResult]:
+def _unmet_now(job: Job, store: StateStore, platform: Platform,
+               hasher) -> list[CheckResult]:
     """Read-only precondition check; http_reachable is deferred to run time."""
     local = [c for c in job.pre if c.check != "http_reachable"]
     done = iter(evaluate_pre(local, job.cwd, store.read_seen(job.id),
                              is_cloud_only=platform.is_cloud_only,
-                             http_get=_never_called))
+                             http_get=_never_called, hasher=hasher))
     results = []
     for c in job.pre:
         if c.check == "http_reachable":
@@ -162,6 +183,7 @@ def _unmet_now(job: Job, store: StateStore, platform: Platform) -> list[CheckRes
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
                  now: datetime) -> list[JobStatus]:
     out = []
+    hasher = cached_hasher(store.hash_cache())  # one cache read per listing
     for job in cfg.jobs:
         runs = store.runs(job.id, now)
         out.append(JobStatus(
@@ -172,7 +194,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             last=next((r for r in runs if r.outcome != "running"), None),
             running=next((r for r in runs if r.outcome == "running"), None),
             next_attempt=next_attempt(job.schedule, now, cfg.settings.holidays),
-            unmet=_unmet_now(job, store, platform),
+            unmet=_unmet_now(job, store, platform, hasher),
             follow_up=job.follow_up,
             period=job.period,
             schedule_raw=job.schedule,

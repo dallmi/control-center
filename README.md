@@ -61,8 +61,10 @@ program files and `control-center.cmd`, and never touches `jobs.toml` or
 - `jobs.toml` next to the app: the job definitions. Not tracked, never
   overwritten by the installer.
 - `state/` next to the app: `runs/` (one JSON record per run), `logs/`,
-  `locks/`, `seen/`. Plain files, because SQLite locking is unreliable on a
-  network share. The newest 50 runs per job are kept. A scheduled run or the
+  `locks/`, `seen/` (content hashes of processed inputs), `hash-cache.json`
+  (so large inputs are read once, not on every page refresh). Plain files,
+  because SQLite locking is unreliable on a network share. The newest 50 runs
+  per job are kept. A scheduled run or the
   reminder that crashes unexpectedly (no console under `pythonw`) shows a
   notification and appends the traceback to `state/cli-errors.log`.
 - Task Scheduler: tasks named `CC-<job id>` plus `CC-remind`. Nothing else in
@@ -75,6 +77,16 @@ id, name, `cwd`, `period`, `schedule`, `steps`, and the `pre`/`post` checks.
 Keep `schedule` on one line (the UI rewrites exactly that line). Output paths in
 the checks must be confirmed against the project before the first real run.
 The next `serve`, `remind` or `sync-schedules` registers the new task.
+
+A `new_file` check finds inputs by content (SHA-256), not by name or date: an
+identical copy does nothing, a changed file runs the job. A job with a
+`new_file` input check runs at every attempt that finds a new file, even when
+its period is already done. Add `name_period` to such a check when the file
+name tells which month it holds, for example
+`name_period = 'GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})'` (named groups `y` and
+`m`; single quotes, so no backslashes are needed). A month job then counts as
+done only once a file of the current month was processed, so a corrected
+November file processed on 1 December leaves December due.
 
 ## Nights, sessions and schedules
 

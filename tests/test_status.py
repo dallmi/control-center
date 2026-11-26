@@ -170,3 +170,65 @@ def test_to_dict_carries_raw_schedule_and_period(tmp_path):
     assert b["period"] == "month"
     assert c["schedule_raw"] == {"kind": "manual", "days": None, "n": None,
                                  "times": []}
+
+
+# ------------------------------------------------ month done by file name
+
+RX = "GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})"
+GED_PRE = (Check("new_file", "in/*.xlsx", "input", RX),)
+
+
+def ged_named():
+    return job(id="g", name="GEDULD", period="month", schedule=GED_S,
+               remind=5, pre=GED_PRE)
+
+
+def done_rec(started, periods):
+    r = rec("succeeded", started)
+    r.periods = list(periods)
+    return r
+
+
+def test_name_period_month_done_only_for_its_own_month():
+    j = ged_named()
+    nov = [done_rec(at("2026-11-10", "18:00"), ["2026-11"])]
+    assert due_state(j, nov, at("2026-11-11", "10:00"), HOLS).state == "done"
+    # On Dec 1 the November run does not make December done.
+    assert due_state(j, nov, at("2026-12-01", "10:00"), HOLS).state == "due"
+    # A corrected November file processed on Dec 1: December still open.
+    corr = [done_rec(at("2026-12-01", "18:00"), ["2026-11"])] + nov
+    s = due_state(j, corr, at("2026-12-01", "19:00"), HOLS)
+    assert s.state == "due"
+    assert "2026-12" in s.detail
+    assert due_state(j, corr, at("2026-12-06", "10:00"), HOLS).state == "overdue"
+    dec = [done_rec(at("2026-12-01", "18:00"), ["2026-12"])]
+    assert due_state(j, dec, at("2026-12-01", "19:00"), HOLS).state == "done"
+
+
+def test_name_period_counts_regardless_of_run_start():
+    j = ged_named()
+    early = [done_rec(at("2026-11-30", "18:00"), ["2026-12"])]
+    assert due_state(j, early, at("2026-12-06", "10:00"), HOLS).state == "done"
+
+
+def test_name_period_succeeded_without_periods_is_not_done():
+    j = ged_named()
+    runs = [done_rec(at("2026-12-02", "18:00"), [])]
+    assert due_state(j, runs, at("2026-12-03", "10:00"), HOLS).state == "due"
+
+
+def test_name_period_no_new_data_detail_wins():
+    j = ged_named()
+    nnd = rec("no_new_data", at("2026-12-03", "18:00"),
+              checks=[{"ok": False, "kind": "input", "detail": "no new file for X"}])
+    s = due_state(j, [nnd], at("2026-12-06", "10:00"), HOLS)
+    assert s == DueState("overdue", "no new file for X")
+
+
+def test_without_name_period_month_rule_is_unchanged():
+    j = job(id="g", period="month", schedule=GED_S, remind=5,
+            pre=(Check("new_file", "in/*.xlsx", "input"),))
+    runs = [rec("succeeded", at("2026-12-01", "18:00"))]
+    assert due_state(j, runs, at("2026-12-06", "10:00"), HOLS).state == "done"
+    s = due_state(j, [], at("2026-12-04", "10:00"), HOLS)
+    assert s == DueState("due", "")

@@ -24,7 +24,9 @@ SETTINGS_KEYS = frozenset({"projects", "conda_root", "conda_env", "remind_at",
 JOB_KEYS = frozenset({"id", "name", "cwd", "period", "schedule", "steps", "pre",
                       "post", "vars", "group", "follow_up", "remind_from_day"})
 STEP_KEYS = frozenset({"name", "cmd", "expect_output"})
-CHECK_KEYS = frozenset({"check", "glob", "path", "url", "kind"})
+CHECK_KEYS = frozenset({"check", "glob", "path", "url", "kind",
+                        "name_period"})
+PERIOD_GROUPS = ("y", "m")  # named groups a name_period regex must have
 BRACE_RE = re.compile(r"\{(\w+)\}")
 PCT_RE = re.compile(r"%([^%\s]+)%")
 
@@ -38,6 +40,9 @@ class Check:
     check: str
     target: str
     kind: str = "blocking"
+    # new_file only: regex with groups y and m that reads the month a file
+    # holds from its name (GEDULD_2026_11_30.xlsx -> 2026-11).
+    name_period: str | None = None
 
 
 @dataclass(frozen=True)
@@ -244,8 +249,30 @@ def _load_checks(raw: object, field: str, allowed: frozenset, jid: str,
         if kind not in KINDS:
             raise ConfigError(f"{w}: kind '{kind}' must be blocking or input")
         target = _expand(_str(c, keys[0], w), ctx, env, f"{w}.{keys[0]}")
-        out.append(Check(kind_name, target, kind))
+        out.append(Check(kind_name, target, kind,
+                         _name_period(c, kind_name, w)))
     return tuple(out)
+
+
+def _name_period(c: dict, kind_name: str, w: str) -> str | None:
+    if "name_period" not in c:
+        return None
+    if kind_name != "new_file":
+        raise ConfigError(f"{w}: name_period is only allowed on new_file checks")
+    value = c["name_period"]
+    if not isinstance(value, str):
+        raise ConfigError(f"{w}: name_period must be a string")
+    try:
+        rx = re.compile(value)
+    except re.error as e:
+        raise ConfigError(
+            f"{w}: name_period is not a valid regular expression: {e}") from e
+    missing = [g for g in PERIOD_GROUPS if g not in rx.groupindex]
+    if missing:
+        raise ConfigError(
+            f"{w}: name_period needs the named groups (?P<y>...) for the "
+            "year and (?P<m>...) for the month")
+    return value
 
 
 def _load_job(raw: dict, ctx, env) -> Job:

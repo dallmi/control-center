@@ -1,4 +1,5 @@
-"""File-based state store: run records, logs, locks with heartbeat, seen inputs.
+"""File-based state store: run records, logs, locks with heartbeat, seen
+inputs and a cache of input content hashes.
 
 State lives as plain files (possibly on a network drive shared by several
 machines), so liveness is judged by heartbeat age and, for records written by
@@ -21,6 +22,7 @@ REPLACE_ATTEMPTS = 5
 REPLACE_RETRY_DELAY = 0.2
 LOCK_OS_RETRIES = 3
 LOCK_RETRY_DELAY = 0.2
+HASH_CACHE_MAX = 2000  # entries kept in hash-cache.json, newest last
 
 
 class _Unavailable(Exception):
@@ -117,6 +119,9 @@ class RunRecord:
     reason: str = ""
     steps: list[StepResult] = field(default_factory=list)
     checks: list[dict] = field(default_factory=list)
+    # "YYYY-MM" months read from the names of the inputs a successful run
+    # processed (new_file checks with name_period).
+    periods: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -140,7 +145,47 @@ class RunRecord:
             reason=d.get("reason", ""),
             steps=[StepResult(**s) for s in d.get("steps", [])],
             checks=list(d.get("checks", [])),
+            periods=list(d.get("periods", [])),
         )
+
+
+class HashCache:
+    """Content hashes keyed by "path|size|mtime_ns", so a large input on a
+    network share is read once, not on every status poll.
+
+    Best effort: a missing or corrupt file counts as empty, and a failed
+    write only costs a re-read later. Each instance reads the file once;
+    a write merges with what other processes wrote meanwhile.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._data: dict[str, str] | None = None
+
+    def _read(self) -> dict[str, str]:
+        data = _read_json(self.path)
+        if not isinstance(data, dict):
+            return {}
+        return {k: v for k, v in data.items()
+                if isinstance(k, str) and isinstance(v, str)}
+
+    def get(self, key: str) -> str | None:
+        if self._data is None:
+            self._data = self._read()
+        return self._data.get(key)
+
+    def put(self, key: str, digest: str) -> None:
+        if self._data is None:
+            self._data = self._read()
+        self._data[key] = digest
+        merged = self._read()
+        merged.pop(key, None)
+        merged[key] = digest  # newest last, so trimming drops the oldest
+        keep = list(merged.items())[-HASH_CACHE_MAX:]
+        try:
+            _write_atomic(self.path, json.dumps(dict(keep)))
+        except OSError:
+            pass
 
 
 class Lock:
@@ -337,6 +382,9 @@ class StateStore:
         merged = self.read_seen(job_id) | set(fingerprints)
         _write_atomic(self.root / "seen" / f"{job_id}.json",
                       json.dumps(sorted(merged)))
+
+    def hash_cache(self) -> HashCache:
+        return HashCache(self.root / "hash-cache.json")
 
     # -- cancel flags -------------------------------------------------
 

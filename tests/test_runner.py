@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from control_center import runner, state
-from control_center.checks import fingerprint
+from control_center.checks import content_hash, fingerprint
 from control_center.config import Check, Config, Job, Schedule, Settings, Step
 from control_center.runner import run_job
 from control_center.state import StateStore
@@ -93,7 +93,7 @@ def test_success_writes_seen_and_notifies_on_scheduled(tmp_path, env):
     assert [s.exit_code for s in rec.steps] == [0, 0]
     assert rec.pid == os.getpid()
     assert rec.ended is not None
-    assert store.read_seen("j") == {fingerprint(src)}
+    assert store.read_seen("j") == {content_hash(src)}
     assert plat.notifications == [("Job: succeeded", "2 steps in 0 min")]
     assert [c["check"] for c in rec.checks] == ["new_file", "modified"]
     assert all(c["ok"] for c in rec.checks)
@@ -632,3 +632,214 @@ def test_http_check_defaults_to_platform(tmp_path, env):
     plat.http_code = 401
     assert run(make_cfg(tmp_path, job), "j", "manual", store,
                plat).outcome == "succeeded"
+
+
+# ------------------------------------------------------------ content hashes, input-driven runs
+
+def _input_job(tmp_path, steps=None, **kw):
+    (tmp_path / "in").mkdir(exist_ok=True)
+    return make_job(tmp_path, steps or [Step("A", py("open('ran.txt', 'a').write('x')"))],
+                    pre=[Check("new_file", "in/*.csv", "input")], **kw)
+
+
+def test_scheduled_input_job_in_done_period_runs_on_new_file(tmp_path, env):
+    store, plat = env
+    job = _input_job(tmp_path, period="month")
+    _succeeded_run(store, "j", datetime.now() - timedelta(seconds=5))
+    (tmp_path / "in" / "a.csv").write_text("fresh")
+    rec = run(make_cfg(tmp_path, job), "j", "scheduled", store, plat)
+    assert rec is not None and rec.outcome == "succeeded", rec
+    assert (tmp_path / "ran.txt").exists()
+
+
+def test_scheduled_input_job_in_done_period_without_file_is_no_new_data(
+        tmp_path, env):
+    store, plat = env
+    job = _input_job(tmp_path, period="month")
+    _succeeded_run(store, "j", datetime.now() - timedelta(seconds=5))
+    rec = run(make_cfg(tmp_path, job), "j", "scheduled", store, plat)
+    assert rec is not None and rec.outcome == "no_new_data"
+    assert not (tmp_path / "ran.txt").exists()
+    assert plat.notifications == []
+    outcomes = sorted(r.outcome for r in store.runs("j", datetime.now()))
+    assert outcomes == ["no_new_data", "succeeded"]
+
+
+def test_blocking_new_file_job_still_short_circuits(tmp_path, env):
+    store, plat = env
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "a.csv").write_text("x")
+    job = make_job(tmp_path, [Step("A", py("open('ran.txt', 'w')"))],
+                   period="month", pre=[Check("new_file", "in/*.csv")])
+    _succeeded_run(store, "j", datetime.now() - timedelta(seconds=5))
+    assert run(make_cfg(tmp_path, job), "j", "scheduled", store, plat) is None
+    assert not (tmp_path / "ran.txt").exists()
+
+
+def test_input_job_not_attempt_day_returns_none(tmp_path, env):
+    store, plat = env
+    job = _input_job(tmp_path,
+                     schedule=Schedule("days", "business", None, ("18:00",)))
+    (tmp_path / "in" / "a.csv").write_text("x")
+    saturday = datetime(2026, 11, 28, 18, 0)
+    assert run(make_cfg(tmp_path, job), "j", "scheduled", store, plat,
+               now=lambda: saturday) is None
+
+
+def test_identical_copy_after_success_is_no_new_data(tmp_path, env):
+    store, plat = env
+    job = _input_job(tmp_path)
+    cfg = make_cfg(tmp_path, job)
+    (tmp_path / "in" / "a.csv").write_text("same")
+    assert run(cfg, "j", "manual", store, plat).outcome == "succeeded"
+    (tmp_path / "in" / "a - Copy.csv").write_text("same")
+    assert run(cfg, "j", "manual", store, plat).outcome == "no_new_data"
+    (tmp_path / "in" / "a.csv").write_text("changed")
+    assert run(cfg, "j", "manual", store, plat).outcome == "succeeded"
+
+
+def test_runner_uses_the_hash_cache(tmp_path, env):
+    store, plat = env
+    job = _input_job(tmp_path)
+    (tmp_path / "in" / "a.csv").write_text("x")
+    run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    f = tmp_path / "in" / "a.csv"
+    st = f.stat()
+    assert store.hash_cache().get(f"{f}|{st.st_size}|{st.st_mtime_ns}") \
+        == content_hash(f)
+
+
+def test_legacy_seen_inputs_get_their_hash_on_success(tmp_path, env):
+    store, plat = env
+    job = _input_job(tmp_path)
+    old = tmp_path / "in" / "old.csv"
+    old.write_text("october")
+    store.write_seen("j", {fingerprint(old)})  # written by the old version
+    (tmp_path / "in" / "new.csv").write_text("november")
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded"
+    assert store.read_seen("j") == {
+        fingerprint(old), content_hash(old),
+        content_hash(tmp_path / "in" / "new.csv")}
+    # An identical copy of the old file is now recognised as well.
+    (tmp_path / "in" / "old copy.csv").write_text("october")
+    assert run(make_cfg(tmp_path, job), "j", "manual", store,
+               plat).outcome == "no_new_data"
+
+
+RX = "GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})"
+# Step 1 of GEDULD: rename the raw export to the name written in it.
+RENAME = py("import os; p = os.path.join('in', 'export.xlsx'); "
+            "name = open(p).read().split()[0]; "
+            "os.replace(p, os.path.join('in', name + '.xlsx'))")
+
+
+def _geduld(tmp_path, schedule=Schedule("days", "business", None, ("18:00",))):
+    (tmp_path / "in").mkdir(exist_ok=True)
+    return Job(id="g", name="GEDULD", cwd=tmp_path, period="month",
+               schedule=schedule, steps=(Step("Rename", RENAME),),
+               pre=(Check("new_file", "in/*.xlsx", "input", RX),), post=(),
+               vars={}, group=None, follow_up="", remind_from_day=5)
+
+
+def test_runner_records_periods_from_renamed_input(tmp_path, env):
+    store, plat = env
+    job = _geduld(tmp_path)
+    october = tmp_path / "in" / "GEDULD_2026_10_31.xlsx"
+    october.write_text("october")
+    store.write_seen("g", {content_hash(october)})  # processed last month
+    (tmp_path / "in" / "export.xlsx").write_text("GEDULD_2026_11_30 data")
+    rec = run(make_cfg(tmp_path, job), "g", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert (tmp_path / "in" / "GEDULD_2026_11_30.xlsx").exists()
+    assert rec.periods == ["2026-11"]
+    assert rec.reason == ""
+    assert store.get("g", rec.run_id, datetime.now()).periods == ["2026-11"]
+
+
+def test_success_without_month_in_name_says_so(tmp_path, env):
+    store, plat = env
+    job = _geduld(tmp_path)
+    (tmp_path / "in" / "export.xlsx").write_text("Unnamed data")
+    rec = run(make_cfg(tmp_path, job), "g", "scheduled", store, plat)
+    assert rec.outcome == "succeeded"
+    assert rec.periods == []
+    assert "no month" in rec.reason
+    assert plat.notifications == [("GEDULD: succeeded", rec.reason)]
+
+
+def test_owner_timeline_geduld(tmp_path, env):
+    """Nov 10 done; Nov 28 replaced file processed by the next attempt;
+    Dec 1 nothing new; Dec 6 overdue and reminded."""
+    from control_center.remind import reminder_lines
+    from control_center.status import due_state
+    store, plat = env
+    job = _geduld(tmp_path)
+    cfg = make_cfg(tmp_path, job)
+    export = tmp_path / "in" / "export.xlsx"
+
+    def sched(day, hm="18:00"):
+        t = datetime.fromisoformat(f"{day}T{hm}:00")
+        return run(cfg, "g", "scheduled", store, plat, now=lambda: t)
+
+    def due(day, hm):
+        t = datetime.fromisoformat(f"{day}T{hm}:00")
+        return due_state(job, store.runs("g", t), t, frozenset())
+
+    export.write_text("GEDULD_2026_11_10 first")
+    nov10 = sched("2026-11-10")
+    assert nov10.outcome == "succeeded" and nov10.periods == ["2026-11"]
+    assert due("2026-11-10", "19:00").state == "done"
+    assert sched("2026-11-11").outcome == "no_new_data"
+    assert due("2026-11-11", "19:00").state == "done"
+
+    # The owner drops a corrected November export on Saturday the 28th.
+    export.write_text("GEDULD_2026_11_28 corrected")
+    assert sched("2026-11-28") is None  # business-day schedule: no attempt
+    nov30 = sched("2026-11-30")  # Monday: the next attempt processes it
+    assert nov30.outcome == "succeeded" and nov30.periods == ["2026-11"]
+    assert (tmp_path / "in" / "GEDULD_2026_11_28.xlsx").exists()
+
+    dec1 = sched("2026-12-01")
+    assert dec1.outcome == "no_new_data"
+    assert due("2026-12-01", "19:00").state == "due"
+    assert due("2026-12-06", "10:00").state == "overdue"
+    t = datetime(2026, 12, 6, 10, 0)
+    lines = reminder_lines(cfg, store, t, None)
+    assert lines == ["GEDULD not run this month - no new file for in/*.xlsx"]
+
+
+def test_owner_timeline_replaced_on_attempt_day(tmp_path, env):
+    """With a daily schedule the 18:00 attempt on the 28th itself runs."""
+    store, plat = env
+    job = _geduld(tmp_path, Schedule("days", "daily", None, ("18:00",)))
+    cfg = make_cfg(tmp_path, job)
+    export = tmp_path / "in" / "export.xlsx"
+    export.write_text("GEDULD_2026_11_10 first")
+    t10 = datetime(2026, 11, 10, 18, 0)
+    assert run(cfg, "g", "scheduled", store, plat,
+               now=lambda: t10).outcome == "succeeded"
+    export.write_text("GEDULD_2026_11_10 corrected")  # same target name
+    t28 = datetime(2026, 11, 28, 18, 0)
+    rec = run(cfg, "g", "scheduled", store, plat, now=lambda: t28)
+    assert rec.outcome == "succeeded" and rec.periods == ["2026-11"]
+
+
+def test_heartbeat_continues_while_hashing_inputs(tmp_path, env, monkeypatch):
+    store, plat = env
+    job = _input_job(tmp_path)
+    for i in range(4):
+        (tmp_path / "in" / f"{i}.csv").write_text(f"data {i}")
+    orig_save = store.save
+    before_steps = []
+
+    def spy(rec):
+        if rec.outcome == "running" and rec.steps[0].status == "pending":
+            before_steps.append(rec.heartbeat)
+        return orig_save(rec)
+    monkeypatch.setattr(store, "save", spy)
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat,
+              monotonic=ticker(31))
+    assert rec.outcome == "succeeded"
+    # One beat per hashed file, then the usual one before the first step.
+    assert len(before_steps) == 4 + 1

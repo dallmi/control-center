@@ -94,3 +94,17 @@ def test_remind_empty_sends_nothing(tmp_path):
     assert remind(cfg, store, plat, at(MON, "07:00")) == []
     assert plat.notifications == []
     assert store.last_remind() == at(MON, "07:00")
+
+
+def test_corrected_november_run_keeps_december_reminder(tmp_path):
+    from control_center.config import Check
+    rx = "GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})"
+    ged = job(id="g", name="GEDULD", period="month", schedule=GED_S, remind=5,
+              pre=(Check("new_file", "in/*.xlsx", "input", rx),))
+    cfg, store = make(tmp_path, [ged])
+    r = store.new_run("g", "scheduled", ["s"], 1, at("2026-12-02", "18:00"))
+    r.outcome, r.periods = "succeeded", ["2026-11"]
+    store.save(r)
+    lines = reminder_lines(cfg, store, at("2026-12-06", "10:00"), None)
+    assert len(lines) == 1
+    assert lines[0].startswith("GEDULD not run this month")
