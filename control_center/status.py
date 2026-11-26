@@ -178,7 +178,8 @@ def _unmet_now(job: Job, store: StateStore, platform: Platform,
     local = [c for c in job.pre if c.check != "http_reachable"]
     done = iter(evaluate_pre(local, job.cwd, store.read_seen(job.id),
                              is_cloud_only=platform.is_cloud_only,
-                             http_get=_never_called, hasher=hasher))
+                             http_get=_never_called, hasher=hasher,
+                             peek=hasher.peek))
     results = []
     for c in job.pre:
         if c.check == "http_reachable":

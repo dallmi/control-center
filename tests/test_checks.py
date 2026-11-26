@@ -402,3 +402,59 @@ def test_month_files_without_name_period_is_empty(tmp_path):
     chk = [Check("new_file", "*.xlsx", "input")]
     got = month_files(chk, _pre(chk, tmp_path), tmp_path, content_hash, NO_CLOUD)
     assert got.periods == [] and got.missing == [] and got.ids == set()
+
+
+class _DictCache(dict):
+    def put(self, k, v):
+        self[k] = v
+
+
+def test_cloud_only_file_seen_by_cached_hash(tmp_path):
+    """A processed file OneDrive later frees up stays seen: the cache knows
+    its hash, and the placeholder is never opened."""
+    f = tmp_path / "export.csv"
+    f.write_text("processed")
+    cache = _DictCache()
+    hasher = cached_hasher(cache)
+    seen = {hasher(f)}  # what the successful run stored
+
+    def no_read(p):
+        raise AssertionError("cloud-only file was read")
+    reader = cached_hasher(cache, no_read)
+    chk = [Check("new_file", "*.csv", "input")]
+    res = _pre(chk, tmp_path, seen=seen, cloud=lambda p: True,
+               hasher=reader, peek=reader.peek)[0]
+    assert not res.ok
+    # Cache miss: falls back to the legacy fingerprint (new).
+    res = _pre(chk, tmp_path, seen=seen, cloud=lambda p: True,
+               hasher=reader, peek=cached_hasher(_DictCache()).peek)[0]
+    assert res.ok and res.fingerprints == [fingerprint(f)]
+
+
+def test_unreadable_file_seen_by_cached_hash(tmp_path):
+    f = tmp_path / "export.csv"
+    f.write_text("processed")
+    cache = _DictCache()
+    seen = {cached_hasher(cache)(f)}
+
+    def locked(p):
+        raise PermissionError(13, "sharing violation")
+    chk = [Check("new_file", "*.csv", "input")]
+    res = _pre(chk, tmp_path, seen=seen, hasher=locked,
+               peek=cached_hasher(cache).peek)[0]
+    assert not res.ok
+    assert "cannot read 1 file(s): export.csv" in res.detail
+    res = _pre(chk, tmp_path, seen=seen, hasher=locked,
+               peek=cached_hasher(_DictCache()).peek)[0]
+    assert res.ok and res.fingerprints == [fingerprint(f)]
+
+
+def test_peek_never_reads(tmp_path):
+    f = tmp_path / "a.csv"
+    f.write_text("x")
+    reads = []
+    h = cached_hasher(_DictCache(), lambda p: reads.append(p) or "0" * 64)
+    assert h.peek(f) is None
+    h(f)
+    assert h.peek(f) == "0" * 64
+    assert len(reads) == 1

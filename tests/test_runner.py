@@ -962,3 +962,20 @@ def test_heartbeat_continues_while_hashing_inputs(tmp_path, env, monkeypatch):
     assert rec.outcome == "succeeded"
     # One beat per hashed file, then the usual one before the first step.
     assert len(before_steps) == 4 + 1
+
+
+def test_processed_file_turned_cloud_only_stays_seen(tmp_path, env):
+    """OneDrive frees up space after the run: no new run, no skip."""
+    store, plat = env
+    (tmp_path / "in").mkdir()
+    f = tmp_path / "in" / "a.csv"
+    f.write_text("processed")
+    job = make_job(tmp_path, [Step("A", py("open('ran.txt', 'a').write('x')"))],
+                   pre=[Check("new_file", "in/*.csv", "input"),
+                        Check("files_local", "in/*.csv")])
+    cfg = make_cfg(tmp_path, job)
+    assert run(cfg, "j", "manual", store, plat).outcome == "succeeded"
+    plat.cloud_only.add(f)
+    rec = run(cfg, "j", "scheduled", store, plat)
+    assert rec.outcome == "no_new_data", rec.reason
+    assert plat.notifications == []

@@ -289,10 +289,17 @@ def cached_hasher(cache: _Cache,
                   ) -> Callable[[Path], str]:
     """A hasher that reads a file only when its path, size and mtime are
     not in `cache` yet. A file that changes while it is read is hashed but
-    not cached (the next call reads it again)."""
+    not cached (the next call reads it again). Its `peek(p)` gives the
+    cached hash, or None, without ever opening the file."""
+    def key_of(p: Path, st: os.stat_result) -> str:
+        return f"{p}|{st.st_size}|{st.st_mtime_ns}"
+
+    def peek(p: Path) -> str | None:
+        return cache.get(key_of(p, p.stat()))
+
     def hasher(p: Path) -> str:
         st = p.stat()
-        key = f"{p}|{st.st_size}|{st.st_mtime_ns}"
+        key = key_of(p, st)
         digest = cache.get(key)
         if digest is None:
             digest = (hash_file or content_hash)(p)
@@ -300,6 +307,7 @@ def cached_hasher(cache: _Cache,
             if (after.st_size, after.st_mtime_ns) == (st.st_size, st.st_mtime_ns):
                 cache.put(key, digest)
         return digest
+    hasher.peek = peek  # type: ignore[attr-defined]
     return hasher
 
 
@@ -417,17 +425,29 @@ def _resolve(target: str, cwd: Path) -> Path:
     return p if p.is_absolute() else Path(cwd) / p
 
 
+def _peek(peek: Callable[[Path], str | None] | None, p: Path) -> str | None:
+    if peek is None:
+        return None
+    try:
+        return peek(p)
+    except OSError:
+        return None
+
+
 def _new_inputs(target: str, cwd: Path, seen: set[str],
                 hasher: Callable[[Path], str],
                 is_cloud_only: Callable[[Path], bool],
+                peek: Callable[[Path], str | None] | None = None,
                 ) -> tuple[list[InputFile], list[str]]:
     """(unseen inputs, names of files that could not be read).
 
     A file is seen when its legacy fingerprint (tried first, so old inputs
     are not read) or its content hash is in `seen`. A cloud-only file is
     never opened, and a file that cannot be read (a sharing violation)
-    is not dropped: both count by their legacy fingerprint. A file
-    vanishing between the glob and the read is skipped.
+    is not dropped: both count by the hash `peek` finds in the cache
+    without reading (a processed file OneDrive later frees up stays seen),
+    else by their legacy fingerprint. A file vanishing between the glob
+    and the read is skipped.
     """
     new: list[InputFile] = []
     unreadable: list[str] = []
@@ -442,13 +462,16 @@ def _new_inputs(target: str, cwd: Path, seen: set[str],
         ident = _legacy(p.name, st)
         if ident in seen:
             continue
-        if not is_cloud_only(p):
+        if is_cloud_only(p):
+            ident = _peek(peek, p) or ident
+        else:
             try:
                 ident = hasher(p)
             except FileNotFoundError:
                 continue
             except OSError:
-                unreadable.append(p.name)  # stays new by its fingerprint
+                unreadable.append(p.name)
+                ident = _peek(peek, p) or ident
         if ident in seen or any(i.id == ident for i in new):
             continue
         new.append(InputFile(p.name, st.st_size, st.st_mtime_ns, ident))
@@ -458,13 +481,14 @@ def _new_inputs(target: str, cwd: Path, seen: set[str],
 def _eval_pre_one(c: Check, cwd: Path, seen: set[str],
                   is_cloud_only: Callable[[Path], bool],
                   http_get: Callable[[str, float], int | None],
-                  hasher: Callable[[Path], str]) -> CheckResult:
+                  hasher: Callable[[Path], str],
+                  peek: Callable[[Path], str | None] | None) -> CheckResult:
     def res(ok: bool, detail: str) -> CheckResult:
         return CheckResult(c.check, c.target, c.kind, ok, detail)
 
     if c.check == "new_file":
         new, unreadable = _new_inputs(c.target, cwd, seen, hasher,
-                                      is_cloud_only)
+                                      is_cloud_only, peek)
         note = (f"; cannot read {len(unreadable)} file(s): "
                 f"{', '.join(unreadable)}" if unreadable else "")
         if new:
@@ -497,11 +521,13 @@ def evaluate_pre(checks: Sequence[Check], cwd: Path, seen: set[str], *,
                  is_cloud_only: Callable[[Path], bool],
                  http_get: Callable[[str, float], int | None],
                  hasher: Callable[[Path], str] = content_hash,
+                 peek: Callable[[Path], str | None] | None = None,
                  ) -> list[CheckResult]:
     """Evaluate every precondition; never short-circuits. `hasher` gives a
     file's content hash (pass a cached_hasher to avoid re-reading);
-    `is_cloud_only` also keeps new_file from opening OneDrive placeholders."""
-    return [_eval_pre_one(c, cwd, seen, is_cloud_only, http_get, hasher)
+    `is_cloud_only` also keeps new_file from opening OneDrive placeholders;
+    `peek` (a cached_hasher's) looks up a hash without reading the file."""
+    return [_eval_pre_one(c, cwd, seen, is_cloud_only, http_get, hasher, peek)
             for c in checks]
 
 
@@ -1846,7 +1872,8 @@ class _Run:
         seen = self.store.read_seen(job.id)
         pre = evaluate_pre(job.pre, job.cwd, seen,
                            is_cloud_only=self.platform.is_cloud_only,
-                           http_get=self.http_get, hasher=self.hasher)
+                           http_get=self.http_get, hasher=self.hasher,
+                           peek=self._hash.peek)
         self._cache.flush()
         rec.checks = [r.to_dict() for r in pre]
         missing_input = unmet(pre, "input")
@@ -4133,7 +4160,8 @@ def _unmet_now(job: Job, store: StateStore, platform: Platform,
     local = [c for c in job.pre if c.check != "http_reachable"]
     done = iter(evaluate_pre(local, job.cwd, store.read_seen(job.id),
                              is_cloud_only=platform.is_cloud_only,
-                             http_get=_never_called, hasher=hasher))
+                             http_get=_never_called, hasher=hasher,
+                             peek=hasher.peek))
     results = []
     for c in job.pre:
         if c.check == "http_reachable":

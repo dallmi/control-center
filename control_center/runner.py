@@ -142,7 +142,8 @@ class _Run:
         seen = self.store.read_seen(job.id)
         pre = evaluate_pre(job.pre, job.cwd, seen,
                            is_cloud_only=self.platform.is_cloud_only,
-                           http_get=self.http_get, hasher=self.hasher)
+                           http_get=self.http_get, hasher=self.hasher,
+                           peek=self._hash.peek)
         self._cache.flush()
         rec.checks = [r.to_dict() for r in pre]
         missing_input = unmet(pre, "input")
