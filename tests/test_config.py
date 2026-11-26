@@ -230,6 +230,10 @@ def test_example_file_parses():
     assert cfg.job("geduld").remind_from_day == 5
     assert cfg.job("cplan_stop").schedule == Schedule("manual")
     assert len(cfg.job("brightcove").steps) == 6
+    assert cfg.job("brightcove").post == (Check(
+        "modified",
+        "UnifiedPipeline\\output\\brightcove_dashboard_standalone.html"),)
+    assert cfg.job("geduld").steps[0].cmd.endswith("--rename --no-open")
 
 
 # ------------------------------------------------ strict loading (final review)

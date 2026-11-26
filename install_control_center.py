@@ -3776,6 +3776,8 @@ FILES['jobs.example.toml'] = r'''# Control Center job definitions. Copy to jobs.
 # - No recursive globs ('**'): only '*' and '?' within one folder.
 
 [settings]
+# `projects` must be a drive-letter path (X:\...), not a UNC path (\\server\...):
+# steps run through cmd.exe, which cannot use a UNC working directory.
 projects   = 'X:\path\to\Projects'
 conda_root = '%LOCALAPPDATA%\Anaconda'
 conda_env  = 'Analytics'          # {conda_python} = <conda_root>\envs\<conda_env>\python.exe
@@ -3814,7 +3816,7 @@ period   = 'month'
 schedule = { days = 'business', times = ['18:00'] }
 remind_from_day = 5               # reminder from the 5th if still not done
 steps = [
-  { name = 'Profile export', cmd = 'python scripts\profile_geduld_xlsx.py --rename' },
+  { name = 'Profile export', cmd = 'python scripts\profile_geduld_xlsx.py --rename --no-open' },
   { name = 'Process history', cmd = 'python scripts\process_hr_history.py' },
   { name = 'Build dashboard', cmd = 'python scripts\build_standalone_dashboard.py' },
 ]
@@ -3845,7 +3847,7 @@ pre = [
   { check = 'http_reachable', url = 'https://cms.api.brightcove.com/v1/accounts' },
 ]
 post = [
-  { check = 'modified', glob = 'UnifiedPipeline\dashboard\*.html' },
+  { check = 'modified', path = 'UnifiedPipeline\output\brightcove_dashboard_standalone.html' },
 ]
 
 [[job]]
@@ -3878,7 +3880,7 @@ def main(argv):
     # CRLF line endings.
     lines = [
         "@echo off",
-        'cd /d "%~dp0"',
+        'pushd "%~dp0"',  # unlike cd /d, also works on a UNC path
         '"' + sys.executable + '" -m control_center %*',
         "if errorlevel 1 pause",
     ]

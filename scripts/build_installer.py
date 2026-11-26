@@ -52,7 +52,7 @@ def main(argv):
     # CRLF line endings.
     lines = [
         "@echo off",
-        'cd /d "%~dp0"',
+        'pushd "%~dp0"',  # unlike cd /d, also works on a UNC path
         '"' + sys.executable + '" -m control_center %*',
         "if errorlevel 1 pause",
     ]
@@ -73,8 +73,12 @@ if __name__ == "__main__":
 
 
 def bundled_files() -> dict[str, str]:
+    """Installer key (posix path) -> text of every file the app needs.
+    Caches and dotfiles (.DS_Store and the like) are left out."""
     paths = [p for p in (ROOT / "control_center").rglob("*")
-             if p.is_file() and "__pycache__" not in p.parts]
+             if p.is_file() and "__pycache__" not in p.parts
+             and not any(part.startswith(".")
+                         for part in p.relative_to(ROOT).parts)]
     paths.append(ROOT / "jobs.example.toml")
     files = {}
     for p in paths:

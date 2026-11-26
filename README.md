@@ -7,35 +7,51 @@ through Windows Task Scheduler so they happen while the user is away.
 
 ## Install on the work machine
 
-No git, no downloads: the whole app travels as one pure-ASCII file.
+No git, no downloads: the whole app travels as one pure-ASCII file. It needs
+Python 3.11 or newer (standard library only).
 
 1. Copy the content of `install_control_center.py` into a file of that name on
    the work machine (next to the projects, on the network drive).
 2. Run it with the interpreter the jobs should use, the Conda `Analytics` one:
-   `python install_control_center.py` (or `... <target_dir>`). It writes the
+   open the Anaconda Prompt, then
+
+   ```bat
+   conda activate Analytics
+   cd /d X:\path\to\control-center
+   python install_control_center.py
+   ```
+
+   (or `python install_control_center.py <target_dir>`). It writes the
    `control_center/` package, `jobs.example.toml` and `control-center.cmd`, which
    pins that interpreter.
 3. `control-center.cmd init` creates `jobs.toml` from the example and the
    Startup shortcut `Control Center sign-in`.
-4. Edit `jobs.toml`: set `projects` (and check the paths in the job checks).
-5. `control-center.cmd serve` starts the UI at `http://127.0.0.1:8790/`,
-   registers the schedules and opens the browser.
+4. Edit `jobs.toml` and save it as UTF-8 (Notepad: "Save as", encoding UTF-8).
+   Set `projects` under `[settings]` to a drive-letter path such as
+   `X:\path\to\Projects`, not a UNC path (`\\server\share\...`): steps run
+   through cmd.exe, which cannot use a UNC working directory. Check the paths
+   in the job checks as well.
+5. `control-center.cmd serve` (or just `control-center.cmd`, for example by
+   double-click) starts the UI at `http://127.0.0.1:8790/`, registers the
+   schedules and opens the browser.
 
 The installer is generated. After changing the app, run
 `python scripts/build_installer.py` (`--check` fails when it is stale).
 
 ### Updating
 
-Paste the new `install_control_center.py` over the old one and run it again. It
-overwrites the program files and `control-center.cmd`, and never touches
-`jobs.toml` or `state/`. Restart `serve` afterwards.
+Paste the new `install_control_center.py` over the old one and run it again,
+from the same Anaconda Prompt with `Analytics` activated: `control-center.cmd`
+is rewritten to pin whichever interpreter ran the installer. It overwrites the
+program files and `control-center.cmd`, and never touches `jobs.toml` or
+`state/`. Restart `serve` afterwards.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `control-center.cmd init` | creates `jobs.toml` (kept if present) and the Startup shortcut |
-| `control-center.cmd serve` | local web UI on `127.0.0.1`, syncs the schedules first |
+| `control-center.cmd serve` | local web UI on `127.0.0.1`, syncs the schedules first (also what a bare `control-center.cmd` does) |
 | `control-center.cmd run <job>` | runs one job once (Task Scheduler calls it with `--trigger scheduled`) |
 | `control-center.cmd remind` | syncs the schedules, then shows the reminder toast |
 | `control-center.cmd sync-schedules` | makes Task Scheduler match `jobs.toml` |
@@ -46,7 +62,9 @@ overwrites the program files and `control-center.cmd`, and never touches
   overwritten by the installer.
 - `state/` next to the app: `runs/` (one JSON record per run), `logs/`,
   `locks/`, `seen/`. Plain files, because SQLite locking is unreliable on a
-  network share. The newest 50 runs per job are kept.
+  network share. The newest 50 runs per job are kept. A scheduled run or the
+  reminder that crashes unexpectedly (no console under `pythonw`) shows a
+  notification and appends the traceback to `state/cli-errors.log`.
 - Task Scheduler: tasks named `CC-<job id>` plus `CC-remind`. Nothing else in
   Task Scheduler is ever modified or deleted.
 
@@ -71,6 +89,11 @@ sign out: signing out ends the session and nothing runs until the next
 sign-in. The Startup shortcut runs `remind` at sign-in, which re-syncs the
 schedules and shows what is due.
 
+Catch-up after sign-in only helps schedules that attempt every (business) day:
+a missed attempt runs later the same day. A missed attempt of an Nth-business-day
+or day-N schedule is not run on a later day; the job then shows as overdue and
+the reminder says so, so start it with Run.
+
 ## Manual checklist on Windows
 
 The Windows adapters are tested with fakes; verify them by hand on the work
@@ -85,6 +108,12 @@ machine once after installing:
 - [ ] The Startup shortcut `Control Center sign-in` exists, and a deleted
       `CC-cplan` is re-registered at the next sign-in.
 - [ ] A CPLAN run sets `CPLAN_PYTHON` (the Analytics interpreter) for its steps.
+- [ ] The Brightcove reachability check reports reached: in the run view
+      the `http_reachable` check is met with `HTTP <code>` (401 without a
+      token is fine), not `no answer from ...`.
+- [ ] After a missed attempt (PC off or network disabled over the scheduled
+      time; do not sign out to test this), sign in and confirm the job ran
+      within a few minutes.
 
 ## Scheduling probe
 

@@ -1,4 +1,5 @@
 """The copy-paste installer must reproduce the app sources exactly."""
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -7,11 +8,16 @@ ROOT = Path(__file__).resolve().parent.parent
 INSTALLER = ROOT / "install_control_center.py"
 
 
+def _builder():
+    spec = importlib.util.spec_from_file_location(
+        "build_installer", ROOT / "scripts" / "build_installer.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _bundled():
-    files = [p for p in (ROOT / "control_center").rglob("*")
-             if p.is_file() and "__pycache__" not in p.parts]
-    files.append(ROOT / "jobs.example.toml")
-    return files
+    return [ROOT / key for key in _builder().bundled_files()]
 
 
 def _install(target):
@@ -39,6 +45,7 @@ def test_installer_roundtrip(tmp_path):
     assert b"-m control_center" in cmd
     assert cmd.count(b"\r\n") == cmd.count(b"\n") == 4
     assert cmd.startswith(b"@echo off\r\n")
+    assert b'pushd "%~dp0"\r\n' in cmd and b"cd /d" not in cmd
     assert sys.executable.encode("ascii", "replace") in cmd
 
 
@@ -49,3 +56,17 @@ def test_installer_keeps_jobs_toml_and_state(tmp_path):
     _install(tmp_path)
     assert (tmp_path / "jobs.toml").read_text() == "mine = 1\n"
     assert (tmp_path / "state" / "x.json").read_text() == "{}"
+
+
+def test_dotfiles_are_not_bundled(tmp_path):
+    (tmp_path / "control_center" / "static").mkdir(parents=True)
+    (tmp_path / "control_center" / "static" / "index.html").write_text("x")
+    (tmp_path / "control_center" / "static" / ".DS_Store").write_bytes(
+        b"\x00\xffbinary")
+    (tmp_path / "control_center" / "__pycache__").mkdir()
+    (tmp_path / "control_center" / "__pycache__" / "a.pyc").write_bytes(b"\xff")
+    (tmp_path / "jobs.example.toml").write_text("# example\n")
+    builder = _builder()
+    builder.ROOT = tmp_path
+    assert list(builder.bundled_files()) == [
+        "control_center/static/index.html", "jobs.example.toml"]
