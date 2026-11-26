@@ -584,3 +584,51 @@ def test_non_utf8_output_does_not_crash(tmp_path, env):
                                    expect_output="RESULT: all files current")])
     rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
     assert rec.outcome == "succeeded", rec.reason
+
+
+def test_input_renamed_by_step_is_not_new_next_time(tmp_path, env):
+    """GEDULD step 1 renames its export in place (same size and mtime)."""
+    store, plat = env
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "export.xlsx").write_text("data")
+    (tmp_path / "in" / "~$export.xlsx").write_text("excel lock")
+    rename = py("import os; os.rename(os.path.join('in', 'export.xlsx'), "
+                "os.path.join('in', 'GEDULD_2026_11_01.xlsx'))")
+    job = make_job(tmp_path, [Step("Rename", rename)],
+                   pre=[Check("new_file", "in/*.xlsx", "input")])
+    cfg = make_cfg(tmp_path, job)
+
+    first = run(cfg, "j", "manual", store, plat)
+    assert first.outcome == "succeeded", first.reason
+    assert (tmp_path / "in" / "GEDULD_2026_11_01.xlsx").exists()
+
+    second = run(cfg, "j", "manual", store, plat)
+    assert second.outcome == "no_new_data", second.reason
+    assert second.steps[0].status == "not_run"
+
+
+def test_new_run_error_releases_locks_and_propagates(tmp_path, env,
+                                                     monkeypatch):
+    store, plat = env
+    job = make_job(tmp_path, [Step("A", py("pass"))], group="g")
+
+    def broken(*a, **k):
+        raise OSError("share gone")
+    monkeypatch.setattr(store, "new_run", broken)
+    with pytest.raises(OSError, match="share gone"):
+        run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert lock_files(store) == []
+    assert plat.notifications == []
+
+
+def test_http_check_defaults_to_platform(tmp_path, env):
+    store, plat = env
+    plat.http_code = None
+    job = make_job(tmp_path, [Step("A", py("pass"))],
+                   pre=[Check("http_reachable", "https://api.example.org/")])
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "skipped"
+    assert plat.http_calls == [("https://api.example.org/", 20.0)]
+    plat.http_code = 401
+    assert run(make_cfg(tmp_path, job), "j", "manual", store,
+               plat).outcome == "succeeded"

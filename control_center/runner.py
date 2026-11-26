@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import BinaryIO, Callable
 
 from control_center.checks import (
-    CheckResult, default_http_get, evaluate_post, evaluate_pre, unmet,
+    CheckResult, evaluate_post, evaluate_pre, renamed_inputs, unmet,
 )
 from control_center.commands import build_command, step_env
 from control_center.config import Config, Job, Settings, Step
@@ -160,6 +160,9 @@ class _Run:
 
         fps = {fp for r in pre if r.check == "new_file" for fp in r.fingerprints}
         if fps:
+            # A step may rename its input in place (same size and mtime):
+            # remember the new name too, or it would count as new next time.
+            fps |= renamed_inputs(job.pre, job.cwd, fps)
             self.store.write_seen(job.id, fps)
         self.finish("succeeded")
 
@@ -238,12 +241,18 @@ class _Run:
 def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
             platform: Platform, *, now: Callable[[], datetime] = datetime.now,
             build: Callable[[Step, Settings], str] = build_command,
-            http_get=default_http_get,
+            http_get: Callable[[str, float], int | None] | None = None,
             poll_seconds: float = 1.0,
             monotonic: Callable[[], float] = time.monotonic,
             ) -> RunRecord | None:
-    """Run one job once. Returns None when there was nothing to do."""
+    """Run one job once. Returns None when there was nothing to do.
+
+    `http_get` defaults to the platform's check, which on Windows goes
+    through the system proxy the way the probe verified.
+    """
     job = cfg.job(job_id)
+    if http_get is None:
+        http_get = platform.http_status
     at = now()
     if trigger == "scheduled":
         if not is_attempt_day(job.schedule, at.date(), cfg.settings.holidays):
@@ -260,6 +269,7 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
         print(f"{job.id}: another run holds the job lock; not started")
         return None
     locks = [job_lock]
+    rec: RunRecord | None = None
     try:
         if job.group:
             group_lock = store.acquire(f"group-{job.group}", pid, at)
@@ -269,6 +279,8 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
                 return None
             locks.append(group_lock)
 
+        # An error here propagates to the caller after the locks are
+        # released; there is no record yet to finish or notify.
         rec = store.new_run(job.id, trigger, [s.name for s in job.steps],
                             pid, at)
         run = _Run(cfg, job, store, platform, rec, locks, now, build,

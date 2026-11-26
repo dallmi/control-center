@@ -26,7 +26,7 @@ class FakePlatform:
     """In-memory Platform; every call is recorded for assertions."""
 
     def __init__(self, cloud_only: set[Path] | None = None,
-                 name: str = "TEST-PC"):
+                 name: str = "TEST-PC", http_code: int | None = 200):
         self.notifications: list[tuple[str, str]] = []
         self.killed: list[int] = []
         self.cloud_only = set(cloud_only or ())
@@ -35,6 +35,8 @@ class FakePlatform:
         self.shortcuts: list[tuple[str, str, str, str]] = []
         self.spawned: list[tuple[list[str], Path]] = []
         self._name = name
+        self.http_code = http_code  # what http_status answers; None = no answer
+        self.http_calls: list[tuple[str, float]] = []
 
     def notify(self, title: str, body: str) -> None:
         self.notifications.append((title, body))
@@ -73,6 +75,10 @@ class FakePlatform:
 
     def computer_name(self) -> str:
         return self._name
+
+    def http_status(self, url: str, timeout: float) -> int | None:
+        self.http_calls.append((url, timeout))
+        return self.http_code
 
     def spawn_detached(self, argv: list[str], cwd: Path) -> int:
         self.spawned.append((list(argv), Path(cwd)))

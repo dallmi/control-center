@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -50,6 +51,8 @@ class Platform(Protocol):
     def computer_name(self) -> str: ...
 
     def spawn_detached(self, argv: list[str], cwd: Path) -> int: ...
+
+    def http_status(self, url: str, timeout: float) -> int | None: ...
 
 
 # ------------------------------------------------------------ script builders
@@ -186,6 +189,45 @@ def shortcut_script(path: str, target: str, arguments: str,
     ])
 
 
+def http_status_script(url: str, timeout: float) -> str:
+    """PowerShell that requests `url` through the system proxy with the
+    signed-in user's credentials (what the probe verified on the target
+    machine). Prints `STATUS <code>` for any HTTP answer, else `NONE`."""
+    seconds = max(1, int(round(timeout)))
+    return "\n".join([
+        "$ErrorActionPreference = 'Continue'",
+        f"$url = {ps_quote(url)}",
+        "try {",
+        "    $proxy = [System.Net.WebRequest]::GetSystemWebProxy()",
+        "    $proxy.Credentials = "
+        "[System.Net.CredentialCache]::DefaultNetworkCredentials",
+        "    [System.Net.WebRequest]::DefaultWebProxy = $proxy",
+        "    $resp = Invoke-WebRequest -Uri $url -UseBasicParsing "
+        f"-UseDefaultCredentials -TimeoutSec {seconds} -ErrorAction Stop",
+        "    Write-Output ('STATUS ' + [int]$resp.StatusCode)",
+        "} catch [System.Net.WebException] {",
+        "    $resp = $_.Exception.Response",
+        "    if ($resp) { Write-Output ('STATUS ' + [int]$resp.StatusCode) }",
+        "    else { Write-Output 'NONE' }",
+        "} catch {",
+        "    # PowerShell 7 raises HttpResponseException instead.",
+        "    $resp = $_.Exception.Response",
+        "    if ($resp -and $resp.StatusCode) "
+        "{ Write-Output ('STATUS ' + [int]$resp.StatusCode) }",
+        "    else { Write-Output 'NONE' }",
+        "}",
+    ]) + "\n"
+
+
+_STATUS_RE = re.compile(r"^STATUS ([0-9]{3})\s*$", re.MULTILINE)
+
+
+def parse_http_status(stdout: str | None) -> int | None:
+    """The status code printed by http_status_script, else None."""
+    m = _STATUS_RE.search(stdout or "")
+    return int(m.group(1)) if m else None
+
+
 def parse_task_names(stdout: str, prefix: str) -> list[str]:
     """Task names from `schtasks /Query /FO CSV /NH` output, filtered by
     prefix (case-insensitive), leading backslash stripped, no duplicates."""
@@ -256,6 +298,13 @@ class WindowsPlatform:
             raise RuntimeError(
                 f"{what} failed (exit {r.returncode}): "
                 f"{(r.stdout or '') + (r.stderr or '')}".strip())
+
+    def http_status(self, url: str, timeout: float) -> int | None:
+        try:
+            r = self._run_ps(http_status_script(url, timeout))
+        except Exception:  # timeout, PowerShell missing: no answer
+            return None
+        return parse_http_status(r.stdout)
 
     def notify(self, title: str, body: str) -> None:
         try:
@@ -391,6 +440,10 @@ class PosixPlatform:
 
     def is_cloud_only(self, path: Path) -> bool:
         return False
+
+    def http_status(self, url: str, timeout: float) -> int | None:
+        from control_center.checks import default_http_get
+        return default_http_get(url, timeout)
 
     def create_startup_shortcut(self, name: str, target: str, arguments: str,
                                 workdir: str) -> None:

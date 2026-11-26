@@ -4,7 +4,7 @@ from pathlib import Path
 
 from control_center.platform import (
     PosixPlatform, TaskSpec, WindowsPlatform, parse_task_names, ps_quote, TaskTrigger, current_platform, register_script,
-    shortcut_script, toast_script,
+    shortcut_script, toast_script, http_status_script, parse_http_status,
 )
 
 
@@ -182,3 +182,55 @@ def test_windows_notify_never_raises(monkeypatch, capsys):
     monkeypatch.setattr(subprocess, "run", boom)
     WindowsPlatform().notify("t", "b")
     assert "notify failed" in capsys.readouterr().out
+
+
+def test_http_status_script_uses_system_proxy():
+    script = http_status_script("https://api.example.org/v1?a='b'", 20.0)
+    script.encode("ascii")
+    assert script.startswith("$ErrorActionPreference = 'Continue'\n")
+    assert "[System.Net.WebRequest]::GetSystemWebProxy()" in script
+    assert "[System.Net.CredentialCache]::DefaultNetworkCredentials" in script
+    assert ("Invoke-WebRequest -Uri $url -UseBasicParsing "
+            "-UseDefaultCredentials -TimeoutSec 20 -ErrorAction Stop") in script
+    assert "catch [System.Net.WebException]" in script
+    assert "$_.Exception.Response" in script
+    assert "$url = 'https://api.example.org/v1?a=''b'''" in script
+    assert "'NONE'" in script
+
+
+def test_parse_http_status():
+    assert parse_http_status("STATUS 401\r\n") == 401
+    assert parse_http_status("warning text\nSTATUS 200\n") == 200
+    assert parse_http_status("NONE\n") is None
+    assert parse_http_status("") is None
+    assert parse_http_status(None) is None
+    assert parse_http_status("STATUS abc\n") is None
+
+
+def test_windows_http_status(monkeypatch):
+    seen = {}
+
+    def fake_run(argv, **kw):
+        path = Path(argv[argv.index("-File") + 1])
+        seen["text"] = path.read_text(encoding="utf-8-sig")
+        return subprocess.CompletedProcess(argv, 0, "STATUS 401\r\n", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert WindowsPlatform().http_status("https://x.example/", 20.0) == 401
+    assert "GetSystemWebProxy" in seen["text"]
+
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "NONE\r\n", ""))
+    assert WindowsPlatform().http_status("https://x.example/", 20.0) is None
+
+    def boom(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 60)
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert WindowsPlatform().http_status("https://x.example/", 20.0) is None
+
+
+def test_posix_http_status_uses_urllib(monkeypatch, tmp_path):
+    from control_center import checks
+    monkeypatch.setattr(checks, "default_http_get", lambda u, t: 204)
+    assert PosixPlatform(tmp_path).http_status("http://x/", 20.0) == 204

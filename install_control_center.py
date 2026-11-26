@@ -173,15 +173,15 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
-from control_center.config import Check
+# The check names per phase live in config (which validates them at load
+# time; config cannot import this module) and are re-exported from here.
+from control_center.config import POST_CHECKS, PRE_CHECKS, Check  # noqa: F401
 
 HTTP_TIMEOUT = 20.0
 _SEPS = {"/", "\\", os.sep} | ({os.altsep} if os.altsep else set())
-
-PRE_CHECKS = {"new_file", "files_local", "exists", "http_reachable"}
-POST_CHECKS = {"modified"}
+LOCK_FILE_PREFIX = "~$"  # Excel's owner file next to an open workbook
 
 
 @dataclass
@@ -202,8 +202,44 @@ def fingerprint(p: Path) -> str:
     return f"{p.name}|{st.st_size}|{int(st.st_mtime)}"
 
 
+def _fingerprints(paths: Iterable[Path]) -> list[str]:
+    """Fingerprints of the files that still exist (one may vanish between
+    the glob and the stat)."""
+    out = []
+    for p in paths:
+        try:
+            out.append(fingerprint(p))
+        except FileNotFoundError:
+            continue
+    return out
+
+
+def _size_and_mtime(fp: str) -> str:
+    _name, size, mtime = fp.rsplit("|", 2)
+    return f"{size}|{mtime}"
+
+
+def renamed_inputs(checks: Sequence[Check], cwd: Path,
+                   before: Iterable[str]) -> set[str]:
+    """Fingerprints of files that now match a new_file glob and share size
+    and mtime with one of the `before` fingerprints: the inputs a run
+    renamed in place, so they do not count as new next time."""
+    sigs = {_size_and_mtime(fp) for fp in before}
+    if not sigs:
+        return set()
+    found = set()
+    for c in checks:
+        if c.check != "new_file":
+            continue
+        for fp in _fingerprints(expand_glob(c.target, cwd)):
+            if _size_and_mtime(fp) in sigs:
+                found.add(fp)
+    return found
+
+
 def expand_glob(target: str, cwd: Path) -> list[Path]:
-    """Expand a glob; relative targets resolve against cwd.
+    """Expand a glob; relative targets resolve against cwd. Excel lock files
+    (names starting with ~$) never match.
 
     Only the leading part without wildcards is escaped, so names such as
     "Projects (old)" or "data [x]" match literally while "*.csv" still expands.
@@ -218,7 +254,8 @@ def expand_glob(target: str, cwd: Path) -> list[Path]:
         first = last if "[" in full[last:] else len(full)
     cut = max((c for c in cuts if c <= first), default=0)
     pattern = glob.escape(full[:cut]) + full[cut:]
-    return sorted(Path(m) for m in glob.glob(pattern, recursive=False))
+    return sorted(Path(m) for m in glob.glob(pattern, recursive=False)
+                  if not os.path.basename(m).startswith(LOCK_FILE_PREFIX))
 
 
 def _resolve(target: str, cwd: Path) -> Path:
@@ -233,7 +270,7 @@ def _eval_pre_one(c: Check, cwd: Path, seen: set[str],
         return CheckResult(c.check, c.target, c.kind, ok, detail, fps or [])
 
     if c.check == "new_file":
-        new = [fingerprint(p) for p in expand_glob(c.target, cwd)]
+        new = _fingerprints(expand_glob(c.target, cwd))
         new = [f for f in new if f not in seen]
         if new:
             return res(True, f"{len(new)} new file(s)", new)
@@ -273,7 +310,8 @@ def evaluate_post(checks: Sequence[Check], cwd: Path,
     for c in checks:
         if c.check != "modified":
             raise ValueError(f"not a postcondition: {c.check}")
-        fresh = [p for p in expand_glob(c.target, cwd) if p.stat().st_mtime >= started]
+        fresh = [p for p in expand_glob(c.target, cwd)
+                 if _mtime(p) >= started]
         if fresh:
             results.append(CheckResult(c.check, c.target, c.kind, True,
                                        f"{len(fresh)} file(s) written"))
@@ -281,6 +319,13 @@ def evaluate_post(checks: Sequence[Check], cwd: Path,
             results.append(CheckResult(c.check, c.target, c.kind, False,
                                        f"not written by this run: {c.target}"))
     return results
+
+
+def _mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except FileNotFoundError:
+        return float("-inf")  # vanished: certainly not written by this run
 
 
 def default_http_get(url: str, timeout: float) -> int | None:
@@ -840,6 +885,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -886,6 +932,8 @@ class Platform(Protocol):
     def computer_name(self) -> str: ...
 
     def spawn_detached(self, argv: list[str], cwd: Path) -> int: ...
+
+    def http_status(self, url: str, timeout: float) -> int | None: ...
 
 
 # ------------------------------------------------------------ script builders
@@ -1022,6 +1070,45 @@ def shortcut_script(path: str, target: str, arguments: str,
     ])
 
 
+def http_status_script(url: str, timeout: float) -> str:
+    """PowerShell that requests `url` through the system proxy with the
+    signed-in user's credentials (what the probe verified on the target
+    machine). Prints `STATUS <code>` for any HTTP answer, else `NONE`."""
+    seconds = max(1, int(round(timeout)))
+    return "\n".join([
+        "$ErrorActionPreference = 'Continue'",
+        f"$url = {ps_quote(url)}",
+        "try {",
+        "    $proxy = [System.Net.WebRequest]::GetSystemWebProxy()",
+        "    $proxy.Credentials = "
+        "[System.Net.CredentialCache]::DefaultNetworkCredentials",
+        "    [System.Net.WebRequest]::DefaultWebProxy = $proxy",
+        "    $resp = Invoke-WebRequest -Uri $url -UseBasicParsing "
+        f"-UseDefaultCredentials -TimeoutSec {seconds} -ErrorAction Stop",
+        "    Write-Output ('STATUS ' + [int]$resp.StatusCode)",
+        "} catch [System.Net.WebException] {",
+        "    $resp = $_.Exception.Response",
+        "    if ($resp) { Write-Output ('STATUS ' + [int]$resp.StatusCode) }",
+        "    else { Write-Output 'NONE' }",
+        "} catch {",
+        "    # PowerShell 7 raises HttpResponseException instead.",
+        "    $resp = $_.Exception.Response",
+        "    if ($resp -and $resp.StatusCode) "
+        "{ Write-Output ('STATUS ' + [int]$resp.StatusCode) }",
+        "    else { Write-Output 'NONE' }",
+        "}",
+    ]) + "\n"
+
+
+_STATUS_RE = re.compile(r"^STATUS ([0-9]{3})\s*$", re.MULTILINE)
+
+
+def parse_http_status(stdout: str | None) -> int | None:
+    """The status code printed by http_status_script, else None."""
+    m = _STATUS_RE.search(stdout or "")
+    return int(m.group(1)) if m else None
+
+
 def parse_task_names(stdout: str, prefix: str) -> list[str]:
     """Task names from `schtasks /Query /FO CSV /NH` output, filtered by
     prefix (case-insensitive), leading backslash stripped, no duplicates."""
@@ -1092,6 +1179,13 @@ class WindowsPlatform:
             raise RuntimeError(
                 f"{what} failed (exit {r.returncode}): "
                 f"{(r.stdout or '') + (r.stderr or '')}".strip())
+
+    def http_status(self, url: str, timeout: float) -> int | None:
+        try:
+            r = self._run_ps(http_status_script(url, timeout))
+        except Exception:  # timeout, PowerShell missing: no answer
+            return None
+        return parse_http_status(r.stdout)
 
     def notify(self, title: str, body: str) -> None:
         try:
@@ -1228,6 +1322,10 @@ class PosixPlatform:
     def is_cloud_only(self, path: Path) -> bool:
         return False
 
+    def http_status(self, url: str, timeout: float) -> int | None:
+        from control_center.checks import default_http_get
+        return default_http_get(url, timeout)
+
     def create_startup_shortcut(self, name: str, target: str, arguments: str,
                                 workdir: str) -> None:
         print(f"[startup shortcut] {name}: {target} {arguments} "
@@ -1328,7 +1426,7 @@ from datetime import datetime
 from typing import BinaryIO, Callable
 
 from control_center.checks import (
-    CheckResult, default_http_get, evaluate_post, evaluate_pre, unmet,
+    CheckResult, evaluate_post, evaluate_pre, renamed_inputs, unmet,
 )
 from control_center.commands import build_command, step_env
 from control_center.config import Config, Job, Settings, Step
@@ -1476,6 +1574,9 @@ class _Run:
 
         fps = {fp for r in pre if r.check == "new_file" for fp in r.fingerprints}
         if fps:
+            # A step may rename its input in place (same size and mtime):
+            # remember the new name too, or it would count as new next time.
+            fps |= renamed_inputs(job.pre, job.cwd, fps)
             self.store.write_seen(job.id, fps)
         self.finish("succeeded")
 
@@ -1554,12 +1655,18 @@ class _Run:
 def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
             platform: Platform, *, now: Callable[[], datetime] = datetime.now,
             build: Callable[[Step, Settings], str] = build_command,
-            http_get=default_http_get,
+            http_get: Callable[[str, float], int | None] | None = None,
             poll_seconds: float = 1.0,
             monotonic: Callable[[], float] = time.monotonic,
             ) -> RunRecord | None:
-    """Run one job once. Returns None when there was nothing to do."""
+    """Run one job once. Returns None when there was nothing to do.
+
+    `http_get` defaults to the platform's check, which on Windows goes
+    through the system proxy the way the probe verified.
+    """
     job = cfg.job(job_id)
+    if http_get is None:
+        http_get = platform.http_status
     at = now()
     if trigger == "scheduled":
         if not is_attempt_day(job.schedule, at.date(), cfg.settings.holidays):
@@ -1576,6 +1683,7 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
         print(f"{job.id}: another run holds the job lock; not started")
         return None
     locks = [job_lock]
+    rec: RunRecord | None = None
     try:
         if job.group:
             group_lock = store.acquire(f"group-{job.group}", pid, at)
@@ -1585,6 +1693,8 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
                 return None
             locks.append(group_lock)
 
+        # An error here propagates to the caller after the locks are
+        # released; there is no record yet to finish or notify.
         rec = store.new_run(job.id, trigger, [s.name for s in job.steps],
                             pid, at)
         run = _Run(cfg, job, store, platform, rec, locks, now, build,

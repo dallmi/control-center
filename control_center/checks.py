@@ -8,15 +8,15 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
-from control_center.config import Check
+# The check names per phase live in config (which validates them at load
+# time; config cannot import this module) and are re-exported from here.
+from control_center.config import POST_CHECKS, PRE_CHECKS, Check  # noqa: F401
 
 HTTP_TIMEOUT = 20.0
 _SEPS = {"/", "\\", os.sep} | ({os.altsep} if os.altsep else set())
-
-PRE_CHECKS = {"new_file", "files_local", "exists", "http_reachable"}
-POST_CHECKS = {"modified"}
+LOCK_FILE_PREFIX = "~$"  # Excel's owner file next to an open workbook
 
 
 @dataclass
@@ -37,8 +37,44 @@ def fingerprint(p: Path) -> str:
     return f"{p.name}|{st.st_size}|{int(st.st_mtime)}"
 
 
+def _fingerprints(paths: Iterable[Path]) -> list[str]:
+    """Fingerprints of the files that still exist (one may vanish between
+    the glob and the stat)."""
+    out = []
+    for p in paths:
+        try:
+            out.append(fingerprint(p))
+        except FileNotFoundError:
+            continue
+    return out
+
+
+def _size_and_mtime(fp: str) -> str:
+    _name, size, mtime = fp.rsplit("|", 2)
+    return f"{size}|{mtime}"
+
+
+def renamed_inputs(checks: Sequence[Check], cwd: Path,
+                   before: Iterable[str]) -> set[str]:
+    """Fingerprints of files that now match a new_file glob and share size
+    and mtime with one of the `before` fingerprints: the inputs a run
+    renamed in place, so they do not count as new next time."""
+    sigs = {_size_and_mtime(fp) for fp in before}
+    if not sigs:
+        return set()
+    found = set()
+    for c in checks:
+        if c.check != "new_file":
+            continue
+        for fp in _fingerprints(expand_glob(c.target, cwd)):
+            if _size_and_mtime(fp) in sigs:
+                found.add(fp)
+    return found
+
+
 def expand_glob(target: str, cwd: Path) -> list[Path]:
-    """Expand a glob; relative targets resolve against cwd.
+    """Expand a glob; relative targets resolve against cwd. Excel lock files
+    (names starting with ~$) never match.
 
     Only the leading part without wildcards is escaped, so names such as
     "Projects (old)" or "data [x]" match literally while "*.csv" still expands.
@@ -53,7 +89,8 @@ def expand_glob(target: str, cwd: Path) -> list[Path]:
         first = last if "[" in full[last:] else len(full)
     cut = max((c for c in cuts if c <= first), default=0)
     pattern = glob.escape(full[:cut]) + full[cut:]
-    return sorted(Path(m) for m in glob.glob(pattern, recursive=False))
+    return sorted(Path(m) for m in glob.glob(pattern, recursive=False)
+                  if not os.path.basename(m).startswith(LOCK_FILE_PREFIX))
 
 
 def _resolve(target: str, cwd: Path) -> Path:
@@ -68,7 +105,7 @@ def _eval_pre_one(c: Check, cwd: Path, seen: set[str],
         return CheckResult(c.check, c.target, c.kind, ok, detail, fps or [])
 
     if c.check == "new_file":
-        new = [fingerprint(p) for p in expand_glob(c.target, cwd)]
+        new = _fingerprints(expand_glob(c.target, cwd))
         new = [f for f in new if f not in seen]
         if new:
             return res(True, f"{len(new)} new file(s)", new)
@@ -108,7 +145,8 @@ def evaluate_post(checks: Sequence[Check], cwd: Path,
     for c in checks:
         if c.check != "modified":
             raise ValueError(f"not a postcondition: {c.check}")
-        fresh = [p for p in expand_glob(c.target, cwd) if p.stat().st_mtime >= started]
+        fresh = [p for p in expand_glob(c.target, cwd)
+                 if _mtime(p) >= started]
         if fresh:
             results.append(CheckResult(c.check, c.target, c.kind, True,
                                        f"{len(fresh)} file(s) written"))
@@ -116,6 +154,13 @@ def evaluate_post(checks: Sequence[Check], cwd: Path,
             results.append(CheckResult(c.check, c.target, c.kind, False,
                                        f"not written by this run: {c.target}"))
     return results
+
+
+def _mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except FileNotFoundError:
+        return float("-inf")  # vanished: certainly not written by this run
 
 
 def default_http_get(url: str, timeout: float) -> int | None:

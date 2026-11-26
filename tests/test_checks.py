@@ -128,3 +128,38 @@ def test_to_dict():
     r = CheckResult("exists", "t", "blocking", True, "ok", ["f"])
     assert r.to_dict() == {"check": "exists", "target": "t", "kind": "blocking",
                            "ok": True, "detail": "ok", "fingerprints": ["f"]}
+
+
+def test_excel_lock_files_are_ignored(tmp_path):
+    (tmp_path / "~$export.xlsx").write_text("lock")
+    (tmp_path / "export.xlsx").write_text("data")
+    assert expand_glob("*.xlsx", tmp_path) == [tmp_path / "export.xlsx"]
+    res = _pre([Check("new_file", "*.xlsx")], tmp_path)[0]
+    assert res.fingerprints == [fingerprint(tmp_path / "export.xlsx")]
+
+
+def test_file_vanishing_between_glob_and_stat_is_skipped(tmp_path, monkeypatch):
+    from control_center import checks
+    real = tmp_path / "real.csv"
+    real.write_text("x")
+    gone = tmp_path / "gone.csv"
+    monkeypatch.setattr(checks, "expand_glob", lambda t, cwd: [gone, real])
+    res = _pre([Check("new_file", "*.csv")], tmp_path)[0]
+    assert res.fingerprints == [fingerprint(real)]
+    started = datetime.now() - timedelta(seconds=5)
+    post = evaluate_post([Check("modified", "*.csv")], tmp_path, started)[0]
+    assert post.ok and post.detail == "1 file(s) written"
+
+
+def test_renamed_inputs_found_by_size_and_mtime(tmp_path):
+    from control_center.checks import renamed_inputs
+    src = tmp_path / "export.xlsx"
+    src.write_text("data")
+    before = {fingerprint(src)}
+    src.rename(tmp_path / "GEDULD_2026_11_01.xlsx")
+    (tmp_path / "other.xlsx").write_text("different size")
+    found = renamed_inputs([Check("new_file", "*.xlsx", "input"),
+                            Check("exists", "x")], tmp_path, before)
+    assert found == {fingerprint(tmp_path / "GEDULD_2026_11_01.xlsx")}
+    assert renamed_inputs([Check("new_file", "*.xlsx")], tmp_path, set()) \
+        == set()
