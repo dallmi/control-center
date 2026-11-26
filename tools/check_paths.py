@@ -54,6 +54,36 @@ def folder_of(target):
     return "\\".join(fixed) if fixed else None
 
 
+SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
+             "data", "output", "pictures", "checkpoints", "logs"}
+_found_cache = {}
+
+
+def find_in_projects(projects, name, max_depth=4, max_hits=5):
+    """Where a missing script really is: search the projects folder by file name."""
+    key = name.lower()
+    if key in _found_cache:
+        return _found_cache[key]
+    hits = []
+    root = Path(projects)
+    if root.is_dir():
+        base_depth = len(root.parts)
+        for dirpath, dirnames, filenames in os.walk(root):
+            depth = len(Path(dirpath).parts) - base_depth
+            dirnames[:] = [d for d in dirnames
+                           if d.lower() not in SKIP_DIRS and not d.startswith(".")
+                           and depth < max_depth]
+            for f in filenames:
+                if f.lower() == key:
+                    hits.append(Path(dirpath) / f)
+                    if len(hits) >= max_hits:
+                        break
+            if len(hits) >= max_hits:
+                break
+    _found_cache[key] = hits
+    return hits
+
+
 def main():
     toml = HERE / "jobs.toml"
     print("jobs.toml:", toml)
@@ -88,6 +118,15 @@ def main():
                 continue
             p = Path(script) if os.path.isabs(script) else cwd / script
             print(" ", mark(p.exists()), "step %d %-9s" % (i, step.name[:9]), p)
+            if not p.exists():
+                name = script.replace("/", "\\").split("\\")[-1]
+                hits = find_in_projects(s.projects, name)
+                if hits:
+                    for h in hits:
+                        print("           found here:     ", h)
+                else:
+                    print("           not found anywhere under", s.projects,
+                          "(searched 4 folder levels)")
         for chk in list(job.pre) + list(job.post):
             if chk.check == "http_reachable":
                 continue
@@ -99,6 +138,9 @@ def main():
                 print(" ", mark(Path(folder).is_dir()), "%-16s" % chk.check, folder, "(%d match)" % n)
     print()
     print("Fix every MISSING line in jobs.toml (cwd, steps) or in [settings].")
+    print("For a step found elsewhere: set the job's cwd to the folder the step")
+    print("paths are relative to (usually the folder above 'scripts' or the one")
+    print("holding the .ps1 files).")
     return 0
 
 
