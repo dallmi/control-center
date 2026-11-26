@@ -1,0 +1,259 @@
+"""Execute one run of one job end to end (spec section 6.3).
+
+A run never shows success unless every step exited 0, printed its expected
+text and the postconditions saw fresh output; a failure always notifies.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from datetime import datetime
+from typing import BinaryIO, Callable
+
+from control_center.checks import (
+    CheckResult, default_http_get, evaluate_post, evaluate_pre, unmet,
+)
+from control_center.commands import build_command, step_env
+from control_center.config import Config, Job, Settings, Step
+from control_center.periods import is_attempt_day, period_start
+from control_center.platform import Platform
+from control_center.state import HEARTBEAT_EVERY, Lock, RunRecord, StateStore
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="seconds")
+
+
+def _already_done(job: Job, store: StateStore, at: datetime) -> bool:
+    since = period_start(job.period, at)
+    return any(r.outcome == "succeeded" and r.started >= since
+               for r in store.runs(job.id, at))
+
+
+def _should_notify(trigger: str, outcome: str) -> bool:
+    if outcome == "failed":
+        return True
+    return trigger == "scheduled" and outcome in ("succeeded", "skipped")
+
+
+def _details(results: list[CheckResult]) -> str:
+    return "; ".join(r.detail for r in results)
+
+
+def _popen_options() -> dict:
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    # Own process group, so kill_tree can take the shell and its children.
+    return {"shell": True, "start_new_session": True}
+
+
+class _Run:
+    """State of one run while it executes."""
+
+    def __init__(self, cfg: Config, job: Job, store: StateStore,
+                 platform: Platform, rec: RunRecord, locks: list[Lock],
+                 now: Callable[[], datetime],
+                 build: Callable[[Step, Settings], str],
+                 http_get, poll_seconds: float):
+        self.cfg = cfg
+        self.job = job
+        self.store = store
+        self.platform = platform
+        self.rec = rec
+        self.locks = locks
+        self.now = now
+        self.build = build
+        self.http_get = http_get
+        self.poll_seconds = poll_seconds
+        self.proc: subprocess.Popen | None = None
+        self.last_beat = rec.heartbeat
+
+    # -- bookkeeping --------------------------------------------------
+
+    def beat(self) -> None:
+        """Save the record with a fresh heartbeat and refresh every lock."""
+        t = self.now()
+        self.last_beat = t
+        self.rec.heartbeat = t
+        self.store.save(self.rec)
+        for lock in self.locks:
+            lock.refresh(t)
+
+    def finish(self, outcome: str, reason: str = "") -> None:
+        for s in self.rec.steps:
+            if s.status == "pending":
+                s.status = "not_run"
+        self.rec.outcome = outcome
+        self.rec.reason = reason
+        self.rec.ended = self.now()
+        self.beat()
+
+    def cancel_requested(self) -> bool:
+        return self.store.cancel_requested(self.job.id, self.rec.run_id)
+
+    # -- the run ------------------------------------------------------
+
+    def execute(self) -> None:
+        job, rec = self.job, self.rec
+        pre = evaluate_pre(job.pre, job.cwd, self.store.read_seen(job.id),
+                           is_cloud_only=self.platform.is_cloud_only,
+                           http_get=self.http_get)
+        rec.checks = [r.to_dict() for r in pre]
+        missing_input = unmet(pre, "input")
+        if missing_input:
+            self.finish("no_new_data", _details(missing_input))
+            return
+        blocked = unmet(pre, "blocking")
+        if blocked:
+            self.finish("skipped", _details(blocked))
+            return
+        self.beat()
+
+        log_path = self.store.log_path(job.id, rec.run_id)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "ab") as log:
+            for i, step in enumerate(job.steps):
+                if self.cancel_requested():
+                    self.finish("cancelled", "cancelled by user")
+                    return
+                failure = self.run_step(i, step, log)
+                if failure is not None:
+                    self.finish(*failure)
+                    return
+
+        # Truncated to whole seconds: file systems may store coarse mtimes.
+        started = rec.started.replace(microsecond=0)
+        post = evaluate_post(job.post, job.cwd, started)
+        rec.checks.extend(r.to_dict() for r in post)
+        not_written = [r for r in post if not r.ok]
+        if not_written:
+            self.finish("failed", "exited 0 but did not write: "
+                        + "; ".join(r.target for r in not_written))
+            return
+
+        fps = {fp for r in pre if r.check == "new_file" for fp in r.fingerprints}
+        if fps:
+            self.store.write_seen(job.id, fps)
+        self.finish("succeeded")
+
+    def run_step(self, i: int, step: Step,
+                 log: BinaryIO) -> tuple[str, str] | None:
+        """Run one step; return (outcome, reason) when the run must end."""
+        n = len(self.job.steps)
+        res = self.rec.steps[i]
+        log.write(f"=== {step.name} ===\n".encode("utf-8"))
+        log.flush()
+        offset = os.fstat(log.fileno()).st_size
+        res.status = "running"
+        res.started = _iso(self.now())
+        self.beat()
+
+        cmd = self.build(step, self.cfg.settings)
+        self.proc = subprocess.Popen(
+            cmd, cwd=self.job.cwd, env=step_env(self.job, os.environ),
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            **_popen_options())
+        cancelled = False
+        while self.proc.poll() is None:
+            time.sleep(self.poll_seconds)
+            if self.now() - self.last_beat >= HEARTBEAT_EVERY:
+                self.beat()
+            if not cancelled and self.cancel_requested():
+                cancelled = True
+                self.platform.kill_tree(self.proc.pid)
+        code = self.proc.returncode
+        self.proc = None
+
+        res.exit_code = code
+        res.ended = _iso(self.now())
+        res.status = "ok" if code == 0 and not cancelled else "failed"
+        if cancelled:
+            return "cancelled", "cancelled by user"
+        if code != 0:
+            return "failed", f"step {i + 1}/{n} '{step.name}' exited with {code}"
+        if step.expect_output is not None:
+            with open(log.name, "rb") as f:
+                f.seek(offset)
+                text = f.read().decode("utf-8", errors="replace")
+            if step.expect_output not in text:
+                res.status = "failed"
+                return ("failed", f"step {i + 1}/{n} '{step.name}': "
+                        f"output lacks '{step.expect_output}'")
+        self.beat()
+        return None
+
+    def fail_internal(self, exc: Exception) -> None:
+        """End the run as failed after an unexpected error; never raises."""
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.platform.kill_tree(self.proc.pid)
+            except Exception:
+                pass
+        for s in self.rec.steps:
+            if s.status == "running":
+                s.status = "failed"
+        try:
+            self.finish("failed",
+                        f"internal error: {type(exc).__name__}: {exc}")
+        except Exception:
+            pass  # the record may be unwritable; the notification still goes
+
+
+def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
+            platform: Platform, *, now: Callable[[], datetime] = datetime.now,
+            build: Callable[[Step, Settings], str] = build_command,
+            http_get=default_http_get,
+            poll_seconds: float = 1.0) -> RunRecord | None:
+    """Run one job once. Returns None when there was nothing to do."""
+    job = cfg.job(job_id)
+    at = now()
+    if trigger == "scheduled":
+        if not is_attempt_day(job.schedule, at.date(), cfg.settings.holidays):
+            print(f"{job.id}: {at.date()} is not an attempt day; nothing to do")
+            return None
+        if _already_done(job, store, at):
+            print(f"{job.id}: already succeeded this {job.period}; "
+                  "nothing to do")
+            return None
+
+    pid = os.getpid()
+    job_lock = store.acquire(job.id, pid, at)
+    if job_lock is None:
+        print(f"{job.id}: another run holds the job lock; not started")
+        return None
+    locks = [job_lock]
+    try:
+        if job.group:
+            group_lock = store.acquire(f"group-{job.group}", pid, at)
+            if group_lock is None:
+                print(f"{job.id}: another run holds the group lock "
+                      f"'{job.group}'; not started")
+                return None
+            locks.append(group_lock)
+
+        rec = store.new_run(job.id, trigger, [s.name for s in job.steps],
+                            pid, at)
+        run = _Run(cfg, job, store, platform, rec, locks, now, build,
+                   http_get, poll_seconds)
+        try:
+            run.execute()
+        except Exception as exc:
+            run.fail_internal(exc)
+    finally:
+        for lock in reversed(locks):
+            try:
+                lock.release()
+            except Exception as exc:
+                print(f"{job.id}: could not release lock: {exc}")
+
+    if _should_notify(trigger, rec.outcome):
+        body = rec.reason
+        if not body and rec.ended is not None:
+            minutes = round((rec.ended - rec.started).total_seconds() / 60)
+            body = f"{len(job.steps)} steps in {minutes} min"
+        try:
+            platform.notify(f"{job.name}: {rec.outcome}", body)
+        except Exception as exc:
+            print(f"{job.id}: notification failed: {exc}")
+    return rec

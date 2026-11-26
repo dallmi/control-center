@@ -1,5 +1,9 @@
 """Shared test helpers."""
+import os
+import signal
 from pathlib import Path
+
+from control_center.platform import TaskSpec
 
 
 def write_config(tmp_path: Path, jobs_toml: str, settings_extra: str = "") -> Path:
@@ -16,3 +20,59 @@ def write_config(tmp_path: Path, jobs_toml: str, settings_extra: str = "") -> Pa
     path = tmp_path / "jobs.toml"
     path.write_text(text, encoding="utf-8", newline="\n")
     return path
+
+
+class FakePlatform:
+    """In-memory Platform; every call is recorded for assertions."""
+
+    def __init__(self, cloud_only: set[Path] | None = None,
+                 name: str = "TEST-PC"):
+        self.notifications: list[tuple[str, str]] = []
+        self.killed: list[int] = []
+        self.cloud_only = set(cloud_only or ())
+        self.tasks: dict[str, TaskSpec] = {}
+        self.deleted: list[str] = []
+        self.shortcuts: list[tuple[str, str, str, str]] = []
+        self.spawned: list[tuple[list[str], Path]] = []
+        self._name = name
+
+    def notify(self, title: str, body: str) -> None:
+        self.notifications.append((title, body))
+
+    def list_tasks(self, prefix: str) -> list[str]:
+        return sorted(n for n in self.tasks if n.startswith(prefix))
+
+    def register_task(self, spec: TaskSpec) -> None:
+        self.tasks[spec.name] = spec
+
+    def delete_task(self, name: str) -> None:
+        self.deleted.append(name)
+        self.tasks.pop(name, None)
+
+    def kill_tree(self, pid: int) -> None:
+        """Kill the whole process group the runner started for a step."""
+        self.killed.append(pid)
+        os.killpg(pid, signal.SIGKILL)
+
+    def pid_alive(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    def is_cloud_only(self, path: Path) -> bool:
+        return Path(path) in self.cloud_only
+
+    def create_startup_shortcut(self, name: str, target: str, arguments: str,
+                                workdir: str) -> None:
+        self.shortcuts.append((name, target, arguments, workdir))
+
+    def computer_name(self) -> str:
+        return self._name
+
+    def spawn_detached(self, argv: list[str], cwd: Path) -> int:
+        self.spawned.append((list(argv), Path(cwd)))
+        return 40000 + len(self.spawned)
