@@ -63,10 +63,17 @@ def main():
         print("CONFIG ERROR:", e)
         return 1
     s = cfg.settings
-    conda_bat = Path(s.conda_root) / "condabin" / "conda.bat"
+    try:
+        from control_center.commands import activation_script
+        act = activation_script(s)
+    except ImportError:  # an older installed version without the fallback
+        act = Path(s.conda_root) / "condabin" / "conda.bat"
+        act = act if act.exists() else None
     print()
     print("Settings")
-    print(" ", mark(conda_bat.exists()), "conda.bat       ", conda_bat)
+    print(" ", mark(act is not None), "conda activate  ",
+          act if act is not None else str(Path(s.conda_root) / "condabin" / "conda.bat")
+          + "  (also looked for Scripts\\activate.bat, Library\\bin\\conda.bat)")
     print(" ", mark(Path(s.conda_python).exists()), "conda python    ", s.conda_python)
     print(" ", mark(bool(s.onedrive) and Path(s.onedrive).exists()), "OneDrive        ", s.onedrive or "(not set)")
     for job in cfg.jobs:

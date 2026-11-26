@@ -58,3 +58,38 @@ def test_step_env():
     assert env["A"] == "1" and env["PATH"] == "p"
     assert env["PYTHONUNBUFFERED"] == "1"
     assert env["PYTHONIOENCODING"] == "utf-8"
+
+
+def _settings_with(tmp_path, *rel):
+    root = tmp_path / "Anaconda"
+    for r in rel:
+        p = root.joinpath(*r.split("/"))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("@echo off\n")
+    return Settings(
+        projects="D:\\Projects", conda_root=root, conda_env="Analytics",
+        conda_python=root / "envs" / "Analytics" / "python.exe", remind_at="09:00",
+        port=8790, holidays=frozenset(), onedrive="",
+    )
+
+
+def test_activation_prefers_condabin(tmp_path):
+    s = _settings_with(tmp_path, "condabin/conda.bat", "Scripts/activate.bat")
+    bat = str(s.conda_root / "condabin" / "conda.bat")
+    assert build_command(Step("x", "s.py"), s) == (
+        f'cmd /c "call {quote(bat)} activate Analytics && python s.py"')
+
+
+def test_activation_falls_back_to_scripts_activate(tmp_path):
+    s = _settings_with(tmp_path, "Scripts/activate.bat")
+    bat = str(s.conda_root / "Scripts" / "activate.bat")
+    env_dir = str(s.conda_python.parent)
+    assert build_command(Step("x", "s.py"), s) == (
+        f'cmd /c "call {quote(bat)} {quote(env_dir)} && python s.py"')
+
+
+def test_activation_falls_back_to_library_conda(tmp_path):
+    s = _settings_with(tmp_path, "Library/bin/conda.bat")
+    bat = str(s.conda_root / "Library" / "bin" / "conda.bat")
+    assert build_command(Step("x", "s.py"), s) == (
+        f'cmd /c "call {quote(bat)} activate Analytics && python s.py"')
