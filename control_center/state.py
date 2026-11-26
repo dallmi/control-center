@@ -29,10 +29,25 @@ def _iso(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
 
 
-def _write_atomic(path: Path, text: str) -> None:
+def _write_atomic(path: Path, text: str,
+                  verify: Callable[[Path], None] | None = None) -> None:
+    """Write `text` to a sibling temp file, then replace `path` with it.
+
+    `verify`, if given, sees the temp file before the replace; when it
+    raises, the temp file is removed and `path` stays as it was.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(text, encoding="utf-8", newline="\n")
+    if verify is not None:
+        try:
+            verify(tmp)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
     # On Windows the replace fails while another process (the UI, a virus
     # scanner) has the target open; that lasts moments, so try again.
     for attempt in range(1, REPLACE_ATTEMPTS + 1):

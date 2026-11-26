@@ -9,10 +9,22 @@ from datetime import date
 from pathlib import Path
 from typing import Mapping
 
-CHECKS = {"new_file", "files_local", "exists", "http_reachable", "modified"}
+from control_center.state import _write_atomic
+
+# Check names per phase; checks.py evaluates them and re-exports these sets.
+PRE_CHECKS = frozenset({"new_file", "files_local", "exists", "http_reachable"})
+POST_CHECKS = frozenset({"modified"})
+CHECKS = PRE_CHECKS | POST_CHECKS
 KINDS = {"blocking", "input"}
 PERIODS = {"day", "month"}
-TIME_RE = re.compile(r"^\d{2}:\d{2}$")
+TIME_RE = re.compile(r"[0-9]{2}:[0-9]{2}")  # used with fullmatch: ASCII only
+JOB_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+SETTINGS_KEYS = frozenset({"projects", "conda_root", "conda_env", "remind_at",
+                           "port", "holidays"})
+JOB_KEYS = frozenset({"id", "name", "cwd", "period", "schedule", "steps", "pre",
+                      "post", "vars", "group", "follow_up", "remind_from_day"})
+STEP_KEYS = frozenset({"name", "cmd", "expect_output"})
+CHECK_KEYS = frozenset({"check", "glob", "path", "url", "kind"})
 BRACE_RE = re.compile(r"\{(\w+)\}")
 PCT_RE = re.compile(r"%([^%\s]+)%")
 
@@ -87,7 +99,7 @@ class Config:
 # ---------------------------------------------------------------- helpers
 
 def _valid_time(t: object) -> bool:
-    if not isinstance(t, str) or not TIME_RE.match(t):
+    if not isinstance(t, str) or not TIME_RE.fullmatch(t):
         return False
     return int(t[:2]) < 24 and int(t[3:]) < 60
 
@@ -115,7 +127,7 @@ def parse_schedule(value: object, where: str) -> Schedule:
             raise ConfigError(f"{where}: days must be 'business' or 'daily'")
         return Schedule("days", value["days"], None, tuple(times))
     n = value[form]
-    top = 23 if form == "business_day" else 31
+    top = 19 if form == "business_day" else 31
     if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= top:
         raise ConfigError(f"{where}: {form} must be an integer 1..{top}")
     return Schedule(form, None, n, tuple(times))
@@ -161,10 +173,18 @@ def _str(table: dict, key: str, where: str, default: str | None = None) -> str:
     return table[key]
 
 
+def _no_unknown_keys(table: dict, allowed: frozenset, where: str) -> None:
+    """A misspelt key would otherwise be ignored without a word."""
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise ConfigError(f"{where}: unknown key '{unknown[0]}'")
+
+
 # ---------------------------------------------------------------- loading
 
 def _load_settings(raw: dict, env: Mapping[str, str]) -> Settings:
     w = "settings"
+    _no_unknown_keys(raw, SETTINGS_KEYS, w)
     pct = lambda s: PCT_RE.sub(lambda m: env.get(m.group(1), m.group(0)), s)
     projects = pct(_str(raw, "projects", w))
     conda_root = pct(_str(raw, "conda_root", w))
@@ -198,7 +218,8 @@ def _load_settings(raw: dict, env: Mapping[str, str]) -> Settings:
     )
 
 
-def _load_checks(raw: object, field: str, jid: str, ctx, env) -> tuple:
+def _load_checks(raw: object, field: str, allowed: frozenset, jid: str,
+                 ctx, env) -> tuple:
     if raw is None:
         return ()
     if not isinstance(raw, list):
@@ -208,9 +229,14 @@ def _load_checks(raw: object, field: str, jid: str, ctx, env) -> tuple:
         w = f"job '{jid}': {field}[{i}]"
         if not isinstance(c, dict):
             raise ConfigError(f"{w}: must be a table")
+        _no_unknown_keys(c, CHECK_KEYS, w)
         kind_name = _str(c, "check", w)
         if kind_name not in CHECKS:
             raise ConfigError(f"{w}: check '{kind_name}' is unknown")
+        if kind_name not in allowed:
+            raise ConfigError(
+                f"{w}: check '{kind_name}' is not allowed in {field} "
+                f"(use one of: {', '.join(sorted(allowed))})")
         keys = [k for k in ("glob", "path", "url") if k in c]
         if len(keys) != 1:
             raise ConfigError(f"{w}: needs exactly one of glob, path, url")
@@ -227,6 +253,10 @@ def _load_job(raw: dict, ctx, env) -> Job:
     if not isinstance(jid, str) or not jid:
         raise ConfigError("job: missing required field 'id'")
     w = f"job '{jid}'"
+    if not JOB_ID_RE.fullmatch(jid):
+        raise ConfigError(
+            f"{w}: id may only use letters, digits, '_' and '-'")
+    _no_unknown_keys(raw, JOB_KEYS, w)
     name = _str(raw, "name", w)
     period = _str(raw, "period", w)
     if period not in PERIODS:
@@ -241,6 +271,7 @@ def _load_job(raw: dict, ctx, env) -> Job:
         sw = f"{w}: steps[{i}]"
         if not isinstance(s, dict):
             raise ConfigError(f"{sw}: must be a table")
+        _no_unknown_keys(s, STEP_KEYS, sw)
         cmd = _expand(_str(s, "cmd", sw), ctx, env, f"{sw}.cmd")
         exp = s.get("expect_output")
         if exp is not None and not isinstance(exp, str):
@@ -262,12 +293,22 @@ def _load_job(raw: dict, ctx, env) -> Job:
     return Job(
         id=jid, name=name, cwd=cwd, period=period, schedule=schedule,
         steps=tuple(steps),
-        pre=_load_checks(raw.get("pre"), "pre", jid, ctx, env),
-        post=_load_checks(raw.get("post"), "post", jid, ctx, env),
+        pre=_load_checks(raw.get("pre"), "pre", PRE_CHECKS, jid, ctx, env),
+        post=_load_checks(raw.get("post"), "post", POST_CHECKS, jid, ctx,
+                          env),
         vars=vars_, group=group,
         follow_up=_str(raw, "follow_up", w, ""),
         remind_from_day=remind,
     )
+
+
+def _decode(path: Path, data: bytes) -> str:
+    """UTF-8 text without a byte-order mark (Notepad may add one)."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ConfigError(f"{path.name}: not UTF-8 (byte {e.start}) - "
+                          "save jobs.toml as UTF-8") from e
 
 
 def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
@@ -275,10 +316,11 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
     env = os.environ if env is None else env
     path = Path(path)
     try:
-        with open(path, "rb") as f:
-            raw = tomllib.load(f)
+        data = path.read_bytes()
     except OSError as e:
         raise ConfigError(f"{path.name}: cannot read: {e}") from e
+    try:
+        raw = tomllib.loads(_decode(path, data))
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path.name}: invalid TOML: {e}") from e
     settings = _load_settings(raw.get("settings", {}), env)
@@ -312,8 +354,9 @@ def save_schedule(path: Path, job_id: str, schedule: Schedule) -> None:
     else:
         parse_schedule(_schedule_table(schedule), where)
     path = Path(path)
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        lines = f.read().splitlines(keepends=True)
+    data = path.read_bytes()
+    bom = "\ufeff" if data.startswith(b"\xef\xbb\xbf") else ""  # kept
+    lines = _decode(path, data).splitlines(keepends=True)
 
     in_job = False
     id_idx = start = None
@@ -348,8 +391,18 @@ def save_schedule(path: Path, job_id: str, schedule: Schedule) -> None:
         if not lines[id_idx].endswith(("\n", "\r")):
             lines[id_idx] += eol
         lines.insert(id_idx + 1, new_value + eol)
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write("".join(lines))
+    _write_atomic(path, bom + "".join(lines), verify=_valid_toml)
+
+
+def _valid_toml(tmp: Path) -> None:
+    """Abort the save (file untouched) if the rewritten file is not TOML,
+    for example when the old schedule value spanned several lines."""
+    try:
+        tomllib.loads(tmp.read_bytes().decode("utf-8-sig"))
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(
+            f"jobs.toml: not saved - the new schedule line would make the "
+            f"file invalid ({e}); keep `schedule` on one line") from e
 
 
 def _schedule_table(s: Schedule) -> dict:

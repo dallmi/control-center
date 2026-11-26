@@ -305,3 +305,31 @@ def test_schedule_reload_failure_409(env, monkeypatch):
     status, data = client.json("PUT", "/api/jobs/alpha/schedule",
                                {"kind": "manual"})
     assert status == 409 and "boom" in data["error"]
+
+
+def test_schedule_puts_are_serialised(env, monkeypatch):
+    client, _, _, _ = env
+    from control_center import server as srv
+    active = {"now": 0, "max": 0}
+    real = srv.save_schedule
+
+    def slow(*a, **k):
+        import time
+        active["now"] += 1
+        active["max"] = max(active["max"], active["now"])
+        time.sleep(0.1)
+        try:
+            return real(*a, **k)
+        finally:
+            active["now"] -= 1
+    monkeypatch.setattr(srv, "save_schedule", slow)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(client.json(
+        "PUT", "/api/jobs/alpha/schedule", {"kind": "manual"})[0]))
+        for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == [200, 200, 200]
+    assert active["max"] == 1

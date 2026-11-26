@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -314,21 +315,22 @@ class _Handler(BaseHTTPRequestHandler):
                 sched = parse_schedule(table, "schedule")
             except ConfigError as e:
                 raise _error(400, str(e))
-        try:
-            save_schedule(cfg.path, job_id, sched)
-        except ConfigError as e:
-            raise _error(400, str(e))
-        try:
-            cfg = self._config()
-        except ConfigError as e:
-            raise _error(409, f"saved, but jobs.toml is now invalid: {e}")
-        out = {"schedule": schedule_text(sched)}
-        try:
-            sync_schedules(cfg, srv.platform, Path(sys.executable),
-                           srv.app_dir)
-        except RuntimeError as e:
-            out["sync_error"] = str(e)  # saved, but Task Scheduler failed
-        return out
+        with srv.schedule_lock:  # one rewrite of jobs.toml at a time
+            try:
+                save_schedule(cfg.path, job_id, sched)
+            except ConfigError as e:
+                raise _error(400, str(e))
+            try:
+                cfg = self._config()
+            except ConfigError as e:
+                raise _error(409, f"saved, but jobs.toml is now invalid: {e}")
+            out = {"schedule": schedule_text(sched)}
+            try:
+                sync_schedules(cfg, srv.platform, Path(sys.executable),
+                               srv.app_dir)
+            except RuntimeError as e:
+                out["sync_error"] = str(e)  # saved, but Task Scheduler failed
+            return out
 
 
 class ControlCenterServer(ThreadingHTTPServer):
@@ -342,6 +344,7 @@ class ControlCenterServer(ThreadingHTTPServer):
         self.platform = platform
         self.store = store
         self.now = now
+        self.schedule_lock = threading.Lock()
 
 
 def make_server(app_dir: Path, platform: Platform, port: int | None = None,

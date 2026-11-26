@@ -230,3 +230,108 @@ def test_example_file_parses():
     assert cfg.job("geduld").remind_from_day == 5
     assert cfg.job("cplan_stop").schedule == Schedule("manual")
     assert len(cfg.job("brightcove").steps) == 6
+
+
+# ------------------------------------------------ strict loading (final review)
+
+@pytest.mark.parametrize("jobs, settings, needles", [
+    (job_block(steps="[ { name = 'S', cmd = 'a', expect_ouput = 'x' } ]"), "",
+     ["j1", "expect_ouput"]),
+    (job_block(psot="[ { check = 'modified', path = 'a' } ]"), "",
+     ["j1", "psot"]),
+    (job_block(shedule="'manual'"), "", ["j1", "shedule"]),
+    (job_block(pre="[ { check = 'exists', path = 'a', knd = 'input' } ]"), "",
+     ["j1", "knd"]),
+    (job_block(), "remnd_at = '08:30'", ["settings", "remnd_at"]),
+    (job_block(id="'my job'"), "", ["my job", "id"]),
+    (job_block(id="'a/b'"), "", ["a/b", "id"]),
+    (job_block(pre="[ { check = 'modified', path = 'a' } ]"), "",
+     ["j1", "pre", "modified"]),
+    (job_block(post="[ { check = 'new_file', glob = '*.csv' } ]"), "",
+     ["j1", "post", "new_file"]),
+    (job_block(schedule="{ business_day = 20, times = ['18:00'] }"), "",
+     ["j1", "business_day", "1..19"]),
+])
+def test_config_rejects_mistakes(tmp_path, jobs, settings, needles):
+    p = write_config(tmp_path, jobs, settings)
+    with pytest.raises(ConfigError) as exc:
+        load_config(p, env=ENV)
+    for n in needles:
+        assert n in str(exc.value)
+
+
+def test_business_day_19_is_valid(tmp_path):
+    p = write_config(tmp_path, job_block(
+        schedule="{ business_day = 19, times = ['18:00'] }"))
+    assert load_config(p, env=ENV).job("j1").schedule.n == 19
+
+
+@pytest.mark.parametrize("value", ["07:3٠", "07:30\n", "٠٧:30"])
+def test_times_need_ascii_digits_and_nothing_else(value):
+    with pytest.raises(ConfigError):
+        parse_schedule({"days": "daily", "times": [value]}, "w")
+
+
+def test_job_id_charset_accepted(tmp_path):
+    p = write_config(tmp_path, job_block(id="'cplan_stop-2'"))
+    assert load_config(p, env=ENV).jobs[0].id == "cplan_stop-2"
+
+
+def test_non_utf8_file_is_config_error(tmp_path):
+    p = write_config(tmp_path, job_block(name="'Grüße'"))
+    p.write_bytes(p.read_text(encoding="utf-8").encode("cp1252"))
+    with pytest.raises(ConfigError) as exc:
+        load_config(p, env=ENV)
+    assert "jobs.toml" in str(exc.value)
+    assert "save jobs.toml as UTF-8" in str(exc.value)
+
+
+def test_bom_file_loads(tmp_path):
+    p = write_config(tmp_path, job_block(name="'Grüße'"))
+    p.write_bytes(b"\xef\xbb\xbf" + p.read_bytes())
+    assert load_config(p, env=ENV).jobs[0].name == "Grüße"
+
+
+def test_save_schedule_invalid_result_leaves_file_untouched(tmp_path):
+    # Valid TOML, but the schedule spans lines: rewriting only the first
+    # line would leave a dangling fragment and break the file.
+    jobs = job_block(
+        schedule="{ days = 'business', times = [\n  '07:30',\n] }")
+    p = write_config(tmp_path, jobs)
+    assert load_config(p, env=ENV).job("j1").schedule.times == ("07:30",)
+    before = p.read_bytes()
+    with pytest.raises(ConfigError) as exc:
+        save_schedule(p, "j1", Schedule("manual"))
+    assert "jobs.toml" in str(exc.value)
+    assert p.read_bytes() == before
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["jobs.toml"]
+
+
+def test_save_schedule_retries_replace(tmp_path, monkeypatch):
+    from control_center import config, state
+    p = write_config(tmp_path, job_block())
+    real = state.os.replace
+    calls = []
+
+    def flaky(src, dst):
+        calls.append(dst)
+        if len(calls) <= 2:
+            raise PermissionError(13, "Access is denied")
+        return real(src, dst)
+
+    monkeypatch.setattr(state.os, "replace", flaky)
+    monkeypatch.setattr(state, "REPLACE_RETRY_DELAY", 0)
+    save_schedule(p, "j1", Schedule("day", None, 2, ("08:00",)))
+    assert len(calls) == 3
+    assert load_config(p, env=ENV).job("j1").schedule.n == 2
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["jobs.toml"]
+
+
+def test_save_schedule_keeps_bom_and_crlf(tmp_path):
+    p = write_config(tmp_path, job_block())
+    p.write_bytes(b"\xef\xbb\xbf" + p.read_bytes().replace(b"\n", b"\r\n"))
+    save_schedule(p, "j1", Schedule("day", None, 2, ("08:00",)))
+    data = p.read_bytes()
+    assert data.startswith(b"\xef\xbb\xbf[settings]")
+    assert b"schedule = { day = 2, times = ['08:00'] }\r\n" in data
+    assert data.count(b"\n") == data.count(b"\r\n")
