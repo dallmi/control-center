@@ -1,0 +1,92 @@
+# Control Center job definitions. Copy to jobs.toml (not tracked) and adjust.
+#
+# - Paths may use {projects}, {conda_python}, {onedrive}; %NAME% expands from
+#   the environment. {onedrive} is OneDriveCommercial, else OneDrive.
+# - Keep `schedule` on ONE line per job: the UI rewrites exactly that line.
+# - Output paths in the checks below are taken from each project's README and
+#   MUST be confirmed against the project before the first real run.
+# - No recursive globs ('**'): only '*' and '?' within one folder.
+
+[settings]
+projects   = 'X:\path\to\Projects'
+conda_root = '%LOCALAPPDATA%\Anaconda'
+conda_env  = 'Analytics'          # {conda_python} = <conda_root>\envs\<conda_env>\python.exe
+remind_at  = '08:30'
+port       = 8790                 # CPLAN itself uses 8780
+holidays   = []                   # optional, 'YYYY-MM-DD'; business days are Mon-Fri minus these
+
+[[job]]
+id       = 'cplan'
+name     = 'CPLAN daily'
+group    = 'cplan'                # jobs in one group never run at the same time
+cwd      = '{projects}\cplan'
+period   = 'day'                  # day | month: one success per period is enough
+schedule = { days = 'business', times = ['07:30', '09:00', '11:00'] }
+vars     = { CPLAN_PYTHON = '{conda_python}' }
+steps = [
+  { name = 'Check files', cmd = 'check.ps1', expect_output = 'RESULT: all files current' },
+  { name = 'Refresh',     cmd = 'refresh.ps1 -NoStudio' },
+  { name = 'Agent pack',  cmd = 'agentpack.ps1 -NoOpen' },
+]
+pre = [
+  { check = 'new_file',    glob = '{onedrive}\Projekte\CPLAN\Input\*.csv', kind = 'input' },
+  { check = 'files_local', glob = '{onedrive}\Projekte\CPLAN\Input\*.csv' },
+]
+post = [
+  { check = 'modified', glob = 'pipeline\output\cplan_studio_standalone.html' },
+  { check = 'modified', glob = '{onedrive}\Projekte\CPLAN\Output\agent-builder\upload\*' },
+]
+follow_up = 'Re-paste into Agent Builder only if instructions.md, description.txt or starter-prompts.md changed.'
+
+[[job]]
+id       = 'geduld'
+name     = 'GEDULD monthly'
+cwd      = '{projects}\search'
+period   = 'month'
+schedule = { days = 'business', times = ['18:00'] }
+remind_from_day = 5               # reminder from the 5th if still not done
+steps = [
+  { name = 'Profile export', cmd = 'python scripts\profile_geduld_xlsx.py --rename' },
+  { name = 'Process history', cmd = 'python scripts\process_hr_history.py' },
+  { name = 'Build dashboard', cmd = 'python scripts\build_standalone_dashboard.py' },
+]
+pre = [
+  { check = 'new_file', glob = 'mappings\Geduld\*.xlsx', kind = 'input' },
+]
+post = [
+  { check = 'modified', path = 'output\hr_history.parquet' },
+  { check = 'modified', path = 'output\hr_dashboard_standalone.html' },
+]
+
+[[job]]
+id       = 'brightcove'
+name     = 'Brightcove monthly'
+cwd      = '{projects}\brightcove_ori'
+period   = 'month'
+schedule = { business_day = 1, times = ['18:00'] }
+steps = [
+  { name = 'CMS metadata',    cmd = 'python UnifiedPipeline\scripts\1_cms_metadata.py' },
+  { name = 'Last viewed',     cmd = 'python UnifiedPipeline\scripts\2_dt_last_viewed.py' },
+  { name = 'Daily analytics', cmd = 'python UnifiedPipeline\scripts\3_daily_analytics_bulk.py' },
+  { name = 'Combine output',  cmd = 'python UnifiedPipeline\scripts\4_combine_output.py' },
+  { name = 'To parquet',      cmd = 'python UnifiedPipeline\scripts\5_to_parquet.py' },
+  { name = 'Build dashboard', cmd = 'python UnifiedPipeline\scripts\build_standalone.py' },
+]
+pre = [
+  { check = 'exists',         path = 'secrets.json' },
+  { check = 'http_reachable', url = 'https://cms.api.brightcove.com/v1/accounts' },
+]
+post = [
+  { check = 'modified', glob = 'UnifiedPipeline\dashboard\*.html' },
+]
+
+[[job]]
+id       = 'cplan_stop'
+name     = 'CPLAN stop servers'
+group    = 'cplan'
+cwd      = '{projects}\cplan'
+period   = 'day'
+schedule = 'manual'
+steps = [
+  { name = 'Stop servers', cmd = 'stop.ps1' },
+]

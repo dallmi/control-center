@@ -1,0 +1,232 @@
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from control_center.config import (
+    Check, ConfigError, Schedule, format_schedule, load_config,
+    parse_schedule, save_schedule,
+)
+from tests.fakes import write_config
+
+ROOT = Path(__file__).resolve().parent.parent
+
+THREE_JOBS = """
+[[job]]
+id = 'cplan'
+name = 'CPLAN daily'
+group = 'cplan'
+cwd = '{projects}\\cplan'
+period = 'day'
+schedule = { days = 'business', times = ['07:30', '09:00', '11:00'] }
+vars = { CPLAN_PYTHON = '{conda_python}', CACHE = '%LOCALAPPDATA%\\cc' }
+steps = [
+  { name = 'Check', cmd = 'check.ps1', expect_output = 'RESULT: ok' },
+  { name = 'Refresh', cmd = '{conda_python} refresh.py' },
+]
+pre = [
+  { check = 'new_file', glob = '{onedrive}\\In\\*.csv', kind = 'input' },
+  { check = 'http_reachable', url = 'https://example.org/api' },
+]
+post = [ { check = 'modified', glob = 'out\\x.html' } ]
+follow_up = 'Paste again.'
+
+[[job]]
+id = 'brightcove'
+name = 'Brightcove monthly'
+cwd = '{projects}\\bc'
+period = 'month'
+schedule = { business_day = 1, times = ['18:00'] }
+remind_from_day = 5
+steps = [ { name = 'One', cmd = 'python one.py' } ]
+
+[[job]]
+id = 'stop'
+name = 'Stop'
+cwd = '{projects}\\cplan'
+period = 'day'
+schedule = 'manual'
+steps = [ { name = 'Stop', cmd = 'stop.ps1' } ]
+"""
+
+ENV = {"OneDriveCommercial": "OD", "LOCALAPPDATA": "LA"}
+
+
+def test_loads_example_shape(tmp_path):
+    cfg = load_config(write_config(tmp_path, THREE_JOBS), env=ENV)
+    assert cfg.job("cplan").schedule == Schedule(
+        "days", "business", None, ("07:30", "09:00", "11:00"))
+    assert cfg.job("brightcove").schedule == Schedule(
+        "business_day", None, 1, ("18:00",))
+    assert cfg.job("stop").schedule == Schedule("manual")
+    cplan = cfg.job("cplan")
+    assert cplan.group == "cplan"
+    assert cplan.pre[0] == Check("new_file", "OD\\In\\*.csv", "input")
+    assert cplan.pre[1] == Check("http_reachable", "https://example.org/api")
+    assert cplan.steps[0].expect_output == "RESULT: ok"
+    assert cfg.job("brightcove").remind_from_day == 5
+    assert cfg.job("brightcove").group is None
+    assert cfg.settings.port == 8790
+    assert cfg.settings.holidays == frozenset()
+    with pytest.raises(ConfigError):
+        cfg.job("nope")
+
+
+def test_placeholders_expand(tmp_path):
+    cfg = load_config(write_config(tmp_path, THREE_JOBS), env=ENV)
+    job = cfg.job("cplan")
+    assert job.cwd == Path(str(tmp_path) + "\\cplan")
+    py = job.vars["CPLAN_PYTHON"]
+    assert py.endswith("python.exe") and "envs" in py
+    assert py == str(cfg.settings.conda_python)
+    assert job.vars["CACHE"] == "LA\\cc"
+    assert job.steps[1].cmd.startswith(py + " ")
+
+
+def test_unknown_env_name_left_as_is(tmp_path):
+    jobs = THREE_JOBS.replace("%LOCALAPPDATA%", "%NOPE%")
+    cfg = load_config(write_config(tmp_path, jobs), env=ENV)
+    assert cfg.job("cplan").vars["CACHE"] == "%NOPE%\\cc"
+
+
+def test_onedrive_resolution(tmp_path):
+    p = write_config(tmp_path, job_block())
+    env = {"OneDriveCommercial": "X", "OneDrive": "Y"}
+    assert load_config(p, env=env).settings.onedrive == "X"
+    assert load_config(p, env={"OneDrive": "Y"}).settings.onedrive == "Y"
+    assert load_config(p, env={}).settings.onedrive == ""
+
+
+def test_holidays_parsed(tmp_path):
+    p = write_config(tmp_path, THREE_JOBS, "holidays = ['2026-12-25']")
+    assert load_config(p, env=ENV).settings.holidays == frozenset(
+        {date(2026, 12, 25)})
+
+
+def job_block(**over):
+    fields = {
+        "id": "'j1'", "name": "'Job'", "cwd": "'{projects}\\x'",
+        "period": "'day'", "schedule": "'manual'",
+        "steps": "[ { name = 'S', cmd = 'a.ps1' } ]",
+    }
+    fields.update(over)
+    return "[[job]]\n" + "".join(
+        f"{k} = {v}\n" for k, v in fields.items() if v is not None)
+
+
+@pytest.mark.parametrize("jobs, env, needles", [
+    ("[[job]\nid = 'j1'", ENV, ["jobs.toml"]),
+    (job_block() + job_block(), ENV, ["j1", "id"]),
+    (job_block(pre="[ { check = 'bogus', path = 'a' } ]"), ENV,
+     ["j1", "check"]),
+    (job_block(schedule="{ days = 'business', times = ['7:30'] }"), ENV,
+     ["j1", "times"]),
+    (job_block(period="'week'"), ENV, ["j1", "period"]),
+    (job_block(cwd="'{unknown}\\x'"), ENV, ["j1", "cwd"]),
+    (job_block(cwd="'{onedrive}\\x'"), {}, ["j1", "cwd"]),
+    (job_block(steps="[ { name = 'S' } ]"), ENV, ["j1", "cmd"]),
+    (job_block(pre="[ { check = 'exists' } ]"), ENV, ["j1", "pre"]),
+    (job_block(pre="[ { check = 'exists', path = 'a', kind = 'x' } ]"), ENV,
+     ["j1", "kind"]),
+    (job_block(schedule="{ days = 'business', times = ['25:00'] }"), ENV,
+     ["j1", "times"]),
+    (job_block(schedule="'weekly'"), ENV, ["j1", "schedule"]),
+])
+def test_config_errors(tmp_path, jobs, env, needles):
+    p = write_config(tmp_path, jobs)
+    with pytest.raises(ConfigError) as exc:
+        load_config(p, env=env)
+    for n in needles:
+        assert n in str(exc.value)
+
+
+def test_missing_file_is_config_error(tmp_path):
+    with pytest.raises(ConfigError):
+        load_config(tmp_path / "nope.toml", env=ENV)
+
+
+def test_parse_and_format_schedule():
+    assert parse_schedule("manual", "w") == Schedule("manual")
+    s = parse_schedule({"day": 3, "times": ["06:00"]}, "w")
+    assert s == Schedule("day", None, 3, ("06:00",))
+    assert format_schedule(Schedule("days", "business", None,
+                                    ("07:30", "09:00"))) == \
+        "{ days = 'business', times = ['07:30', '09:00'] }"
+    assert format_schedule(Schedule("manual")) == "'manual'"
+    for sched in (s, Schedule("business_day", None, 1, ("18:00",))):
+        assert parse_schedule(_toml_value(format_schedule(sched)), "w") == sched
+
+
+def _toml_value(text):
+    import tomllib
+    return tomllib.loads("v = " + text)["v"]
+
+
+def test_save_schedule_roundtrip(tmp_path):
+    jobs = (
+        "# top comment\n"
+        "[[job]]\n"
+        "id = 'other'\n"
+        "name = 'Other'\n"
+        "cwd = '{projects}\\o'\n"
+        "period = 'day'\n"
+        "schedule = 'manual'   \n"
+        "steps = [ { name = 'S', cmd = 'a.ps1' } ]\n"
+        "\n"
+        "[[job]]\n"
+        "id = 'geduld'\n"
+        "name = 'GEDULD'\n"
+        "# keep this comment\n"
+        "cwd = '{projects}\\g'\n"
+        "period = 'month'\n"
+        "  schedule = { days = 'business', times = ['18:00'] }\n"
+        "steps = [\n"
+        "  { name = 'S', cmd = 'a.ps1' },\n"
+        "]\n"
+        "# tail comment\n"
+    )
+    p = write_config(tmp_path, jobs)
+    before = p.read_text().splitlines()
+    new = Schedule("days", "daily", None, ("06:00",))
+    save_schedule(p, "geduld", new)
+    assert load_config(p, env=ENV).job("geduld").schedule == new
+    assert load_config(p, env=ENV).job("other").schedule == Schedule("manual")
+    after = p.read_text().splitlines()
+    assert len(after) == len(before)
+    changed = [i for i, (a, b) in enumerate(zip(before, after)) if a != b]
+    assert len(changed) == 1
+    assert "geduld" not in after[changed[0]]
+    assert after[changed[0]].lstrip().startswith("schedule")
+    assert "# keep this comment" in after
+
+
+def test_save_schedule_inserts_when_missing(tmp_path):
+    jobs = job_block(schedule=None)
+    p = write_config(tmp_path, jobs)
+    before = p.read_text().splitlines()
+    save_schedule(p, "j1", Schedule("day", None, 2, ("08:00",)))
+    after = p.read_text().splitlines()
+    assert len(after) == len(before) + 1
+    assert load_config(p, env=ENV).job("j1").schedule == Schedule(
+        "day", None, 2, ("08:00",))
+    idx = after.index("id = 'j1'")
+    assert after[idx + 1].startswith("schedule")
+
+
+def test_save_schedule_unknown_job_or_invalid(tmp_path):
+    p = write_config(tmp_path, job_block())
+    with pytest.raises(ConfigError):
+        save_schedule(p, "zzz", Schedule("manual"))
+    with pytest.raises(ConfigError):
+        save_schedule(p, "j1", Schedule("days", "weekly", None, ("07:00",)))
+
+
+def test_example_file_parses():
+    cfg = load_config(ROOT / "jobs.example.toml",
+                      env={"OneDriveCommercial": "O", "LOCALAPPDATA": "L"})
+    assert {j.id for j in cfg.jobs} == {
+        "cplan", "geduld", "brightcove", "cplan_stop"}
+    assert cfg.job("cplan").group == cfg.job("cplan_stop").group == "cplan"
+    assert cfg.job("geduld").remind_from_day == 5
+    assert cfg.job("cplan_stop").schedule == Schedule("manual")
+    assert len(cfg.job("brightcove").steps) == 6
