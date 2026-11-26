@@ -20,6 +20,10 @@ from control_center.periods import is_attempt_day, period_start
 from control_center.platform import Platform
 from control_center.state import HEARTBEAT_EVERY, Lock, RunRecord, StateStore
 
+FINISH_ATTEMPTS = 5
+FINISH_RETRY_DELAY = 1.0
+KILL_RETRY_EVERY = 5.0
+
 
 def _iso(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
@@ -55,7 +59,8 @@ class _Run:
                  platform: Platform, rec: RunRecord, locks: list[Lock],
                  now: Callable[[], datetime],
                  build: Callable[[Step, Settings], str],
-                 http_get, poll_seconds: float):
+                 http_get, poll_seconds: float,
+                 monotonic: Callable[[], float]):
         self.cfg = cfg
         self.job = job
         self.store = store
@@ -66,28 +71,49 @@ class _Run:
         self.build = build
         self.http_get = http_get
         self.poll_seconds = poll_seconds
+        self.monotonic = monotonic
         self.proc: subprocess.Popen | None = None
-        self.last_beat = rec.heartbeat
+        self.last_beat = monotonic()
 
     # -- bookkeeping --------------------------------------------------
 
     def beat(self) -> None:
-        """Save the record with a fresh heartbeat and refresh every lock."""
+        """Save the record with a fresh heartbeat and refresh every lock.
+
+        A failed write (network share, file held open by a reader) is
+        reported and retried at the next poll; it never stops the job.
+        """
         t = self.now()
-        self.last_beat = t
         self.rec.heartbeat = t
-        self.store.save(self.rec)
-        for lock in self.locks:
-            lock.refresh(t)
+        try:
+            self.store.save(self.rec)
+            for lock in self.locks:
+                lock.refresh(t)
+        except OSError as exc:
+            print(f"{self.job.id}: could not write heartbeat, retrying: {exc}")
+            return
+        self.last_beat = self.monotonic()
 
     def finish(self, outcome: str, reason: str = "") -> None:
+        """Set the final outcome and save it; never raises OSError, so the
+        caller still releases the locks and notifies the real outcome."""
         for s in self.rec.steps:
             if s.status == "pending":
                 s.status = "not_run"
         self.rec.outcome = outcome
         self.rec.reason = reason
         self.rec.ended = self.now()
-        self.beat()
+        self.rec.heartbeat = self.rec.ended
+        for attempt in range(1, FINISH_ATTEMPTS + 1):
+            try:
+                self.store.save(self.rec)
+                return
+            except OSError as exc:
+                if attempt == FINISH_ATTEMPTS:
+                    print(f"{self.job.id}: could not save the final record "
+                          f"({outcome}): {exc}")
+                    return
+                time.sleep(FINISH_RETRY_DELAY)
 
     def cancel_requested(self) -> bool:
         return self.store.cancel_requested(self.job.id, self.rec.run_id)
@@ -155,13 +181,22 @@ class _Run:
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             **_popen_options())
         cancelled = False
+        kill_due: float | None = None  # monotonic time of the next kill try
+        every = HEARTBEAT_EVERY.total_seconds()
         while self.proc.poll() is None:
             time.sleep(self.poll_seconds)
-            if self.now() - self.last_beat >= HEARTBEAT_EVERY:
+            if self.monotonic() - self.last_beat >= every:
                 self.beat()
             if not cancelled and self.cancel_requested():
                 cancelled = True
-                self.platform.kill_tree(self.proc.pid)
+                kill_due = self.monotonic()
+            if kill_due is not None and self.monotonic() >= kill_due:
+                try:
+                    self.platform.kill_tree(self.proc.pid)
+                    kill_due = None
+                except Exception as exc:
+                    print(f"{self.job.id}: kill failed, retrying: {exc}")
+                    kill_due = self.monotonic() + KILL_RETRY_EVERY
         code = self.proc.returncode
         self.proc = None
 
@@ -204,7 +239,9 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
             platform: Platform, *, now: Callable[[], datetime] = datetime.now,
             build: Callable[[Step, Settings], str] = build_command,
             http_get=default_http_get,
-            poll_seconds: float = 1.0) -> RunRecord | None:
+            poll_seconds: float = 1.0,
+            monotonic: Callable[[], float] = time.monotonic,
+            ) -> RunRecord | None:
     """Run one job once. Returns None when there was nothing to do."""
     job = cfg.job(job_id)
     at = now()
@@ -235,7 +272,7 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
         rec = store.new_run(job.id, trigger, [s.name for s in job.steps],
                             pid, at)
         run = _Run(cfg, job, store, platform, rec, locks, now, build,
-                   http_get, poll_seconds)
+                   http_get, poll_seconds, monotonic)
         try:
             run.execute()
         except Exception as exc:

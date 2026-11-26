@@ -1,5 +1,8 @@
 from datetime import datetime, timedelta
 
+import pytest
+
+from control_center import state
 from control_center.state import (
     KEEP_RUNS, STALE_AFTER, RunRecord, StateStore, StepResult, machine_id,
 )
@@ -185,3 +188,38 @@ def test_second_takeover_finds_fresh_lock(tmp_path):
     assert store.acquire("job", 3, T0) is None
     assert _lock_file(store).exists()
     assert not list(_lock_file(store).parent.glob("*.stale-*"))
+
+
+def test_write_atomic_retries_permission_error(tmp_path, monkeypatch):
+    real_replace = state.os.replace
+    calls = []
+
+    def flaky(src, dst):
+        calls.append(dst)
+        if len(calls) <= 2:
+            raise PermissionError(13, "Access is denied")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(state.os, "replace", flaky)
+    monkeypatch.setattr(state, "REPLACE_RETRY_DELAY", 0)
+    target = tmp_path / "x.json"
+    state._write_atomic(target, "{}")
+    assert len(calls) == 3
+    assert target.read_text(encoding="utf-8") == "{}"
+    assert [p.name for p in tmp_path.iterdir()] == ["x.json"]
+
+
+def test_write_atomic_gives_up_and_cleans_tmp(tmp_path, monkeypatch):
+    calls = []
+
+    def always_denied(src, dst):
+        calls.append(dst)
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(state.os, "replace", always_denied)
+    monkeypatch.setattr(state, "REPLACE_RETRY_DELAY", 0)
+    target = tmp_path / "x.json"
+    with pytest.raises(PermissionError):
+        state._write_atomic(target, "{}")
+    assert len(calls) == state.REPLACE_ATTEMPTS
+    assert list(tmp_path.iterdir()) == []

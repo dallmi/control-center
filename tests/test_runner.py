@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from control_center import state
+from control_center import runner, state
 from control_center.checks import fingerprint
 from control_center.config import Check, Config, Job, Schedule, Settings, Step
 from control_center.runner import run_job
@@ -343,6 +343,24 @@ def test_cancel_kills_and_records_cancelled(tmp_path, env):
     assert lock_files(store) == []
 
 
+def ticker(step: float, start: float = 0.0):
+    """Fake monotonic clock that advances `step` seconds per call."""
+    t = {"t": start}
+
+    def tick():
+        t["t"] += step
+        return t["t"]
+    return tick
+
+
+def _spy_saves(store, monkeypatch):
+    saves = []
+    orig_save = store.save
+    monkeypatch.setattr(store, "save",
+                        lambda rec: (saves.append(rec.heartbeat), orig_save(rec)))
+    return saves
+
+
 def test_heartbeat_refreshes_record_and_both_locks(tmp_path, env, monkeypatch):
     store, plat = env
     refreshed = []
@@ -356,21 +374,172 @@ def test_heartbeat_refreshes_record_and_both_locks(tmp_path, env, monkeypatch):
     clock = {"t": datetime(2026, 11, 26, 9, 0)}
 
     def now():
-        clock["t"] += timedelta(seconds=31)
+        clock["t"] += timedelta(seconds=1)
         return clock["t"]
 
-    saves = []
-    orig_save = store.save
-    monkeypatch.setattr(store, "save",
-                        lambda rec: (saves.append(rec.heartbeat), orig_save(rec)))
+    saves = _spy_saves(store, monkeypatch)
     job = make_job(tmp_path, [Step("Wait", py("import time; time.sleep(0.4)"))],
                    group="g")
-    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat, now=now)
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat, now=now,
+              monotonic=ticker(31))
     assert rec.outcome == "succeeded"
     assert "j.lock" in refreshed and "group-g.lock" in refreshed
     # About 8 polls while the step sleeps, each one past the 30 s interval.
     assert len(saves) >= 8
     assert saves == sorted(saves) and saves[-1] > rec.started
+
+
+def test_heartbeat_survives_wall_clock_going_back(tmp_path, env, monkeypatch):
+    """At the end of daylight saving time the wall clock jumps back an hour;
+    the interval is measured on the monotonic clock, so beats continue."""
+    store, plat = env
+    clock = {"t": datetime(2026, 10, 25, 3, 0)}
+
+    def now():
+        clock["t"] -= timedelta(seconds=1)
+        return clock["t"]
+
+    saves = _spy_saves(store, monkeypatch)
+    job = make_job(tmp_path, [Step("Wait", py("import time; time.sleep(0.4)"))])
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat, now=now,
+              monotonic=ticker(31))
+    assert rec.outcome == "succeeded"
+    assert len(saves) >= 8
+
+
+def test_save_failure_mid_step_does_not_fail_run(tmp_path, env, monkeypatch,
+                                                  capsys):
+    store, plat = env
+    orig_save = store.save
+    calls = {"running": 0, "after_failure": 0, "failed": False}
+
+    def flaky(rec):
+        if rec.steps[0].status == "running":
+            calls["running"] += 1
+            if calls["running"] == 2:  # first heartbeat inside the poll loop
+                calls["failed"] = True
+                raise PermissionError(13, "Access is denied")
+            if calls["failed"]:
+                calls["after_failure"] += 1
+        return orig_save(rec)
+
+    monkeypatch.setattr(store, "save", flaky)
+    job = make_job(tmp_path, [Step("Wait", py(
+        "import time; time.sleep(0.4); open('out.txt', 'w')"))],
+        post=[Check("modified", "out.txt")])
+    rec = run(make_cfg(tmp_path, job), "j", "scheduled", store, plat,
+              monotonic=ticker(31))
+    assert calls["failed"] and calls["after_failure"] >= 1  # retried
+    assert rec.outcome == "succeeded", rec.reason
+    assert statuses(rec) == ["ok"]
+    assert plat.killed == []
+    assert store.get("j", rec.run_id, datetime.now()).outcome == "succeeded"
+    assert "could not write heartbeat" in capsys.readouterr().out
+
+
+def test_heartbeat_failing_beyond_stale_keeps_step_running(tmp_path, env,
+                                                           monkeypatch):
+    store, plat = env
+    orig_save = store.save
+
+    def down_while_running(rec):
+        if rec.steps[0].status == "running":
+            raise OSError(64, "The specified network name is no longer available")
+        return orig_save(rec)
+
+    monkeypatch.setattr(store, "save", down_while_running)
+    job = make_job(tmp_path, [Step("Wait", py(
+        "import time; time.sleep(0.4); open('out.txt', 'w')"))],
+        post=[Check("modified", "out.txt")])
+    # 60 s per tick: well past STALE_AFTER (3 min) within the step.
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat,
+              monotonic=ticker(60))
+    assert rec.outcome == "succeeded", rec.reason
+    assert (tmp_path / "out.txt").exists()
+    assert plat.killed == []
+
+
+def test_final_save_is_retried(tmp_path, env, monkeypatch):
+    store, plat = env
+    monkeypatch.setattr(runner, "FINISH_RETRY_DELAY", 0)
+    orig_save = store.save
+    fails = {"left": 2}
+
+    def flaky_final(rec):
+        if rec.outcome != "running" and fails["left"]:
+            fails["left"] -= 1
+            raise PermissionError(13, "Access is denied")
+        return orig_save(rec)
+
+    monkeypatch.setattr(store, "save", flaky_final)
+    job = make_job(tmp_path, [Step("A", py("pass"))])
+    rec = run(make_cfg(tmp_path, job), "j", "scheduled", store, plat)
+    assert rec.outcome == "succeeded"
+    assert store.get("j", rec.run_id, datetime.now()).outcome == "succeeded"
+    assert plat.notifications == [("Job: succeeded", "1 steps in 0 min")]
+
+
+def test_final_save_failing_still_notifies_real_outcome(tmp_path, env,
+                                                        monkeypatch, capsys):
+    store, plat = env
+    monkeypatch.setattr(runner, "FINISH_RETRY_DELAY", 0)
+    orig_save = store.save
+    attempts = []
+
+    def final_down(rec):
+        if rec.outcome != "running":
+            attempts.append(rec.outcome)
+            raise OSError(64, "The specified network name is no longer available")
+        return orig_save(rec)
+
+    monkeypatch.setattr(store, "save", final_down)
+    job = make_job(tmp_path, [Step("A", py("import sys; sys.exit(3)"))],
+                   group="g")
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert attempts == ["failed"] * runner.FINISH_ATTEMPTS
+    assert rec.outcome == "failed"
+    assert rec.reason == "step 1/1 'A' exited with 3"  # not "internal error"
+    assert plat.notifications == [("Job: failed", rec.reason)]
+    assert lock_files(store) == []
+    assert "could not save the final record" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="FakePlatform kills via killpg")
+def test_kill_failure_is_retried_and_stays_cancelled(tmp_path, env, capsys):
+    store, plat = env
+
+    class FlakyKill(FakePlatform):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        def kill_tree(self, pid):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OSError("taskkill failed")
+            super().kill_tree(pid)
+
+    plat = FlakyKill()
+    job = make_job(tmp_path, [Step("Sleep", py("import time; time.sleep(30)"))])
+
+    def cancel_soon():
+        time.sleep(0.3)
+        for rec in store.runs("j", datetime.now()):
+            store.request_cancel("j", rec.run_id)
+
+    t = threading.Thread(target=cancel_soon)
+    started = time.monotonic()
+    t.start()
+    # 1 s per tick: the second kill is due 5 ticks after the first failed.
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat,
+              monotonic=ticker(1))
+    t.join()
+    assert time.monotonic() - started < 10
+    assert plat.attempts == 2
+    assert rec.outcome == "cancelled"
+    assert rec.reason == "cancelled by user"
+    assert "kill failed" in capsys.readouterr().out
+    assert lock_files(store) == []
 
 
 def test_no_heartbeat_before_interval(tmp_path, env, monkeypatch):

@@ -7,6 +7,7 @@ this machine, by whether the owning process still exists.
 import hashlib
 import json
 import os
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
@@ -16,6 +17,8 @@ from typing import Callable
 HEARTBEAT_EVERY = timedelta(seconds=30)
 STALE_AFTER = timedelta(minutes=3)
 KEEP_RUNS = 50
+REPLACE_ATTEMPTS = 5
+REPLACE_RETRY_DELAY = 0.2
 
 
 def machine_id(computer_name: str) -> str:
@@ -30,7 +33,20 @@ def _write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    # On Windows the replace fails while another process (the UI, a virus
+    # scanner) has the target open; that lasts moments, so try again.
+    for attempt in range(1, REPLACE_ATTEMPTS + 1):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                raise
+            time.sleep(REPLACE_RETRY_DELAY)
 
 
 def _read_json(path: Path):
