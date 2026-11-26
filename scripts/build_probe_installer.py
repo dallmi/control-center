@@ -10,6 +10,9 @@ run there, writes both files next to itself with Windows line endings.
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from installer_lib import render_installer  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 PROBE_DIR = ROOT / "spike" / "schedule-probe"
 SOURCES = ["probe.ps1", "probe.cmd"]
@@ -51,21 +54,12 @@ if __name__ == "__main__":
 '''
 
 
-def embed(name: str, text: str) -> str:
-    if "'''" in text or text.endswith("\\"):
-        raise SystemExit(f"{name}: cannot embed as a raw triple-quoted string")
-    return f"\nFILES[{name!r}] = r'''{text}'''\n"
-
-
 def render() -> str:
-    parts = [HEADER]
-    for name in SOURCES:
-        text = (PROBE_DIR / name).read_text(encoding="ascii").replace("\r\n", "\n")
-        parts.append(embed(name, text))
-    parts.append(FOOTER)
-    out = "".join(parts)
-    out.encode("ascii")  # fails loudly on any non-ASCII character
-    return out
+    files = {
+        name: (PROBE_DIR / name).read_text(encoding="ascii").replace("\r\n", "\n")
+        for name in SOURCES
+    }
+    return render_installer(files, HEADER, FOOTER)
 
 
 def main(argv) -> int:
