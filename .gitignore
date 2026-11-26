@@ -13,3 +13,7 @@ __pycache__/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local worktrees and agent scratch
+.worktrees/
+.superpowers/
