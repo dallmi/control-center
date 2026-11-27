@@ -33,3 +33,11 @@ def test_page_shows_last_check_line():
     html = PAGE.read_text(encoding="ascii")
     assert "job.last_check" in html
     assert "no new data" in html
+
+
+def test_page_has_picker_and_job_form():
+    html = PAGE.read_text(encoding="ascii")
+    for marker in ['id="s-wd-mon"', 'id="s-wd-sun"', 'type="time"', 'id="s-time-add"',
+                   'id="add-job"', 'id="jobform"', 'id="j-pick"', 'id="d-edit-job"',
+                   'id="d-delete-job"', "/api/pick-file", "/api/ui-jobs", "ui_error"]:
+        assert marker in html

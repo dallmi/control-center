@@ -72,8 +72,25 @@ section { margin-bottom: var(--sp-5); }
   border: 1px solid var(--grey-3); border-radius: var(--radius); padding: 0.35rem 0.5rem;
 }
 .sched input.n { width: 4.5rem; }
-.sched input.times { width: 14rem; }
+.sched select:focus, .sched input:focus { outline: 1px solid var(--grey-6); outline-offset: 0; }
 .sched .result { margin-top: var(--sp-2); white-space: pre-wrap; }
+.sched > * + * { margin-top: var(--sp-3); }
+.sched .ds-h3 { margin: 0; }
+.sched input.path { width: 32rem; max-width: 100%; color: var(--grey-6); background: var(--surface); }
+.sched input.wide { width: 18rem; }
+
+/* schedule picker: one instance, moved into whichever form is open */
+.picker .row { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: flex-end; }
+.picker .row + .row { margin-top: var(--sp-3); }
+.picker .group { display: flex; flex-direction: column; gap: var(--sp-1); }
+.picker .group-label { font-size: 0.75rem; color: var(--grey-5); }
+.picker .options { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); align-items: center; }
+.sched label.check { flex-direction: row; align-items: center; gap: var(--sp-1); font-size: 0.8rem; color: var(--black); }
+.sched input[type="checkbox"] { padding: 0; margin: 0; accent-color: var(--grey-6); }
+.time-row { display: inline-flex; gap: var(--sp-1); align-items: center; }
+
+.list-tools { display: flex; justify-content: flex-end; margin-bottom: var(--sp-2); }
+.ds-badge.neutral.origin { margin-left: var(--sp-2); font-weight: 400; vertical-align: 0.05rem; }
 </style>
 </head>
 <body>
@@ -87,6 +104,9 @@ section { margin-bottom: var(--sp-5); }
   <div id="message" class="message" hidden></div>
 
   <section>
+    <div class="list-tools">
+      <button type="button" id="add-job" class="ds-btn">Add Python job</button>
+    </div>
     <div class="ds-table-wrap">
       <table id="jobs" class="ds-table">
         <thead>
@@ -98,37 +118,91 @@ section { margin-bottom: var(--sp-5); }
     <div id="jobs-empty" class="ds-empty" hidden>No jobs to show.</div>
   </section>
 
+  <form id="jobform" class="sched" hidden>
+    <div id="j-title" class="ds-h3">Add Python job</div>
+    <div class="row">
+      <label>Script
+        <input id="j-path" class="path" type="text" readonly tabindex="-1">
+      </label>
+      <button type="button" id="j-pick" class="ds-btn">Choose another file</button>
+    </div>
+    <div class="row">
+      <label>Name
+        <input id="j-name" class="wide" type="text" autocomplete="off">
+      </label>
+      <label>Arguments (optional)
+        <input id="j-args" class="wide" type="text" autocomplete="off">
+      </label>
+    </div>
+    <div id="j-picker-slot"></div>
+    <div class="row">
+      <button type="submit" id="j-save" class="ds-btn ds-btn-primary">Save job</button>
+      <button type="button" id="j-cancel" class="ds-btn">Cancel</button>
+    </div>
+    <div id="j-result" class="result" hidden></div>
+  </form>
+
   <section id="detail" class="ds-card" hidden>
     <div class="ds-card-title">
       <span id="d-title"></span>
       <span class="tools">
         <button type="button" id="d-edit" class="ds-btn">Edit schedule</button>
+        <button type="button" id="d-edit-job" class="ds-btn" hidden>Edit job</button>
+        <button type="button" id="d-delete-job" class="ds-btn" hidden>Delete job</button>
         <button type="button" id="d-close" class="ds-btn">Close</button>
       </span>
     </div>
 
     <form id="sched" class="sched" hidden>
+      <div id="s-picker-slot">
+        <div id="picker" class="picker">
+          <div class="row">
+            <label>Schedule
+              <select id="s-mode">
+                <option value="manual">Manual</option>
+                <option value="daily">Every day</option>
+                <option value="business">Business days (Mon-Fri)</option>
+                <option value="weekdays">Selected weekdays</option>
+                <option value="day">Monthly on day N</option>
+                <option value="business_day">Monthly on the Nth business day</option>
+              </select>
+            </label>
+            <label id="s-n-wrap">N
+              <input id="s-n" class="n" type="text" inputmode="numeric" autocomplete="off">
+            </label>
+          </div>
+          <div id="s-wd-wrap" class="row">
+            <div class="group">
+              <span class="group-label">Weekdays</span>
+              <span class="options">
+                <label class="check"><input type="checkbox" id="s-wd-mon" value="mon">Mon</label>
+                <label class="check"><input type="checkbox" id="s-wd-tue" value="tue">Tue</label>
+                <label class="check"><input type="checkbox" id="s-wd-wed" value="wed">Wed</label>
+                <label class="check"><input type="checkbox" id="s-wd-thu" value="thu">Thu</label>
+                <label class="check"><input type="checkbox" id="s-wd-fri" value="fri">Fri</label>
+                <label class="check"><input type="checkbox" id="s-wd-sat" value="sat">Sat</label>
+                <label class="check"><input type="checkbox" id="s-wd-sun" value="sun">Sun</label>
+              </span>
+            </div>
+          </div>
+          <div id="s-times-wrap" class="row">
+            <div class="group">
+              <span class="group-label">Times</span>
+              <span class="options">
+                <span id="s-times" class="options"></span>
+                <button type="button" id="s-time-add" class="ds-btn">Add time</button>
+              </span>
+            </div>
+          </div>
+          <template id="s-time-row">
+            <span class="time-row">
+              <input type="time" aria-label="Time">
+              <button type="button" class="ds-btn s-time-remove" title="Remove this time">Remove</button>
+            </span>
+          </template>
+        </div>
+      </div>
       <div class="row">
-        <label>Mode
-          <select id="s-mode">
-            <option value="manual">manual</option>
-            <option value="days">days</option>
-            <option value="business_day">Nth business day</option>
-            <option value="day">day N of the month</option>
-          </select>
-        </label>
-        <label id="s-days-wrap">Days
-          <select id="s-days">
-            <option value="business">business days</option>
-            <option value="daily">every day</option>
-          </select>
-        </label>
-        <label id="s-n-wrap">N
-          <input id="s-n" class="n" type="text" inputmode="numeric" autocomplete="off">
-        </label>
-        <label id="s-times-wrap">Times (HH:MM, comma-separated)
-          <input id="s-times" class="times" type="text" autocomplete="off" placeholder="07:30, 12:00">
-        </label>
         <button type="submit" class="ds-btn ds-btn-primary">Save</button>
         <button type="button" id="s-cancel" class="ds-btn">Cancel</button>
       </div>
@@ -179,6 +253,7 @@ section { margin-bottom: var(--sp-5); }
     fastUntil: 0,
     messages: { action: "", offline: "" },
     pollFailed: false,    // a poll step failed during the current refresh
+    editing: null,        // job_id the job form edits, or null = adding a job
     timer: null,
     busy: false,
     again: false
@@ -343,25 +418,28 @@ section { margin-bottom: var(--sp-5); }
 
   function enc(s) { return encodeURIComponent(s); }
 
+  function isPageJob(job) { return job.source === "jobs.ui.toml"; }
+
   // ------------------------------------------------------------ job table
 
   function renderJobs(data) {
     var banner = $("banner");
+    clear(banner);
     if (data.config_error) {
-      clear(banner);
       banner.appendChild(el("b", { text: "Configuration error. " }));
       banner.appendChild(document.createTextNode(data.config_error));
-      banner.hidden = false;
-    } else {
-      banner.hidden = true;
+    } else if (data.ui_error) {
+      banner.appendChild(el("b", { text: "Jobs added in the page are not shown. " }));
+      banner.appendChild(document.createTextNode(data.ui_error));
     }
+    banner.hidden = !(data.config_error || data.ui_error);
 
     var body = $("job-rows");
     clear(body);
     state.jobs.forEach(function (job) { renderJobRow(body, job); });
     $("jobs-empty").hidden = state.jobs.length > 0;
     $("jobs-empty").textContent = data.config_error
-      ? "No jobs to show until jobs.toml is fixed." : "No jobs configured in jobs.toml.";
+      ? "No jobs to show until jobs.toml is fixed." : "No jobs yet. Use Add Python job or jobs.toml.";
   }
 
   // "checked 11:00 - no new data" when an empty attempt came after `last`.
@@ -406,7 +484,8 @@ section { margin-bottom: var(--sp-5); }
       className: "job" + (unmet.length ? " has-sub" : "") + (state.selected === job.job_id ? " selected" : ""),
       onclick: function () { selectJob(job.job_id); }
     }, [
-      el("td", {}, [el("span", { className: "job-name", text: job.name })]),
+      el("td", {}, [el("span", { className: "job-name", text: job.name }),
+        isPageJob(job) ? el("span", { className: "ds-badge neutral origin", text: "added in page" }) : null]),
       el("td", { className: "nowrap", text: job.schedule }),
       el("td", { className: "nowrap" }, [lastCell, lastCheckLine(job)]),
       el("td", {}, [outcome]),
@@ -434,6 +513,7 @@ section { margin-bottom: var(--sp-5); }
       state.historyKey = "";
       state.history = [];
       $("sched").hidden = true;
+      closeJobEdit();
     }
     $("detail").hidden = false;
     refresh();
@@ -445,6 +525,7 @@ section { margin-bottom: var(--sp-5); }
     state.run = null;
     $("detail").hidden = true;
     $("sched").hidden = true;
+    closeJobEdit();
     var rows = document.querySelectorAll("#job-rows tr.selected");
     Array.prototype.forEach.call(rows, function (r) { r.classList.remove("selected"); });
   }
@@ -464,6 +545,8 @@ section { margin-bottom: var(--sp-5); }
     var job = jobById(state.selected);
     if (!job) { closeDetail(); return; }
     $("d-title").textContent = job.name + " (" + job.job_id + ")";
+    $("d-edit-job").hidden = !(isPageJob(job) && job.script);
+    $("d-delete-job").hidden = !isPageJob(job);
 
     var key = historyKey(job);
     if (key !== state.historyKey || state.history.some(function (r) { return r.outcome === "running"; })) {
@@ -627,27 +710,87 @@ section { margin-bottom: var(--sp-5); }
     refresh();
   }
 
-  // ------------------------------------------------------------ schedule editor
+  // ------------------------------------------------------------ schedule picker
+  // One picker (#picker) shared by the schedule editor and the job form; it
+  // moves into whichever of the two is open.
 
-  function syncScheduleFields() {
-    var mode = $("s-mode").value;
-    $("s-days-wrap").hidden = mode !== "days";
-    $("s-n-wrap").hidden = mode !== "business_day" && mode !== "day";
-    $("s-times-wrap").hidden = mode === "manual";
+  var WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+  function placePicker(slotId) { $(slotId).appendChild($("picker")); }
+
+  function timeInputs() { return Array.prototype.slice.call($("s-times").querySelectorAll("input")); }
+
+  function addTimeRow(value) {
+    var row = $("s-time-row").content.firstElementChild.cloneNode(true);
+    row.querySelector("input").value = value || "";
+    row.querySelector(".s-time-remove").addEventListener("click", function () {
+      row.parentNode.removeChild(row);
+      syncPicker();
+    });
+    $("s-times").appendChild(row);
   }
+
+  function syncPicker() {
+    var mode = $("s-mode").value;
+    $("s-n-wrap").hidden = mode !== "business_day" && mode !== "day";
+    $("s-wd-wrap").hidden = mode !== "weekdays";
+    $("s-times-wrap").hidden = mode === "manual";
+    if (mode !== "manual" && timeInputs().length === 0) { addTimeRow(""); }
+    var removes = $("s-times").querySelectorAll(".s-time-remove");
+    Array.prototype.forEach.call(removes, function (b) { b.disabled = removes.length < 2; });
+  }
+
+  // Fill the picker from a schedule_raw dict ({kind, days, n, times, weekdays}).
+  function loadPicker(raw) {
+    var s = raw || { kind: "manual" };
+    $("s-mode").value = s.kind === "days" ? (s.days || "business") : s.kind;
+    $("s-n").value = s.n === null || s.n === undefined ? "" : String(s.n);
+    WEEKDAYS.forEach(function (d) { $("s-wd-" + d).checked = (s.weekdays || []).indexOf(d) >= 0; });
+    clear($("s-times"));
+    (s.times || []).forEach(addTimeRow);
+    syncPicker();
+  }
+
+  // The schedule request body the API expects; the server validates it.
+  function readPicker() {
+    var mode = $("s-mode").value;
+    if (mode === "manual") { return { kind: "manual" }; }
+    var body = { times: timeInputs().map(function (i) { return i.value; })
+      .filter(function (t) { return t !== ""; }) };
+    if (mode === "daily" || mode === "business") {
+      body.kind = "days";
+      body.days = mode;
+    } else if (mode === "weekdays") {
+      body.kind = "weekdays";
+      body.weekdays = WEEKDAYS.filter(function (d) { return $("s-wd-" + d).checked; });
+    } else {
+      body.kind = mode;
+      var n = $("s-n").value.trim();
+      body.n = /^\d+$/.test(n) ? parseInt(n, 10) : n;
+    }
+    return body;
+  }
+
+  function showResult(id, text) {
+    $(id).textContent = text;
+    $(id).hidden = !text;
+  }
+
+  function savedText(prefix, data) {
+    return prefix + (data.sync_error ? "\nTask Scheduler was not updated: " + data.sync_error : "");
+  }
+
+  // ------------------------------------------------------------ schedule editor
 
   function openScheduleEditor() {
     var job = jobById(state.selected);
     if (!job) { return; }
     var form = $("sched");
     if (!form.hidden) { form.hidden = true; return; }
-    var s = job.schedule_raw || { kind: "manual", days: null, n: null, times: [] };
-    $("s-mode").value = s.kind;
-    $("s-days").value = s.days || "business";
-    $("s-n").value = s.n === null || s.n === undefined ? "" : String(s.n);
-    $("s-times").value = (s.times || []).join(", ");
-    $("s-result").hidden = true;
-    syncScheduleFields();
+    $("jobform").hidden = true;
+    placePicker("s-picker-slot");
+    loadPicker(job.schedule_raw);
+    showResult("s-result", "");
     form.hidden = false;
   }
 
@@ -655,30 +798,113 @@ section { margin-bottom: var(--sp-5); }
     ev.preventDefault();
     var jobId = state.selected;
     if (!jobId) { return; }
-    var mode = $("s-mode").value;
-    var body = { kind: mode };
-    if (mode !== "manual") {
-      body.times = $("s-times").value.split(",").map(function (t) { return t.trim(); })
-        .filter(function (t) { return t !== ""; });
-      if (mode === "days") { body.days = $("s-days").value; }
-      else {
-        var n = $("s-n").value.trim();
-        body.n = /^\d+$/.test(n) ? parseInt(n, 10) : n;  // the server validates
-      }
-    }
-    var out = $("s-result");
     var res;
-    try { res = await api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", body); }
-    catch (e) { out.textContent = "Could not reach the server: " + e.message; out.hidden = false; return; }
-    if (!res.ok) {
-      out.textContent = "Not saved: " + errorText(res);
-      out.hidden = false;
-      return;
+    try { res = await api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", readPicker()); }
+    catch (e) { showResult("s-result", "Could not reach the server: " + e.message); return; }
+    if (!res.ok) { showResult("s-result", "Not saved: " + errorText(res)); return; }
+    showResult("s-result", savedText("Saved: " + res.data.schedule, res.data));
+    refresh();
+  }
+
+  // ------------------------------------------------------------ page jobs
+
+  var PICK_BUTTONS = ["add-job", "j-pick"];
+
+  // Show the file dialog on the machine; resolves to a path or null. The
+  // request stays open while the dialog is, so the buttons wait meanwhile.
+  async function pickFile(button, failId) {
+    var label = button.textContent;
+    PICK_BUTTONS.forEach(function (id) { $(id).disabled = true; });
+    button.textContent = "Waiting for the file dialog...";
+    var res = null, problem = "";
+    try { res = await api("POST", "/api/pick-file"); }
+    catch (e) { problem = "Could not reach the server: " + e.message; }
+    PICK_BUTTONS.forEach(function (id) { $(id).disabled = false; });
+    button.textContent = label;
+    if (res && !res.ok) { problem = "File dialog: " + errorText(res); }
+    if (problem) {
+      if (failId) { showResult(failId, problem); } else { setMessage(problem, "action"); }
+      return null;
     }
-    var text = "Saved: " + res.data.schedule;
-    if (res.data.sync_error) { text += "\nTask Scheduler was not updated: " + res.data.sync_error; }
-    out.textContent = text;
-    out.hidden = false;
+    return res.data && res.data.path ? res.data.path : null;
+  }
+
+  function scriptStem(path) {
+    return path.replace(/^.*[\\\/]/, "").replace(/\.py$/i, "");
+  }
+
+  // The edit form belongs to the selected job; an add form stays open.
+  function closeJobEdit() {
+    if (state.editing) { $("jobform").hidden = true; state.editing = null; }
+  }
+
+  function openJobForm(jobId, values) {
+    state.editing = jobId;
+    $("sched").hidden = true;
+    $("j-title").textContent = jobId ? "Edit job " + jobId : "Add Python job";
+    $("j-path").value = values.path;
+    $("j-name").value = values.name;
+    $("j-args").value = values.args;
+    placePicker("j-picker-slot");
+    loadPicker(values.schedule);
+    showResult("j-result", "");
+    $("jobform").hidden = false;
+    $("j-name").focus();
+  }
+
+  async function addJob() {
+    setMessage("", "action");
+    var path = await pickFile($("add-job"), null);
+    if (path) { openJobForm(null, { path: path, name: scriptStem(path), args: "", schedule: null }); }
+  }
+
+  function editJob() {
+    var job = jobById(state.selected);
+    if (!job || !job.script) { return; }
+    openJobForm(job.job_id, { path: job.script, name: job.name, args: job.args || "",
+                              schedule: job.schedule_raw });
+  }
+
+  async function chooseAnotherFile() {
+    var path = await pickFile($("j-pick"), "j-result");
+    if (path) { $("j-path").value = path; showResult("j-result", ""); }
+  }
+
+  async function saveJob(ev) {
+    ev.preventDefault();
+    var body = { path: $("j-path").value, name: $("j-name").value.trim(),
+                 args: $("j-args").value.trim(), schedule: readPicker() };
+    var editing = state.editing;
+    var res;
+    $("j-save").disabled = true;
+    try {
+      res = editing ? await api("PUT", "/api/ui-jobs/" + enc(editing), body)
+                    : await api("POST", "/api/ui-jobs", body);
+    } catch (e) {
+      showResult("j-result", "Could not reach the server: " + e.message);
+      return;
+    } finally {
+      $("j-save").disabled = false;
+    }
+    if (!res.ok) { showResult("j-result", "Not saved: " + errorText(res)); return; }
+    $("jobform").hidden = true;
+    state.editing = null;
+    setMessage(savedText("Saved job " + res.data.id + ".", res.data), "action");
+    selectJob(res.data.id);
+  }
+
+  async function deleteJob() {
+    var job = jobById(state.selected);
+    if (!job) { return; }
+    if (!window.confirm("Delete the job \"" + job.name + "\" (" + job.job_id + ")?\n" +
+        "Its Task Scheduler task is removed; the run history stays.")) { return; }
+    setMessage("", "action");
+    var res;
+    try { res = await api("DELETE", "/api/ui-jobs/" + enc(job.job_id)); }
+    catch (e) { setMessage("Delete: could not reach the server: " + e.message, "action"); return; }
+    if (!res.ok) { setMessage("Delete: " + errorText(res), "action"); return; }
+    closeDetail();
+    setMessage(savedText("Deleted job " + res.data.deleted + ".", res.data), "action");
     refresh();
   }
 
@@ -726,9 +952,16 @@ section { margin-bottom: var(--sp-5); }
 
   $("d-close").addEventListener("click", closeDetail);
   $("d-edit").addEventListener("click", openScheduleEditor);
+  $("d-edit-job").addEventListener("click", editJob);
+  $("d-delete-job").addEventListener("click", deleteJob);
   $("s-cancel").addEventListener("click", function () { $("sched").hidden = true; });
-  $("s-mode").addEventListener("change", syncScheduleFields);
+  $("s-mode").addEventListener("change", syncPicker);
+  $("s-time-add").addEventListener("click", function () { addTimeRow(""); syncPicker(); });
   $("sched").addEventListener("submit", saveSchedule);
+  $("add-job").addEventListener("click", addJob);
+  $("j-pick").addEventListener("click", chooseAnotherFile);
+  $("j-cancel").addEventListener("click", function () { $("jobform").hidden = true; state.editing = null; });
+  $("jobform").addEventListener("submit", saveJob);
 
   refresh();
 })();

@@ -79,6 +79,34 @@ Upgrading to content hashes: `jobs.toml` is never touched, so add
 
 ## Adding a job
 
+### From the page
+
+For a job that runs one Python script, use **Add Python job** on the page. A
+file dialog opens on the machine (in front of the browser, starting in
+`projects`); the page waits until a file is chosen. Then give the job a name,
+optional arguments and a schedule, and save: the job is created, its task is
+registered in Task Scheduler and the job is selected. A job added this way
+carries a small "added in page" label in the list; its detail panel offers
+**Edit job** (path, name, arguments, schedule) and **Delete job** (removes the
+job and its task after a confirmation; the run history in `state/` stays).
+
+These jobs live in `jobs.ui.toml` next to `jobs.toml`. The file is owned by
+the page: it is regenerated on every change, so hand edits and comments are
+not kept. Before each change the previous version is copied to
+`state\backup\`. If `jobs.ui.toml` cannot be read, the page shows the error
+above the list, keeps the `jobs.toml` jobs usable and refuses page-job
+changes until the file is fixed or removed.
+
+**Edit schedule** in the detail panel works for every job. The forms are
+manual, every day, business days (Mon-Fri), selected weekdays (tick any of
+Mon..Sun), monthly on day N and monthly on the Nth business day, each with one
+or more times (add or remove a row per time). A selected-weekdays schedule is
+stored as, for example,
+`schedule = { weekdays = ['tue', 'thu'], times = ['07:30'] }` and registered as
+one weekly trigger per time on those days.
+
+### In jobs.toml
+
 Copy a `[[job]]` block from `jobs.example.toml` into `jobs.toml` and adjust
 id, name, `cwd`, `period`, `schedule`, `steps`, and the `pre`/`post` checks.
 Keep `schedule` on one line (the UI rewrites exactly that line). Output paths in
@@ -158,6 +186,11 @@ machine once after installing:
 - [ ] After a missed attempt (PC off or network disabled over the scheduled
       time; do not sign out to test this), sign in and confirm the job ran
       within a few minutes.
+- [ ] **Add Python job** opens the file dialog in front of the browser, and
+      choosing a script in a folder whose name has an umlaut (for example
+      `Ablage-Ämter`) saves the job with that path intact.
+- [ ] A job with a selected-weekdays schedule (for example Tue and Thu)
+      shows in Task Scheduler as a weekly trigger on exactly those days.
 
 ## Scheduling probe
 
