@@ -56,7 +56,7 @@ def run_checks(context):
     """All checks in this process; returns {name: {ok, detail}}."""
     from control_center.platform import (TaskSpec, TaskTrigger,
                                          WindowsPlatform, toast_script)
-    plat = WindowsPlatform()
+    plat = WindowsPlatform(state_root=HERE / "state")
     res = {}
 
     def handles():
@@ -145,7 +145,7 @@ def _ps(plat, script):
 def main():
     from control_center.platform import TaskSpec, TaskTrigger, WindowsPlatform
     from control_center.scheduler import task_python
-    plat = WindowsPlatform()
+    plat = WindowsPlatform(state_root=HERE / "state")
     out = []
     say = out.append
     say(f"Control Center diagnose {datetime.now():%d.%m.%Y %H:%M}  "

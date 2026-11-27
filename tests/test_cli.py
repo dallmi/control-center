@@ -206,3 +206,15 @@ def test_no_command_serves(tmp_path, monkeypatch):
                         seen.append(args.no_browser) or 0)
     assert cli.main([], platform=FakePlatform(), app_dir=tmp_path) == 0
     assert seen == [False]
+
+
+def test_scheduling_error_is_logged(tmp_path):
+    write_config(tmp_path, job_toml("ok", "print('x')"))
+    plat = FakePlatform()
+
+    def boom(spec):
+        raise RuntimeError("registering failed")
+    plat.register_task = boom
+    assert cli.main(["remind"], platform=plat, app_dir=tmp_path) == 0
+    log = (tmp_path / "state" / "cli-errors.log").read_text(encoding="utf-8")
+    assert "scheduling error" in log and "registering failed" in log

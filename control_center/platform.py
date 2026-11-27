@@ -249,6 +249,15 @@ def parse_task_names(stdout: str, prefix: str) -> list[str]:
     return names
 
 
+def log_error(state_root: Path, what: str, text: str) -> None:
+    """Append an entry to <state>/cli-errors.log (may raise OSError)."""
+    from datetime import datetime
+    Path(state_root).mkdir(parents=True, exist_ok=True)
+    with open(Path(state_root) / "cli-errors.log", "a", encoding="utf-8") as f:
+        f.write(f"=== {datetime.now().isoformat(timespec='seconds')} "
+                f"{what}\n{text}\n\n")
+
+
 # ------------------------------------------------------------------ Windows
 
 class WindowsPlatform:
@@ -259,6 +268,32 @@ class WindowsPlatform:
 
     _STILL_ACTIVE = 259
     _CLOUD_ATTRS = 0x400000 | 0x1000  # RECALL_ON_DATA_ACCESS | OFFLINE
+
+    def __init__(self, state_root: Path | None = None):
+        # PowerShell script files go to <state>/tmp: started by Task
+        # Scheduler, PowerShell refused .ps1 files in the user's temp folder
+        # while scripts in the app folder ran. Errors nobody would see
+        # (a failed notification) go to <state>/cli-errors.log.
+        self.state_root = (state_root if state_root is None
+                           or isinstance(state_root, Path) else Path(state_root))
+
+    def _script_dir(self) -> Path:
+        if self.state_root is not None:
+            folder = self.state_root / "tmp"
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                return folder
+            except OSError:
+                pass
+        return Path(tempfile.gettempdir())
+
+    def _log_error(self, what: str, text: str) -> None:
+        if self.state_root is None:
+            return
+        try:
+            log_error(self.state_root, what, text)
+        except Exception:
+            pass
 
     @staticmethod
     def _flags(*names: str) -> int:
@@ -276,7 +311,7 @@ class WindowsPlatform:
 
     def _run_ps(self, script: str) -> subprocess.CompletedProcess:
         """Run a script from a temp .ps1 file (no stdin console mode)."""
-        path = Path(tempfile.gettempdir()) / f"cc-{uuid.uuid4().hex}.ps1"
+        path = self._script_dir() / f"cc-{uuid.uuid4().hex}.ps1"
         try:
             path.write_text(script, encoding="utf-8-sig", newline="\r\n")
             return self._run(
@@ -308,9 +343,17 @@ class WindowsPlatform:
 
     def notify(self, title: str, body: str) -> None:
         try:
-            self._run_ps(toast_script(title, body))
+            r = self._run_ps(toast_script(title, body))
         except Exception as e:  # a notification must never break a run
             print(f"notify failed: {e}")
+            self._log_error("notify", f"{title}: {body}\n"
+                                      f"{type(e).__name__}: {e}")
+            return
+        if r.returncode != 0:
+            out = ((r.stdout or "") + (r.stderr or "")).strip()
+            print(f"notify failed (exit {r.returncode}): {out}")
+            self._log_error("notify", f"{title}: {body}\n"
+                                      f"exit {r.returncode}: {out}")
 
     def list_tasks(self, prefix: str) -> list[str]:
         r = self._run(["schtasks", "/Query", "/FO", "CSV", "/NH"])
@@ -463,5 +506,5 @@ class PosixPlatform:
 
 def current_platform(state_root: Path) -> Platform:
     if os.name == "nt":
-        return WindowsPlatform()
+        return WindowsPlatform(state_root)
     return PosixPlatform(state_root)

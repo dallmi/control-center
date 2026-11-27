@@ -59,3 +59,23 @@ def test_sync_matches_task_names_case_insensitively():
     res = sync_schedules(_cfg(), fake, PY, APP)
     assert "cc-cplan" not in res.removed
     assert "cc-cplan" in fake.tasks
+
+
+def test_sync_continues_after_a_failed_registration():
+    fake = FakePlatform()
+    fake.tasks["CC-old"] = TaskSpec("CC-old", "e", "a", "w", ())
+    real = fake.register_task
+
+    def flaky(spec):
+        if spec.name == "CC-cplan":
+            raise RuntimeError("registering task CC-cplan failed: denied")
+        real(spec)
+    fake.register_task = flaky
+    try:
+        sync_schedules(_cfg(), fake, PY, APP)
+    except RuntimeError as e:
+        assert "CC-cplan failed: denied" in str(e)
+    else:
+        raise AssertionError("expected RuntimeError")
+    assert {"CC-geduld", "CC-brightcove", "CC-remind"} <= set(fake.tasks)
+    assert fake.deleted == ["CC-old"]

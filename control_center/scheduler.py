@@ -49,17 +49,29 @@ class SyncResult:
 
 def sync_schedules(cfg: Config, platform: Platform, python_exe: Path,
                    app_dir: Path) -> SyncResult:
-    """Register every desired task; delete CC-* tasks that are not desired."""
+    """Register every desired task; delete CC-* tasks that are not desired.
+
+    Every task is tried; failures are collected and raised together as one
+    RuntimeError at the end."""
     desired = desired_tasks(cfg, python_exe, app_dir)
     wanted = {s.name.lower() for s in desired}
     registered = []
-    for spec in desired:
-        platform.register_task(spec)
-        registered.append(spec.name)
+    errors: list[str] = []
+    for spec in desired:  # one failing task must not stop the others
+        try:
+            platform.register_task(spec)
+            registered.append(spec.name)
+        except RuntimeError as err:
+            errors.append(str(err))
     removed = []
     for name in platform.list_tasks(TASK_PREFIX):
         if (name.lower().startswith(TASK_PREFIX.lower())
                 and name.lower() not in wanted):
-            platform.delete_task(name)
-            removed.append(name)
+            try:
+                platform.delete_task(name)
+                removed.append(name)
+            except RuntimeError as err:
+                errors.append(str(err))
+    if errors:
+        raise RuntimeError("; ".join(dict.fromkeys(errors)))
     return SyncResult(registered, removed)

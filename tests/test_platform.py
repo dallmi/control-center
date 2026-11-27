@@ -234,3 +234,60 @@ def test_posix_http_status_uses_urllib(monkeypatch, tmp_path):
     from control_center import checks
     monkeypatch.setattr(checks, "default_http_get", lambda u, t: 204)
     assert PosixPlatform(tmp_path).http_status("http://x/", 20.0) == 204
+
+
+def _capture_script_path(monkeypatch, rc=0, out=""):
+    seen = {}
+
+    def fake_run(argv, **kw):
+        path = Path(argv[argv.index("-File") + 1])
+        seen["path"] = path
+        seen["existed"] = path.exists()
+        return subprocess.CompletedProcess(argv, rc, out, "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return seen
+
+
+def test_windows_scripts_are_written_to_the_state_folder(tmp_path, monkeypatch):
+    # Under Task Scheduler PowerShell refused script files in the user's
+    # temp folder, while scripts in the app folder run; so write them there.
+    seen = _capture_script_path(monkeypatch)
+    WindowsPlatform(state_root=tmp_path).register_task(_spec())
+    assert seen["existed"]
+    assert seen["path"].parent == tmp_path / "tmp"
+    assert not seen["path"].exists()
+
+
+def test_windows_script_folder_falls_back_to_temp(tmp_path, monkeypatch):
+    import tempfile
+    blocker = tmp_path / "state"
+    blocker.write_text("not a folder")
+    seen = _capture_script_path(monkeypatch)
+    WindowsPlatform(state_root=blocker).register_task(_spec())
+    assert seen["path"].parent == Path(tempfile.gettempdir())
+
+
+def test_windows_notify_failure_is_logged(tmp_path, monkeypatch):
+    _capture_script_path(monkeypatch, rc=1, out="File x.ps1 cannot be loaded")
+    WindowsPlatform(state_root=tmp_path).notify("Title", "Body")
+    log = (tmp_path / "cli-errors.log").read_text(encoding="utf-8")
+    assert "notify" in log and "cannot be loaded" in log and "Title" in log
+
+
+def test_windows_notify_exception_is_logged(tmp_path, monkeypatch):
+    def boom(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 60)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    WindowsPlatform(state_root=tmp_path).notify("t", "b")
+    assert "TimeoutExpired" in (tmp_path / "cli-errors.log").read_text(
+        encoding="utf-8")
+
+
+def test_current_platform_passes_state_root(tmp_path, monkeypatch):
+    import control_center.platform as plat_mod
+    monkeypatch.setattr(plat_mod.os, "name", "nt")
+    p = plat_mod.current_platform(tmp_path)
+    monkeypatch.undo()
+    assert isinstance(p, WindowsPlatform) and p.state_root is tmp_path

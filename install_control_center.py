@@ -33,7 +33,7 @@ from pathlib import Path
 
 from control_center.commands import build_command, inner_command
 from control_center.config import Config, ConfigError, load_config
-from control_center.platform import Platform, current_platform
+from control_center.platform import Platform, current_platform, log_error
 from control_center.remind import remind
 from control_center.runner import run_job
 from control_center.scheduler import SyncResult, sync_schedules, task_python
@@ -70,8 +70,13 @@ def _sync(cfg: Config, platform: Platform, app_dir: Path) -> SyncResult:
     return sync_schedules(cfg, platform, Path(sys.executable), app_dir)
 
 
-def _scheduling_error(platform: Platform, err: Exception) -> None:
+def _scheduling_error(platform: Platform, err: Exception,
+                      state_root: Path) -> None:
     print(f"scheduling error: {err}")
+    try:
+        log_error(state_root, "scheduling error", str(err))
+    except Exception:
+        pass
     platform.notify("Control Center: scheduling error", str(err))
 
 
@@ -129,7 +134,7 @@ def _serve(args, platform: Platform, app_dir: Path) -> int:
         try:
             _sync(cfg, platform, app_dir)
         except RuntimeError as err:
-            _scheduling_error(platform, err)
+            _scheduling_error(platform, err, app_dir / "state")
     from control_center.server import make_server
     server = make_server(app_dir, platform, port=port)
     url = f"http://127.0.0.1:{server.server_address[1]}/"
@@ -173,14 +178,14 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
             try:
                 _sync(cfg, platform, app_dir)
             except RuntimeError as err:
-                _scheduling_error(platform, err)
+                _scheduling_error(platform, err, state_root)
             remind(cfg, store, platform, datetime.now())
             return 0
         # sync-schedules
         try:
             result = _sync(cfg, platform, app_dir)
         except RuntimeError as err:
-            _scheduling_error(platform, err)
+            _scheduling_error(platform, err, state_root)
             return 1
         print("registered: " + (", ".join(result.registered) or "-"))
         print("removed: " + (", ".join(result.removed) or "-"))
@@ -1446,6 +1451,15 @@ def parse_task_names(stdout: str, prefix: str) -> list[str]:
     return names
 
 
+def log_error(state_root: Path, what: str, text: str) -> None:
+    """Append an entry to <state>/cli-errors.log (may raise OSError)."""
+    from datetime import datetime
+    Path(state_root).mkdir(parents=True, exist_ok=True)
+    with open(Path(state_root) / "cli-errors.log", "a", encoding="utf-8") as f:
+        f.write(f"=== {datetime.now().isoformat(timespec='seconds')} "
+                f"{what}\n{text}\n\n")
+
+
 # ------------------------------------------------------------------ Windows
 
 class WindowsPlatform:
@@ -1456,6 +1470,32 @@ class WindowsPlatform:
 
     _STILL_ACTIVE = 259
     _CLOUD_ATTRS = 0x400000 | 0x1000  # RECALL_ON_DATA_ACCESS | OFFLINE
+
+    def __init__(self, state_root: Path | None = None):
+        # PowerShell script files go to <state>/tmp: started by Task
+        # Scheduler, PowerShell refused .ps1 files in the user's temp folder
+        # while scripts in the app folder ran. Errors nobody would see
+        # (a failed notification) go to <state>/cli-errors.log.
+        self.state_root = (state_root if state_root is None
+                           or isinstance(state_root, Path) else Path(state_root))
+
+    def _script_dir(self) -> Path:
+        if self.state_root is not None:
+            folder = self.state_root / "tmp"
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                return folder
+            except OSError:
+                pass
+        return Path(tempfile.gettempdir())
+
+    def _log_error(self, what: str, text: str) -> None:
+        if self.state_root is None:
+            return
+        try:
+            log_error(self.state_root, what, text)
+        except Exception:
+            pass
 
     @staticmethod
     def _flags(*names: str) -> int:
@@ -1473,7 +1513,7 @@ class WindowsPlatform:
 
     def _run_ps(self, script: str) -> subprocess.CompletedProcess:
         """Run a script from a temp .ps1 file (no stdin console mode)."""
-        path = Path(tempfile.gettempdir()) / f"cc-{uuid.uuid4().hex}.ps1"
+        path = self._script_dir() / f"cc-{uuid.uuid4().hex}.ps1"
         try:
             path.write_text(script, encoding="utf-8-sig", newline="\r\n")
             return self._run(
@@ -1505,9 +1545,17 @@ class WindowsPlatform:
 
     def notify(self, title: str, body: str) -> None:
         try:
-            self._run_ps(toast_script(title, body))
+            r = self._run_ps(toast_script(title, body))
         except Exception as e:  # a notification must never break a run
             print(f"notify failed: {e}")
+            self._log_error("notify", f"{title}: {body}\n"
+                                      f"{type(e).__name__}: {e}")
+            return
+        if r.returncode != 0:
+            out = ((r.stdout or "") + (r.stderr or "")).strip()
+            print(f"notify failed (exit {r.returncode}): {out}")
+            self._log_error("notify", f"{title}: {body}\n"
+                                      f"exit {r.returncode}: {out}")
 
     def list_tasks(self, prefix: str) -> list[str]:
         r = self._run(["schtasks", "/Query", "/FO", "CSV", "/NH"])
@@ -1660,7 +1708,7 @@ class PosixPlatform:
 
 def current_platform(state_root: Path) -> Platform:
     if os.name == "nt":
-        return WindowsPlatform()
+        return WindowsPlatform(state_root)
     return PosixPlatform(state_root)
 '''
 
@@ -2125,19 +2173,31 @@ class SyncResult:
 
 def sync_schedules(cfg: Config, platform: Platform, python_exe: Path,
                    app_dir: Path) -> SyncResult:
-    """Register every desired task; delete CC-* tasks that are not desired."""
+    """Register every desired task; delete CC-* tasks that are not desired.
+
+    Every task is tried; failures are collected and raised together as one
+    RuntimeError at the end."""
     desired = desired_tasks(cfg, python_exe, app_dir)
     wanted = {s.name.lower() for s in desired}
     registered = []
-    for spec in desired:
-        platform.register_task(spec)
-        registered.append(spec.name)
+    errors: list[str] = []
+    for spec in desired:  # one failing task must not stop the others
+        try:
+            platform.register_task(spec)
+            registered.append(spec.name)
+        except RuntimeError as err:
+            errors.append(str(err))
     removed = []
     for name in platform.list_tasks(TASK_PREFIX):
         if (name.lower().startswith(TASK_PREFIX.lower())
                 and name.lower() not in wanted):
-            platform.delete_task(name)
-            removed.append(name)
+            try:
+                platform.delete_task(name)
+                removed.append(name)
+            except RuntimeError as err:
+                errors.append(str(err))
+    if errors:
+        raise RuntimeError("; ".join(dict.fromkeys(errors)))
     return SyncResult(registered, removed)
 '''
 

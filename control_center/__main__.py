@@ -15,7 +15,7 @@ from pathlib import Path
 
 from control_center.commands import build_command, inner_command
 from control_center.config import Config, ConfigError, load_config
-from control_center.platform import Platform, current_platform
+from control_center.platform import Platform, current_platform, log_error
 from control_center.remind import remind
 from control_center.runner import run_job
 from control_center.scheduler import SyncResult, sync_schedules, task_python
@@ -52,8 +52,13 @@ def _sync(cfg: Config, platform: Platform, app_dir: Path) -> SyncResult:
     return sync_schedules(cfg, platform, Path(sys.executable), app_dir)
 
 
-def _scheduling_error(platform: Platform, err: Exception) -> None:
+def _scheduling_error(platform: Platform, err: Exception,
+                      state_root: Path) -> None:
     print(f"scheduling error: {err}")
+    try:
+        log_error(state_root, "scheduling error", str(err))
+    except Exception:
+        pass
     platform.notify("Control Center: scheduling error", str(err))
 
 
@@ -111,7 +116,7 @@ def _serve(args, platform: Platform, app_dir: Path) -> int:
         try:
             _sync(cfg, platform, app_dir)
         except RuntimeError as err:
-            _scheduling_error(platform, err)
+            _scheduling_error(platform, err, app_dir / "state")
     from control_center.server import make_server
     server = make_server(app_dir, platform, port=port)
     url = f"http://127.0.0.1:{server.server_address[1]}/"
@@ -155,14 +160,14 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
             try:
                 _sync(cfg, platform, app_dir)
             except RuntimeError as err:
-                _scheduling_error(platform, err)
+                _scheduling_error(platform, err, state_root)
             remind(cfg, store, platform, datetime.now())
             return 0
         # sync-schedules
         try:
             result = _sync(cfg, platform, app_dir)
         except RuntimeError as err:
-            _scheduling_error(platform, err)
+            _scheduling_error(platform, err, state_root)
             return 1
         print("registered: " + (", ".join(result.registered) or "-"))
         print("removed: " + (", ".join(result.removed) or "-"))
