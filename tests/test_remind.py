@@ -42,6 +42,18 @@ def test_reminder_lines(tmp_path):
     ]
 
 
+def test_weekdays_month_job_uses_month_wording(tmp_path):
+    sched = Schedule("weekdays", None, None, ("18:00",), ("mon", "tue"))
+    ged = job(id="g", name="GEDULD", period="month", schedule=sched,
+              remind=5)
+    cfg, store = make(tmp_path, [ged])
+    put(store, "g", "no_new_data", at("2026-12-01", "18:00"),
+        checks=[{"ok": False, "kind": "input", "detail": "no new file for X"}])
+    now = at("2026-12-29", "19:00")  # past remind_from_day
+    lines = reminder_lines(cfg, store, now, None)
+    assert "GEDULD not run this month - no new file for X" in lines
+
+
 def test_since_filters_and_none_means_all(tmp_path):
     cfg, store = make(tmp_path, [job(id="o", name="Other",
                       schedule=Schedule("days", "daily", None, ("06:00",)))])

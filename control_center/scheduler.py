@@ -9,6 +9,10 @@ from control_center.platform import Platform, TaskSpec, TaskTrigger
 
 TASK_PREFIX = "CC-"
 REMIND_TASK = "CC-remind"
+FULL_DAY_NAMES = {
+    "mon": "Monday", "tue": "Tuesday", "wed": "Wednesday",
+    "thu": "Thursday", "fri": "Friday", "sat": "Saturday", "sun": "Sunday",
+}
 
 
 def task_python(python_exe: Path) -> Path:
@@ -26,14 +30,20 @@ def desired_tasks(cfg: Config, python_exe: Path,
         sched = job.schedule
         if sched.kind == "manual":
             continue
-        kind = "weekdays" if (sched.kind == "days"
-                              and sched.days == "business") else "daily"
+        if sched.kind == "weekdays":
+            days = tuple(FULL_DAY_NAMES[w] for w in sched.weekdays)
+            triggers = tuple(TaskTrigger("weekly", t, days)
+                             for t in sched.times)
+        else:
+            kind = "weekdays" if (sched.kind == "days"
+                                  and sched.days == "business") else "daily"
+            triggers = tuple(TaskTrigger(kind, t) for t in sched.times)
         specs.append(TaskSpec(
             name=TASK_PREFIX + job.id,
             execute=execute,
             arguments=f"-m control_center run {job.id} --trigger scheduled",
             workdir=workdir,
-            triggers=tuple(TaskTrigger(kind, t) for t in sched.times)))
+            triggers=triggers))
     specs.append(TaskSpec(
         name=REMIND_TASK, execute=execute,
         arguments="-m control_center remind", workdir=workdir,

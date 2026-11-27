@@ -1,6 +1,7 @@
+from dataclasses import replace
 from pathlib import Path
 
-from control_center.config import load_config
+from control_center.config import Schedule, load_config
 from control_center.platform import TaskSpec, TaskTrigger
 from control_center.scheduler import (
     REMIND_TASK, desired_tasks, sync_schedules, task_python,
@@ -30,6 +31,20 @@ def test_desired_tasks():
     remind = tasks[REMIND_TASK]
     assert remind.arguments == "-m control_center remind"
     assert remind.triggers == (TaskTrigger("daily", "08:30"),)
+
+
+def test_desired_tasks_weekdays_schedule():
+    cfg = _cfg()
+    job = cfg.jobs[0]
+    job = replace(job, schedule=Schedule("weekdays", None, None,
+                                         ("09:00", "14:00"),
+                                         ("tue", "thu")))
+    cfg = replace(cfg, jobs=(job,))
+    spec = next(t for t in desired_tasks(cfg, PY, APP)
+                if t.name == "CC-" + job.id)
+    assert spec.triggers == tuple(
+        TaskTrigger("weekly", t, ("Tuesday", "Thursday"))
+        for t in ("09:00", "14:00"))
 
 
 def test_sync_removes_only_cc_tasks():

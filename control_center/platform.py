@@ -17,8 +17,9 @@ from typing import Protocol
 
 @dataclass(frozen=True)
 class TaskTrigger:
-    kind: str  # "daily", "weekdays" or "logon"
+    kind: str  # "daily", "weekdays" (Mon-Fri), "weekly" or "logon"
     time: str
+    days: tuple[str, ...] = ()  # full day names, for "weekly"
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,10 @@ def register_script(spec: TaskSpec) -> str:
         elif trig.kind == "weekdays":
             body.append(f"{var} = New-ScheduledTaskTrigger -Weekly "
                         f"-DaysOfWeek {WEEKDAYS} -At {trig.time} "
+                        f"-ErrorAction Stop")
+        elif trig.kind == "weekly":
+            body.append(f"{var} = New-ScheduledTaskTrigger -Weekly "
+                        f"-DaysOfWeek {','.join(trig.days)} -At {trig.time} "
                         f"-ErrorAction Stop")
         elif trig.kind == "logon":
             body.append(f'{var} = New-ScheduledTaskTrigger -AtLogOn -User '

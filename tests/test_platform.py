@@ -36,6 +36,14 @@ def test_register_script_contents():
     assert s.startswith("$ErrorActionPreference = 'Continue'")
 
 
+def test_register_script_weekly_trigger():
+    spec = _spec(triggers=[TaskTrigger("weekly", "09:00",
+                                       ("Tuesday", "Thursday"))])
+    script = register_script(spec)
+    assert ("New-ScheduledTaskTrigger -Weekly -DaysOfWeek Tuesday,Thursday "
+            "-At 09:00") in script
+
+
 def test_register_script_escapes_quotes():
     s = register_script(_spec(name="CC-it's"))
     assert "-TaskName 'CC-it''s'" in s
@@ -78,7 +86,8 @@ def test_posix_tasks_roundtrip(tmp_path):
     p.register_task(_spec("Other"))
     assert p.list_tasks("CC-") == ["CC-a", "CC-b"]
     data = json.loads((tmp_path / "dev-tasks.json").read_text())
-    assert data["CC-a"]["triggers"][0] == {"kind": "weekdays", "time": "07:30"}
+    assert data["CC-a"]["triggers"][0] == {"kind": "weekdays", "time": "07:30",
+                                         "days": []}
     p.delete_task("CC-a")
     p.delete_task("CC-missing")
     assert p.list_tasks("CC-") == ["CC-b"]

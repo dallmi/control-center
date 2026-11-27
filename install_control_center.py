@@ -1241,8 +1241,9 @@ from typing import Protocol
 
 @dataclass(frozen=True)
 class TaskTrigger:
-    kind: str  # "daily", "weekdays" or "logon"
+    kind: str  # "daily", "weekdays" (Mon-Fri), "weekly" or "logon"
     time: str
+    days: tuple[str, ...] = ()  # full day names, for "weekly"
 
 
 @dataclass(frozen=True)
@@ -1325,6 +1326,10 @@ def register_script(spec: TaskSpec) -> str:
         elif trig.kind == "weekdays":
             body.append(f"{var} = New-ScheduledTaskTrigger -Weekly "
                         f"-DaysOfWeek {WEEKDAYS} -At {trig.time} "
+                        f"-ErrorAction Stop")
+        elif trig.kind == "weekly":
+            body.append(f"{var} = New-ScheduledTaskTrigger -Weekly "
+                        f"-DaysOfWeek {','.join(trig.days)} -At {trig.time} "
                         f"-ErrorAction Stop")
         elif trig.kind == "logon":
             body.append(f'{var} = New-ScheduledTaskTrigger -AtLogOn -User '
@@ -1757,7 +1762,8 @@ def reminder_lines(cfg: Config, store: StateStore, now: datetime,
         recent = [r for r in runs if since is None or r.started > since]
 
         if due.state == "overdue":
-            if job.schedule.kind == "days" and job.period == "month":
+            if (job.schedule.kind in ("days", "weekdays")
+                    and job.period == "month"):
                 tail = f" - {due.detail}" if due.detail else ""
                 lines.append(f"{job.name} not run this month{tail}")
             else:
@@ -2155,6 +2161,10 @@ from control_center.platform import Platform, TaskSpec, TaskTrigger
 
 TASK_PREFIX = "CC-"
 REMIND_TASK = "CC-remind"
+FULL_DAY_NAMES = {
+    "mon": "Monday", "tue": "Tuesday", "wed": "Wednesday",
+    "thu": "Thursday", "fri": "Friday", "sat": "Saturday", "sun": "Sunday",
+}
 
 
 def task_python(python_exe: Path) -> Path:
@@ -2172,14 +2182,20 @@ def desired_tasks(cfg: Config, python_exe: Path,
         sched = job.schedule
         if sched.kind == "manual":
             continue
-        kind = "weekdays" if (sched.kind == "days"
-                              and sched.days == "business") else "daily"
+        if sched.kind == "weekdays":
+            days = tuple(FULL_DAY_NAMES[w] for w in sched.weekdays)
+            triggers = tuple(TaskTrigger("weekly", t, days)
+                             for t in sched.times)
+        else:
+            kind = "weekdays" if (sched.kind == "days"
+                                  and sched.days == "business") else "daily"
+            triggers = tuple(TaskTrigger(kind, t) for t in sched.times)
         specs.append(TaskSpec(
             name=TASK_PREFIX + job.id,
             execute=execute,
             arguments=f"-m control_center run {job.id} --trigger scheduled",
             workdir=workdir,
-            triggers=tuple(TaskTrigger(kind, t) for t in sched.times)))
+            triggers=triggers))
     specs.append(TaskSpec(
         name=REMIND_TASK, execute=execute,
         arguments="-m control_center remind", workdir=workdir,

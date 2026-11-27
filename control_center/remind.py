@@ -21,7 +21,8 @@ def reminder_lines(cfg: Config, store: StateStore, now: datetime,
         recent = [r for r in runs if since is None or r.started > since]
 
         if due.state == "overdue":
-            if job.schedule.kind == "days" and job.period == "month":
+            if (job.schedule.kind in ("days", "weekdays")
+                    and job.period == "month"):
                 tail = f" - {due.detail}" if due.detail else ""
                 lines.append(f"{job.name} not run this month{tail}")
             else:
