@@ -2475,7 +2475,9 @@ class _Handler(BaseHTTPRequestHandler):
             raise _error(409, f"configuration error: {e}")
         try:
             cfg.job(job_id)
-        except ConfigError:
+        except ConfigError as e:
+            if cfg.ui_error:  # the job may live in the broken jobs.ui.toml
+                raise _error(409, str(e))
             raise _error(404, f"unknown job '{job_id}'")
         return cfg
 

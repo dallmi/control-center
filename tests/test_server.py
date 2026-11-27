@@ -97,6 +97,15 @@ def test_jobs_listing_reports_ui_error(env):
     assert data["ui_error"].startswith("jobs.ui.toml: ")
 
 
+def test_run_of_unknown_id_names_ui_error_when_ui_file_broken(env):
+    client, _, _, tmp_path = env
+    assert client.json("POST", "/api/jobs/page/run")[0] == 404
+    (tmp_path / "jobs.ui.toml").write_text("[[job]]\nid = ", encoding="utf-8")
+    status, data = client.json("POST", "/api/jobs/page/run")
+    assert status == 409
+    assert "jobs.ui.toml: " in data["error"]
+
+
 def test_run_starts_detached_process(env):
     client, plat, _, tmp_path = env
     status, data = client.json("POST", "/api/jobs/alpha/run")
