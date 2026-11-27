@@ -2,7 +2,7 @@ from datetime import date, datetime
 
 from control_center.config import Schedule
 from control_center.periods import (
-    attempts_on, next_attempt, nth_business_day, period_start,
+    attempts_on, is_attempt_day, next_attempt, nth_business_day, period_start,
 )
 
 NONE = frozenset()
@@ -38,3 +38,11 @@ def test_next_attempt():
 def test_period_start():
     assert period_start("month", datetime(2026, 3, 15, 10, 0)) == datetime(2026, 3, 1)
     assert period_start("day", datetime(2026, 3, 15, 10, 0)) == datetime(2026, 3, 15)
+
+
+def test_is_attempt_day_weekdays_ignores_holidays():
+    s = Schedule("weekdays", times=("09:00",), weekdays=("tue", "thu"))
+    hol = frozenset({date(2026, 12, 1)})  # a Tuesday
+    assert is_attempt_day(s, date(2026, 12, 1), hol)
+    assert not is_attempt_day(s, date(2026, 12, 2), hol)
+    assert is_attempt_day(s, date(2026, 12, 3), hol)

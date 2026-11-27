@@ -90,7 +90,7 @@ def due_state(job: Job, runs: list[RunRecord], now: datetime,
         return DueState("overdue")
 
     # period == "month"
-    if s.kind == "days":
+    if s.kind in ("days", "weekdays"):
         detail = ""
         if runs and runs[0].outcome == "no_new_data":
             detail = _unmet_input_detail(runs[0])
@@ -123,6 +123,8 @@ def schedule_text(s: Schedule) -> str:
     clock = times[0] + (f" (+{len(times) - 1})" if len(times) > 1 else "")
     if s.kind == "days":
         return f"{'workdays' if s.days == 'business' else 'daily'} {clock}"
+    if s.kind == "weekdays":
+        return f"{', '.join(w.capitalize() for w in s.weekdays)} {clock}"
     if s.kind == "business_day":
         return f"{_ordinal(s.n)} business day {clock}"
     return f"day {s.n}, {clock}"
@@ -162,6 +164,7 @@ class JobStatus:
                 "days": self.schedule_raw.days,
                 "n": self.schedule_raw.n,
                 "times": list(self.schedule_raw.times),
+                "weekdays": list(self.schedule_raw.weekdays),
             },
             "last_check": (self.last_check.isoformat(timespec="seconds")
                            if self.last_check else None),

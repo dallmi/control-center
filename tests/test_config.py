@@ -162,6 +162,34 @@ def _toml_value(text):
     return tomllib.loads("v = " + text)["v"]
 
 
+def test_weekdays_schedule_parses_canonical_order():
+    s = parse_schedule({"weekdays": ["thu", "tue"], "times": ["09:00"]}, "x")
+    assert s.kind == "weekdays" and s.weekdays == ("tue", "thu")
+    assert format_schedule(s) == "{ weekdays = ['tue', 'thu'], times = ['09:00'] }"
+
+
+@pytest.mark.parametrize("bad", [[], ["tues"], ["tue", "tue"], "tue", [1]])
+def test_weekdays_schedule_rejects(bad):
+    with pytest.raises(ConfigError, match="weekdays"):
+        parse_schedule({"weekdays": bad, "times": ["09:00"]}, "x")
+
+
+def test_save_schedule_writes_weekdays(tmp_path):
+    jobs = (
+        "[[job]]\n"
+        "id = 'j'\n"
+        "name = 'J'\n"
+        "cwd = '{projects}\\j'\n"
+        "period = 'day'\n"
+        "schedule = 'manual'\n"
+        "steps = [ { name = 'S', cmd = 'a.ps1' } ]\n"
+    )
+    p = write_config(tmp_path, jobs)
+    new = Schedule("weekdays", times=("09:00",), weekdays=("tue", "thu"))
+    save_schedule(p, "j", new)
+    assert load_config(p, env=ENV).job("j").schedule == new
+
+
 def test_save_schedule_roundtrip(tmp_path):
     jobs = (
         "# top comment\n"

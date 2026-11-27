@@ -746,12 +746,16 @@ class Step:
     expect_output: str | None = None
 
 
+WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
 @dataclass(frozen=True)
 class Schedule:
     kind: str
     days: str | None = None
     n: int | None = None
     times: tuple[str, ...] = ()
+    weekdays: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -809,18 +813,30 @@ def parse_schedule(value: object, where: str) -> Schedule:
         return Schedule("manual")
     if not isinstance(value, dict):
         raise ConfigError(f"{where}: schedule must be 'manual' or a table")
-    forms = [k for k in ("days", "business_day", "day") if k in value]
-    extra = set(value) - {"days", "business_day", "day", "times"}
+    forms = [k for k in ("days", "business_day", "day", "weekdays")
+             if k in value]
+    extra = set(value) - {"days", "business_day", "day", "weekdays", "times"}
     if len(forms) != 1 or extra:
         raise ConfigError(
-            f"{where}: schedule needs exactly one of days, business_day, day"
-            " plus times")
+            f"{where}: schedule needs exactly one of days, business_day, day,"
+            " weekdays plus times")
     times = value.get("times")
     if (not isinstance(times, list) or not times
             or not all(_valid_time(t) for t in times)):
         raise ConfigError(
             f"{where}: times must be a non-empty list of valid 'HH:MM'")
     form = forms[0]
+    if form == "weekdays":
+        wd = value["weekdays"]
+        if (not isinstance(wd, list) or not wd
+                or not all(isinstance(w, str) and w in WEEKDAY_NAMES
+                           for w in wd)
+                or len(set(wd)) != len(wd)):
+            raise ConfigError(
+                f"{where}: weekdays must be a non-empty list of distinct "
+                f"{', '.join(WEEKDAY_NAMES)}")
+        ordered = tuple(w for w in WEEKDAY_NAMES if w in wd)
+        return Schedule("weekdays", None, None, tuple(times), ordered)
     if form == "days":
         if value["days"] not in ("business", "daily"):
             raise ConfigError(f"{where}: days must be 'business' or 'daily'")
@@ -839,6 +855,8 @@ def format_schedule(s: Schedule) -> str:
     times = ", ".join(f"'{t}'" for t in s.times)
     if s.kind == "days":
         head = f"days = '{s.days}'"
+    elif s.kind == "weekdays":
+        head = "weekdays = [" + ", ".join(f"'{w}'" for w in s.weekdays) + "]"
     else:
         head = f"{s.kind} = {s.n}"
     return f"{{ {head}, times = [{times}] }}"
@@ -1135,6 +1153,8 @@ def _schedule_table(s: Schedule) -> dict:
     d: dict = {"times": list(s.times)}
     if s.kind == "days":
         d["days"] = s.days
+    elif s.kind == "weekdays":
+        d["weekdays"] = list(s.weekdays)
     else:
         d[s.kind] = s.n
     return d
@@ -1143,7 +1163,7 @@ def _schedule_table(s: Schedule) -> dict:
 FILES['control_center/periods.py'] = r'''"""Business-day and attempt-time rules (pure date logic)."""
 from datetime import date, datetime, time, timedelta
 
-from control_center.config import Schedule
+from control_center.config import WEEKDAY_NAMES, Schedule
 
 _SEARCH_DAYS = 62
 
@@ -1173,6 +1193,8 @@ def is_attempt_day(schedule: Schedule, d: date, holidays: frozenset[date]) -> bo
     kind = schedule.kind
     if kind == "days":
         return True if schedule.days == "daily" else is_business_day(d, holidays)
+    if kind == "weekdays":
+        return WEEKDAY_NAMES[d.weekday()] in schedule.weekdays
     if kind == "business_day":
         return d == nth_business_day(d.year, d.month, schedule.n, holidays)
     if kind == "day":
@@ -4132,7 +4154,7 @@ def due_state(job: Job, runs: list[RunRecord], now: datetime,
         return DueState("overdue")
 
     # period == "month"
-    if s.kind == "days":
+    if s.kind in ("days", "weekdays"):
         detail = ""
         if runs and runs[0].outcome == "no_new_data":
             detail = _unmet_input_detail(runs[0])
@@ -4165,6 +4187,8 @@ def schedule_text(s: Schedule) -> str:
     clock = times[0] + (f" (+{len(times) - 1})" if len(times) > 1 else "")
     if s.kind == "days":
         return f"{'workdays' if s.days == 'business' else 'daily'} {clock}"
+    if s.kind == "weekdays":
+        return f"{', '.join(w.capitalize() for w in s.weekdays)} {clock}"
     if s.kind == "business_day":
         return f"{_ordinal(s.n)} business day {clock}"
     return f"day {s.n}, {clock}"
@@ -4204,6 +4228,7 @@ class JobStatus:
                 "days": self.schedule_raw.days,
                 "n": self.schedule_raw.n,
                 "times": list(self.schedule_raw.times),
+                "weekdays": list(self.schedule_raw.weekdays),
             },
             "last_check": (self.last_check.isoformat(timespec="seconds")
                            if self.last_check else None),

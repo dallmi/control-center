@@ -1,7 +1,7 @@
 """Business-day and attempt-time rules (pure date logic)."""
 from datetime import date, datetime, time, timedelta
 
-from control_center.config import Schedule
+from control_center.config import WEEKDAY_NAMES, Schedule
 
 _SEARCH_DAYS = 62
 
@@ -31,6 +31,8 @@ def is_attempt_day(schedule: Schedule, d: date, holidays: frozenset[date]) -> bo
     kind = schedule.kind
     if kind == "days":
         return True if schedule.days == "daily" else is_business_day(d, holidays)
+    if kind == "weekdays":
+        return WEEKDAY_NAMES[d.weekday()] in schedule.weekdays
     if kind == "business_day":
         return d == nth_business_day(d.year, d.month, schedule.n, holidays)
     if kind == "day":

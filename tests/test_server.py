@@ -84,7 +84,7 @@ def test_jobs_listing(env):
     (job,) = data["jobs"]
     assert job["period"] == "day"
     assert job["schedule_raw"] == {"kind": "manual", "days": None, "n": None,
-                                   "times": []}
+                                   "times": [], "weekdays": []}
 
 
 def test_run_starts_detached_process(env):

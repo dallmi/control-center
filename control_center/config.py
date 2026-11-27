@@ -52,12 +52,16 @@ class Step:
     expect_output: str | None = None
 
 
+WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
 @dataclass(frozen=True)
 class Schedule:
     kind: str
     days: str | None = None
     n: int | None = None
     times: tuple[str, ...] = ()
+    weekdays: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -115,18 +119,30 @@ def parse_schedule(value: object, where: str) -> Schedule:
         return Schedule("manual")
     if not isinstance(value, dict):
         raise ConfigError(f"{where}: schedule must be 'manual' or a table")
-    forms = [k for k in ("days", "business_day", "day") if k in value]
-    extra = set(value) - {"days", "business_day", "day", "times"}
+    forms = [k for k in ("days", "business_day", "day", "weekdays")
+             if k in value]
+    extra = set(value) - {"days", "business_day", "day", "weekdays", "times"}
     if len(forms) != 1 or extra:
         raise ConfigError(
-            f"{where}: schedule needs exactly one of days, business_day, day"
-            " plus times")
+            f"{where}: schedule needs exactly one of days, business_day, day,"
+            " weekdays plus times")
     times = value.get("times")
     if (not isinstance(times, list) or not times
             or not all(_valid_time(t) for t in times)):
         raise ConfigError(
             f"{where}: times must be a non-empty list of valid 'HH:MM'")
     form = forms[0]
+    if form == "weekdays":
+        wd = value["weekdays"]
+        if (not isinstance(wd, list) or not wd
+                or not all(isinstance(w, str) and w in WEEKDAY_NAMES
+                           for w in wd)
+                or len(set(wd)) != len(wd)):
+            raise ConfigError(
+                f"{where}: weekdays must be a non-empty list of distinct "
+                f"{', '.join(WEEKDAY_NAMES)}")
+        ordered = tuple(w for w in WEEKDAY_NAMES if w in wd)
+        return Schedule("weekdays", None, None, tuple(times), ordered)
     if form == "days":
         if value["days"] not in ("business", "daily"):
             raise ConfigError(f"{where}: days must be 'business' or 'daily'")
@@ -145,6 +161,8 @@ def format_schedule(s: Schedule) -> str:
     times = ", ".join(f"'{t}'" for t in s.times)
     if s.kind == "days":
         head = f"days = '{s.days}'"
+    elif s.kind == "weekdays":
+        head = "weekdays = [" + ", ".join(f"'{w}'" for w in s.weekdays) + "]"
     else:
         head = f"{s.kind} = {s.n}"
     return f"{{ {head}, times = [{times}] }}"
@@ -441,6 +459,8 @@ def _schedule_table(s: Schedule) -> dict:
     d: dict = {"times": list(s.times)}
     if s.kind == "days":
         d["days"] = s.days
+    elif s.kind == "weekdays":
+        d["weekdays"] = list(s.weekdays)
     else:
         d[s.kind] = s.n
     return d

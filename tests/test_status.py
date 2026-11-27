@@ -124,6 +124,27 @@ def test_schedule_text():
     assert schedule_text(Schedule("day", None, 3, ("18:30",))) == "day 3, 18:30"
 
 
+def test_schedule_text_weekdays():
+    s = Schedule("weekdays", times=("09:00", "14:00"), weekdays=("tue", "thu"))
+    assert schedule_text(s) == "Tue, Thu 09:00 (+1)"
+
+
+WD_S = Schedule("weekdays", times=("09:00",), weekdays=("tue", "thu"))
+
+
+def test_due_state_weekdays_day_period():
+    j = job(schedule=WD_S)
+    assert due_state(j, [], at("2026-12-02", "10:00"), HOLS).state == "not_due"  # Wed
+    assert due_state(j, [], at("2026-12-01", "08:00"), HOLS).state == "not_due"  # Tue early
+    assert due_state(j, [], at("2026-12-01", "10:00"), HOLS).state == "overdue"  # Tue late
+
+
+def test_due_state_weekdays_month_period():
+    j = job(period="month", schedule=WD_S, remind=5)
+    assert due_state(j, [], at("2026-12-03", "10:00"), HOLS).state == "due"
+    assert due_state(j, [], at("2026-12-06", "10:00"), HOLS).state == "overdue"
+
+
 def test_job_statuses(tmp_path):
     store = StateStore(tmp_path / "state", "m", lambda pid: True)
     cloud = tmp_path / "a.csv"
@@ -163,13 +184,13 @@ def test_to_dict_carries_raw_schedule_and_period(tmp_path):
                job_statuses(cfg, store, FakePlatform(), at(MON, "08:00")))
     assert a["schedule"] == "workdays 07:30 (+2)"
     assert a["schedule_raw"] == {"kind": "days", "days": "business", "n": None,
-                                 "times": ["07:30", "09:00", "11:00"]}
+                                 "times": ["07:30", "09:00", "11:00"], "weekdays": []}
     assert a["period"] == "day"
     assert b["schedule_raw"] == {"kind": "business_day", "days": None, "n": 1,
-                                 "times": ["18:00"]}
+                                 "times": ["18:00"], "weekdays": []}
     assert b["period"] == "month"
     assert c["schedule_raw"] == {"kind": "manual", "days": None, "n": None,
-                                 "times": []}
+                                 "times": [], "weekdays": []}
 
 
 # ------------------------------------------------ month done by file name
