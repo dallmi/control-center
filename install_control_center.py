@@ -4349,6 +4349,251 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
     return out
 '''
 
+FILES['control_center/ui_jobs.py'] = r'''"""Jobs added on the page: one Python script each, kept in jobs.ui.toml.
+
+The page owns that file. Every write regenerates it from the page jobs in a
+fixed layout, validates the result by loading the whole configuration from
+a temp file, copies the previous file to a backup and only then replaces it.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+
+from control_center.config import (
+    UI_JOBS_FILE, Config, ConfigError, Job, Schedule, format_schedule,
+    load_config,
+)
+from control_center.state import _write_atomic
+
+KEEP_BACKUPS = 20
+MONTHLY_KINDS = frozenset({"day", "business_day"})
+# Placeholder expansion at load time would change these (% { }); a quote
+# would end the quoted script path in the command.
+SCRIPT_BAD_CHARS = '%{}"'
+# ... and cmd.exe would act on & | < > ^.
+ARGS_BAD_CHARS = "{}%&|<>^"
+CMD_RE = re.compile(r'python "(?P<script>[^"]*)"(?: (?P<args>.*))?',
+                    re.DOTALL)
+BACKUP_RE = re.compile(r"jobs\.ui-(\d{8}-\d{6})(?:-(\d+))?\.toml")
+HEADER = ("# jobs.ui.toml - written by the Control Center page; hand-added "
+          "comments are not kept.\n")
+
+
+@dataclass(frozen=True)
+class PageJob:
+    id: str
+    name: str
+    script: str  # real absolute path, {projects} expanded
+    args: str
+    schedule: Schedule
+
+
+def page_job(job: Job) -> PageJob:
+    """Split the one step of a page job back into script and arguments."""
+    m = CMD_RE.fullmatch(job.steps[0].cmd) if len(job.steps) == 1 else None
+    if m is None:
+        raise ConfigError(
+            f"job '{job.id}': not a page job (needs one step "
+            "'python \"<script>\" [arguments]')")
+    return PageJob(job.id, job.name, m.group("script"), m.group("args") or "",
+                   job.schedule)
+
+
+def make_id(stem: str, taken: set[str]) -> str:
+    """A job id from a file stem, unique among `taken`."""
+    base = re.sub(r"[^a-z0-9_-]", "_", stem.lower()).strip("_") or "job"
+    if base not in taken:
+        return base
+    n = 2
+    while f"{base}_{n}" in taken:
+        n += 1
+    return f"{base}_{n}"
+
+
+def validate(script: str, name: str, args: str) -> None:
+    """Raise ConfigError unless the page may save this job."""
+    if not Path(script).is_absolute():
+        raise ConfigError(f"script must be an absolute path: {script}")
+    if not script.lower().endswith(".py"):
+        raise ConfigError(f"script must be a .py file: {script}")
+    bad = sorted({c for c in script if c in SCRIPT_BAD_CHARS})
+    if bad:
+        raise ConfigError(
+            f"script path must not contain {' '.join(bad)}: {script}")
+    if not Path(script).is_file():
+        raise ConfigError(f"script not found: {script}")
+    if not name.strip():
+        raise ConfigError("name must not be empty")
+    if "\n" in name or "\r" in name:
+        raise ConfigError("name must be a single line")
+    if "\n" in args or "\r" in args:
+        raise ConfigError("arguments must be a single line")
+    bad = sorted({c for c in args if c in ARGS_BAD_CHARS})
+    if bad:
+        raise ConfigError(
+            f"arguments must not contain {' '.join(bad)} (the placeholder "
+            "expansion or cmd.exe would change them)")
+
+
+# ---------------------------------------------------------------- render
+
+def _toml_str(s: str) -> str:
+    """A TOML string that tomllib reads back as exactly `s`."""
+    if not any(c == "'" or ord(c) < 0x20 or ord(c) == 0x7F for c in s):
+        return f"'{s}'"
+    out = []
+    for c in s:
+        if c in '"\\':
+            out.append("\\" + c)
+        elif c == "\t":
+            out.append("\\t")
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\r":
+            out.append("\\r")
+        elif ord(c) < 0x20 or ord(c) == 0x7F:
+            out.append(f"\\u{ord(c):04X}")
+        else:
+            out.append(c)
+    return '"' + "".join(out) + '"'
+
+
+def _with_placeholder(path: str, projects: str) -> str:
+    """`path` written as {projects}... when it lies in that folder."""
+    path = os.path.normpath(path)
+    proj = os.path.normpath(projects)
+    key, proj_key = os.path.normcase(path), os.path.normcase(proj)
+    if key == proj_key:
+        return "{projects}"
+    head = proj_key if proj_key.endswith(os.sep) else proj_key + os.sep
+    if not key.startswith(head):
+        return path
+    rest = path[len(head):]
+    # {projects} expands to the setting as written; add the separator only
+    # when the setting does not end with one.
+    sep = "" if projects.endswith(("\\", "/")) else os.sep
+    return "{projects}" + sep + rest
+
+
+def render(jobs: list[PageJob], projects: str) -> str:
+    """The whole jobs.ui.toml for these jobs."""
+    blocks = [HEADER]
+    for j in jobs:
+        script = _with_placeholder(j.script, projects)
+        cwd = _with_placeholder(os.path.dirname(j.script), projects)
+        period = "month" if j.schedule.kind in MONTHLY_KINDS else "day"
+        cmd = f'python "{script}"' + (f" {j.args}" if j.args else "")
+        step_name = "Run " + os.path.basename(j.script)
+        blocks.append(
+            "\n[[job]]\n"
+            f"id       = {_toml_str(j.id)}\n"
+            f"name     = {_toml_str(j.name)}\n"
+            f"cwd      = {_toml_str(cwd)}\n"
+            f"period   = '{period}'\n"
+            f"schedule = {format_schedule(j.schedule)}\n"
+            "steps = [\n"
+            f"  {{ name = {_toml_str(step_name)}, cmd = {_toml_str(cmd)} }},\n"
+            "]\n")
+    return "".join(blocks)
+
+
+# ---------------------------------------------------------------- writes
+
+def _page_jobs(cfg: Config) -> list[PageJob]:
+    if cfg.ui_error:
+        raise ConfigError(f"fix jobs.ui.toml first: {cfg.ui_error}")
+    return [page_job(j) for j in cfg.jobs if j.source == UI_JOBS_FILE]
+
+
+def _index(cfg: Config, jobs: list[PageJob], job_id: str) -> int:
+    for i, j in enumerate(jobs):
+        if j.id == job_id:
+            return i
+    if any(j.id == job_id for j in cfg.jobs):
+        raise ConfigError(f"job '{job_id}' is defined in jobs.toml")
+    raise KeyError(job_id)
+
+
+def _backup(ui_path: Path, backup_dir: Path) -> None:
+    """Copy the current file to backup_dir; keep the newest KEEP_BACKUPS."""
+    if not ui_path.exists():
+        return
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    # A copy in the same second gets the next suffix after the highest one
+    # present, so it always sorts as the newest (even after pruning).
+    n = 1 + max((key[1] for key, _ in _backups(backup_dir)
+                 if key[0] == stamp), default=0)
+    suffix = "" if n == 1 else f"-{n}"
+    shutil.copyfile(ui_path, backup_dir / f"jobs.ui-{stamp}{suffix}.toml")
+    for _, p in _backups(backup_dir)[:-KEEP_BACKUPS]:
+        p.unlink()
+
+
+def _backups(backup_dir: Path) -> list[tuple[tuple[str, int], Path]]:
+    """Backup files, oldest first, keyed by (stamp, suffix number)."""
+    found = []
+    for p in backup_dir.iterdir():
+        m = BACKUP_RE.fullmatch(p.name)
+        if m:
+            found.append(((m.group(1), int(m.group(2) or 1)), p))
+    return sorted(found)
+
+
+def _save(cfg: Config, jobs: list[PageJob], backup_dir: Path) -> None:
+    ui_path = cfg.path.with_name(UI_JOBS_FILE)
+
+    def verify(tmp: Path) -> None:
+        loaded = load_config(cfg.path, ui_path=tmp)
+        if loaded.ui_error:
+            raise ConfigError(f"not saved - {loaded.ui_error}")
+        _backup(ui_path, Path(backup_dir))
+
+    _write_atomic(ui_path, render(jobs, cfg.settings.projects), verify=verify)
+
+
+def add_job(cfg: Config, script: str, name: str, args: str,
+            schedule: Schedule, backup_dir: Path) -> str:
+    """Add a page job; returns its new id."""
+    jobs = _page_jobs(cfg)
+    validate(script, name, args)
+    job_id = make_id(Path(script).stem, {j.id for j in cfg.jobs})
+    _save(cfg, jobs + [PageJob(job_id, name, script, args, schedule)],
+          backup_dir)
+    return job_id
+
+
+def update_job(cfg: Config, job_id: str, script: str, name: str, args: str,
+               schedule: Schedule, backup_dir: Path) -> None:
+    """Replace everything of a page job but its id."""
+    jobs = _page_jobs(cfg)
+    i = _index(cfg, jobs, job_id)
+    validate(script, name, args)
+    jobs[i] = PageJob(job_id, name, script, args, schedule)
+    _save(cfg, jobs, backup_dir)
+
+
+def update_schedule(cfg: Config, job_id: str, schedule: Schedule,
+                    backup_dir: Path) -> None:
+    """Change only the schedule (and with it the period) of a page job."""
+    jobs = _page_jobs(cfg)
+    i = _index(cfg, jobs, job_id)
+    jobs[i] = replace(jobs[i], schedule=schedule)
+    _save(cfg, jobs, backup_dir)
+
+
+def delete_job(cfg: Config, job_id: str, backup_dir: Path) -> None:
+    """Remove a page job from jobs.ui.toml."""
+    jobs = _page_jobs(cfg)
+    del jobs[_index(cfg, jobs, job_id)]
+    _save(cfg, jobs, backup_dir)
+'''
+
 FILES['jobs.example.toml'] = r'''# Control Center job definitions. Copy to jobs.toml (not tracked) and adjust.
 #
 # - Paths may use {projects}, {conda_python}, {onedrive}; %NAME% expands from
