@@ -133,6 +133,11 @@ To see when Task Scheduler last started each job and with what result, copy
 lists every `CC-*` task with its last run, result code (`0x0` = OK), next run
 and state.
 
+If scheduled runs, reminders or notifications misbehave while manual runs
+work, copy `tools/diagnose.py` next to `control-center.cmd` and run
+`python diagnose.py` once. It runs the same checks in the console and inside a
+temporary scheduled task and prints one compact comparison table.
+
 ## Manual checklist on Windows
 
 The Windows adapters are tested with fakes; verify them by hand on the work
