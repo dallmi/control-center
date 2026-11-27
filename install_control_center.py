@@ -1200,6 +1200,7 @@ def _schedule_table(s: Schedule) -> dict:
 '''
 
 FILES['control_center/periods.py'] = r'''"""Business-day and attempt-time rules (pure date logic)."""
+import calendar
 from datetime import date, datetime, time, timedelta
 
 from control_center.config import WEEKDAY_NAMES, Schedule
@@ -1222,6 +1223,27 @@ def nth_business_day(year: int, month: int, n: int, holidays: frozenset[date]) -
         d += timedelta(days=1)
 
 
+def day_target(year: int, month: int, n: int, holidays: frozenset[date]) -> date:
+    """The attempt day of a "day N" schedule in that month.
+
+    Day N, or the month's last day when it has no day N. Falling on a
+    weekend or holiday, it moves to the next business day; if that is in
+    the next month, to the last business day before instead, so every
+    month has exactly one attempt day.
+    """
+    last = calendar.monthrange(year, month)[1]
+    d = date(year, month, min(n, last))
+    fwd = d
+    while not is_business_day(fwd, holidays):
+        fwd += timedelta(days=1)
+    if fwd.month == month:
+        return fwd
+    back = d
+    while not is_business_day(back, holidays) and back.day > 1:
+        back -= timedelta(days=1)
+    return back
+
+
 def period_start(period: str, at: datetime) -> datetime:
     if period == "month":
         return datetime(at.year, at.month, 1)
@@ -1237,7 +1259,7 @@ def is_attempt_day(schedule: Schedule, d: date, holidays: frozenset[date]) -> bo
     if kind == "business_day":
         return d == nth_business_day(d.year, d.month, schedule.n, holidays)
     if kind == "day":
-        return d.day == schedule.n
+        return d == day_target(d.year, d.month, schedule.n, holidays)
     return False
 
 
@@ -2034,13 +2056,17 @@ class _Run:
         for attempt in range(1, FINISH_ATTEMPTS + 1):
             try:
                 self.store.save(self.rec)
-                return
+                break
             except OSError as exc:
                 if attempt == FINISH_ATTEMPTS:
                     print(f"{self.job.id}: could not save the final record "
                           f"({outcome}): {exc}")
                     return
                 time.sleep(FINISH_RETRY_DELAY)
+        try:
+            self.store.append_history(self.rec)
+        except OSError as exc:
+            print(f"{self.job.id}: could not write the run history: {exc}")
 
     def cancel_requested(self) -> bool:
         return self.store.cancel_requested(self.job.id, self.rec.run_id)
@@ -2366,7 +2392,9 @@ from control_center.periods import next_attempt
 from control_center.platform import Platform
 from control_center.scheduler import sync_schedules
 from control_center.state import StateStore, machine_id
-from control_center.status import UPCOMING_DAYS, job_statuses, schedule_text
+from control_center.status import (
+    UPCOMING_DAYS, duration_stats, job_statuses, schedule_text,
+)
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
@@ -2631,8 +2659,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _job_runs(self, job_id: str) -> dict:
         self._require_job(job_id)
-        runs = self.server.store.runs(job_id, self.server.now())[:MAX_RUNS]
-        return {"runs": [r.to_dict() for r in runs]}
+        store = self.server.store
+        runs = store.runs(job_id, self.server.now())[:MAX_RUNS]
+        return {"runs": [r.to_dict() for r in runs],
+                "durations": duration_stats(store.history(job_id))}
 
     def _run_detail(self, job_id: str, run_id: str, query: dict) -> dict:
         store = self.server.store
@@ -2886,6 +2916,34 @@ LOCK_OS_RETRIES = 3
 LOCK_RETRY_DELAY = 0.2
 HASH_CACHE_MAX = 2000  # entries kept in hash-cache.json, newest last
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def _seconds(start: str | datetime | None,
+             end: str | datetime | None) -> int | None:
+    if not start or not end:
+        return None
+    try:
+        a = start if isinstance(start, datetime) else datetime.fromisoformat(start)
+        b = end if isinstance(end, datetime) else datetime.fromisoformat(end)
+    except ValueError:
+        return None
+    return max(0, round((b - a).total_seconds()))
+
+
+def history_line(rec: "RunRecord") -> dict:
+    """One finished run in the history: when it ran, how it ended and how
+    long each step took (seconds; None for a step that did not run)."""
+    return {
+        "run_id": rec.run_id, "trigger": rec.trigger, "machine": rec.machine,
+        "started": _iso(rec.started),
+        "ended": _iso(rec.ended) if rec.ended else None,
+        "seconds": _seconds(rec.started, rec.ended),
+        "outcome": rec.outcome, "reason": rec.reason,
+        "steps": [{"name": st.name, "status": st.status,
+                   "exit_code": st.exit_code, "started": st.started,
+                   "ended": st.ended, "seconds": _seconds(st.started, st.ended)}
+                  for st in rec.steps],
+    }
 
 
 class _Unavailable(Exception):
@@ -3181,6 +3239,50 @@ class StateStore:
     def prune(self, job_id: str) -> None:
         for rec in self._load_all(job_id)[KEEP_RUNS:]:
             self._delete_run(job_id, rec.run_id)
+
+    # -- history ------------------------------------------------------
+
+    def history_path(self, job_id: str) -> Path:
+        return self.root / "history" / f"{job_id}.jsonl"
+
+    def append_history(self, rec: RunRecord) -> None:
+        """Append one line for a finished run to the job's history, which is
+        never pruned (records and logs keep only the newest KEEP_RUNS). The
+        first append also writes the finished records already there."""
+        path = self.history_path(rec.job_id)
+        if path.exists():
+            known = {line.get("run_id") for line in self.history(rec.job_id)}
+            todo = [rec]
+        else:
+            known = set()
+            todo = sorted((r for r in self._load_all(rec.job_id)
+                           if r.ended is not None and r.outcome != "running"),
+                          key=lambda r: (r.started, r.run_id))
+            if rec.run_id not in {r.run_id for r in todo}:
+                todo.append(rec)
+        text = "".join(json.dumps(history_line(r)) + "\n"
+                       for r in todo if r.run_id not in known)
+        if not text:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+    def history(self, job_id: str) -> list[dict]:
+        """History lines, oldest first; unreadable lines are skipped."""
+        try:
+            raw = self.history_path(job_id).read_text(encoding="utf-8")
+        except OSError:
+            return []
+        out = []
+        for line in raw.splitlines():
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                out.append(data)
+        return out
 
     # -- locks --------------------------------------------------------
 
@@ -3861,6 +3963,8 @@ button { font-family: var(--font-sans); }
 .tape button.cancelled { background: var(--grey-3); }
 .tape button.no_new_data { background: var(--grey-1); }
 .tape button.shown { outline: 2px solid var(--black); outline-offset: 1px; }
+.ds-table.plain tbody tr td, .ds-table.plain tbody tr:hover td { background: var(--white); }
+.ds-table.plain { max-width: 44rem; margin-top: var(--sp-2); }
 #history tbody tr, #activity-rows tr { cursor: pointer; }
 #history tbody tr td, #activity-rows tr td { background: var(--white); }
 #history tbody tr:hover td, #activity-rows tr:hover td { background: var(--row-alt); }
@@ -4032,6 +4136,11 @@ kbd {
       </div>
 
       <div class="part">
+        <div class="part-head"><h3 class="ds-h3">Typical duration</h3><span id="durations-note" class="ds-muted"></span></div>
+        <div id="durations"></div>
+      </div>
+
+      <div class="part">
         <div class="part-head"><h3 class="ds-h3">History</h3><span id="history-note" class="ds-muted"></span></div>
         <div id="tape" class="tape" hidden></div>
         <div class="ds-table-wrap">
@@ -4073,7 +4182,7 @@ kbd {
                 <option value="daily">Every day</option>
                 <option value="business">Business days (Mon-Fri)</option>
                 <option value="weekdays">Selected weekdays</option>
-                <option value="day">Monthly on day N</option>
+                <option value="day">Monthly on day N (or the next business day)</option>
                 <option value="business_day">Monthly on the Nth business day</option>
               </select>
             </label>
@@ -4238,6 +4347,7 @@ kbd {
     historyKey: "",       // what the history was last loaded for
     history: [],
     historyAll: false,
+    durations: null,      // typical durations from the job's permanent run history
     fastUntil: 0,
     pollFailed: false,    // a poll step failed during the current refresh
     editing: null,        // job_id the job form edits, or null = adding a job
@@ -5086,6 +5196,7 @@ kbd {
       state.historyKey = "";
       state.history = [];
       state.historyAll = false;
+      state.durations = null;
     }
     var pin = runId || null;
     if (fresh || pin !== state.pinnedRun) {
@@ -5138,7 +5249,12 @@ kbd {
     var key = historyKey(job);
     if (key !== state.historyKey || state.history.some(function (r) { return r.outcome === "running"; })) {
       var h = await api("GET", "/api/jobs/" + enc(job.job_id) + "/runs");
-      if (h.ok && h.data) { state.history = h.data.runs || []; state.historyKey = key; }
+      if (h.ok && h.data) {
+        state.history = h.data.runs || [];
+        state.durations = h.data.durations || null;
+        state.historyKey = key;
+        renderDetailHead(job);  // the typical duration is known now
+      }
       else { pollError("History: " + errorText(h)); }
     }
 
@@ -5164,7 +5280,54 @@ kbd {
       state.run = null;
     }
     renderRunView(job);
+    renderDurations();
     renderHistory(job);
+  }
+
+  // What a successful run usually takes, in seconds: the average over the
+  // permanent history once it is loaded for the open job, else the median
+  // of the runs in the listing. Null when no run has succeeded yet.
+  function usualSeconds(job) {
+    var d = state.durations;
+    if (d && d.runs && state.selected === job.job_id) { return d.avg; }
+    return typical(job);
+  }
+
+  // Average and longest duration of successful runs, per step.
+  function renderDurations() {
+    var d = state.durations;
+    $("durations-note").textContent = d && d.runs
+      ? d.runs + " successful of " + d.all_runs + " runs logged; the log is never pruned" : "";
+    paint($("durations"), JSON.stringify(d), function (box) {
+      if (!d || !d.runs) {
+        box.appendChild(el("div", { className: "ds-muted", text: "No successful run recorded yet." }));
+        return;
+      }
+      box.appendChild(el("div", { className: "run-head" }, [
+        el("span", { className: "when", text: "average " + duration(d.avg) }),
+        el("span", { className: "ds-muted", text: "longest " + duration(d.longest) }),
+        el("span", { className: "ds-muted", text: "last " + duration(d.last) })
+      ]));
+      if (!d.steps.length) { return; }
+      var longest = 0;
+      d.steps.forEach(function (st) { if (st.longest > longest) { longest = st.longest; } });
+      box.appendChild(el("table", { className: "ds-table plain" }, [
+        el("thead", {}, [el("tr", {}, [
+          el("th", { text: "Step" }), el("th", { className: "num", text: "Runs" }),
+          el("th", { className: "num", text: "Average" }), el("th", { className: "num", text: "Longest" })
+        ])]),
+        el("tbody", {}, d.steps.map(function (st) {
+          return el("tr", {}, [
+            el("td", { text: st.name }),
+            el("td", { className: "num", text: String(st.runs) }),
+            el("td", { className: "num" }, [el("span", { className: "dur" }, [
+              longest ? el("i", { style: "width:" + Math.max(2, Math.round(st.avg / longest * 64)) + "px" }) : null,
+              duration(st.avg)])]),
+            el("td", { className: "num", text: duration(st.longest) })
+          ]);
+        }))
+      ]));
+    });
   }
 
   function fact(label, value, sub) {
@@ -5196,18 +5359,21 @@ kbd {
       return r.outcome === "succeeded" || r.outcome === "failed" || r.outcome === "interrupted";
     });
     var good = real.filter(function (r) { return r.outcome === "succeeded"; });
-    var usual = typical(job), next = parseTime(job.next_attempt), b = bucket(job);
+    var usual = usualSeconds(job), next = parseTime(job.next_attempt), b = bucket(job);
+    var logged = state.durations && state.durations.runs ? state.durations : null;
     var lastGood = good.length ? parseTime(good[0].started) : null;
     var sig = JSON.stringify([statusLabel(job), b, job.next_attempt, next ? rel(next) : "", real.length, good.length,
-      usual, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule]);
+      usual, logged, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule]);
     paint($("d-facts"), sig, function (dl) {
       dl.appendChild(fact("Status", [job.running ? spinner() : el("span", { className: "sq " + b, "aria-hidden": "true" }),
         statusLabel(job)]));
       dl.appendChild(fact("Next run", next ? stamp(next) : (job.schedule === "manual" ? "When you run it" : DASH),
         next ? rel(next) : null));
       dl.appendChild(fact("Last success", lastGood ? stamp(lastGood) : "None on record", lastGood ? rel(lastGood) : null));
-      dl.appendChild(fact("Usually takes", usual === null ? DASH : duration(usual),
-        usual === null ? null : "median of " + good.length + (good.length === 1 ? " run" : " runs")));
+      dl.appendChild(fact("Typical duration", usual === null ? DASH : duration(usual),
+        usual === null ? null : (logged
+          ? "average of " + logged.runs + (logged.runs === 1 ? " successful run" : " successful runs")
+          : "median of " + good.length + (good.length === 1 ? " run" : " runs"))));
       dl.appendChild(fact("Succeeded", real.length ? good.length + " of " + real.length : DASH,
         real.length ? "of the runs on record" : null));
     });
@@ -5222,7 +5388,13 @@ kbd {
     var secs = step.started ? span(step.started, step.ended) : null;
     var took = secs === null ? "" : duration(secs);
     var meta;
-    if (step.status === "running") { meta = [spinner(), "running" + (took ? ", " + took : "")]; }
+    if (step.status === "running") {
+      var usualStep = null;
+      ((state.durations && state.durations.steps) || []).forEach(function (st) {
+        if (st.name === step.name) { usualStep = st.avg; }
+      });
+      meta = [spinner(), "running" + (took ? ", " + took : "") + (usualStep === null ? "" : " of about " + duration(usualStep))];
+    }
     else if (step.status === "ok") { meta = [icon("check"), "done" + (took ? " in " + took : "")]; }
     else if (step.status === "failed") {
       meta = [icon("cross"), "failed" + (step.exit_code === null || step.exit_code === undefined ? "" : ", exit code " + step.exit_code) +
@@ -5282,7 +5454,7 @@ kbd {
     view.setAttribute("data-run", run.run_id);
     var running = run.outcome === "running";
     var base = "/api/runs/" + enc(run.job_id) + "/" + enc(run.run_id);
-    var usual = typical(job);
+    var usual = usualSeconds(job);
 
     view.appendChild(el("div", { className: "run-head" }, [
       outcomeNode(run.outcome),
@@ -5944,7 +6116,8 @@ from control_center.config import (
     UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
 )
 from control_center.periods import (
-    attempts_on, is_attempt_day, next_attempt, nth_business_day, period_start,
+    attempts_on, day_target, is_attempt_day, next_attempt, nth_business_day,
+    period_start,
 )
 from control_center.platform import Platform
 from control_center.state import RunRecord, StateStore
@@ -5968,10 +6141,7 @@ def _month_target_date(job: Job, now: datetime, holidays) -> date | None:
     s = job.schedule
     if s.kind == "business_day":
         return nth_business_day(now.year, now.month, s.n, holidays)
-    try:
-        return date(now.year, now.month, s.n)
-    except ValueError:
-        return None  # the month has no such day
+    return day_target(now.year, now.month, s.n, holidays)
 
 
 def month_from_names(job: Job) -> bool:
@@ -6114,6 +6284,27 @@ def due_state(job: Job, runs: list[RunRecord], now: datetime,
     return DueState("overdue")
 
 
+def duration_stats(lines: list[dict]) -> dict:
+    """Typical durations from the history (oldest first): succeeded runs
+    only, as failed or empty attempts end early. Seconds, rounded."""
+    ok = [l for l in lines if l.get("outcome") == "succeeded"
+          and isinstance(l.get("seconds"), (int, float))]
+    secs = [l["seconds"] for l in ok]
+    per_step: dict[str, list] = {}
+    for l in reversed(ok):  # newest first decides the order of the steps
+        for st in l.get("steps") or []:
+            if st.get("status") == "ok" and isinstance(st.get("seconds"), (int, float)):
+                per_step.setdefault(st.get("name", ""), []).append(st["seconds"])
+    return {
+        "runs": len(ok), "all_runs": len(lines),
+        "avg": round(sum(secs) / len(secs)) if secs else None,
+        "longest": max(secs) if secs else None,
+        "last": secs[-1] if secs else None,
+        "steps": [{"name": name, "runs": len(v), "avg": round(sum(v) / len(v)),
+                   "longest": max(v)} for name, v in per_step.items()],
+    }
+
+
 def _ordinal(n: int) -> str:
     if 10 <= n % 100 <= 20:
         return f"{n}th"
@@ -6131,7 +6322,7 @@ def schedule_text(s: Schedule) -> str:
         return f"{', '.join(w.capitalize() for w in s.weekdays)} {clock}"
     if s.kind == "business_day":
         return f"{_ordinal(s.n)} business day {clock}"
-    return f"day {s.n}, {clock}"
+    return f"day {s.n} (or next business day), {clock}"
 
 
 @dataclass

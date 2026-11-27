@@ -71,7 +71,14 @@ Upgrading to content hashes: `jobs.toml` is never touched, so add
   `locks/`, `seen/` (content hashes of processed inputs), `hash-cache.json`
   (so large inputs are read once, not on every page refresh). Plain files,
   because SQLite locking is unreliable on a network share. The newest 50 runs
-  per job are kept. A scheduled run or the
+  per job are kept, with their full output in `logs/`.
+  `history/<job>.jsonl` keeps one line per finished run for good: trigger,
+  start, end, outcome, and each step's start, end, exit code and seconds.
+  It is never pruned; the first run after an update starts it with the
+  records already there. The detail panel's **Typical duration** shows the
+  average, longest and last duration of the successful runs, per job and per
+  step. Each line is plain JSON, so Excel (Power Query) or pandas
+  (`pd.read_json(path, lines=True)`) reads it directly. A scheduled run or the
   reminder that crashes unexpectedly (no console under `pythonw`) shows a
   notification and appends the traceback to `state/cli-errors.log`.
 - Task Scheduler: tasks named `CC-<job id>` plus `CC-remind`. Nothing else in
@@ -101,10 +108,10 @@ Below it, the board shows one row per job with a lane of time beside it:
   filter by these states.
 
 Click a job to open it beside the list: status, next run, last success, the
-usual duration (median of the succeeded runs on record) and how many of the
-recorded runs succeeded; the steps of the shown run; the checks it made; its
-output with error lines marked (**Jump to the error**, **Follow** while it
-runs, **Copy**); and the history, as bars and as a table. The address then
+typical duration and how many of the recorded runs succeeded; the steps of
+the shown run; the checks it made; its output with error lines marked
+(**Jump to the error**, **Follow** while it runs, **Copy**); the typical
+duration per step; and the history, as bars and as a table. The address then
 carries the job (`#job=cplan`), so a reload or a bookmark returns to it.
 
 **Run N waiting jobs** starts every job that is overdue or failed and can
@@ -146,6 +153,14 @@ stored as, for example,
 `schedule = { weekdays = ['tue', 'thu'], times = ['07:30'] }` and registered as
 one weekly trigger per time on those days. Holidays do not apply to
 selected-weekdays schedules: they run on every ticked weekday.
+
+Monthly on day N never runs on a weekend or holiday: such a day moves to the
+next business day. A month without day N (31 in November) uses its last day.
+Should the move leave the month, the job runs on the last business day before
+instead, so every month has exactly one attempt day.
+
+Which days count as holidays is only what `holidays` in `jobs.toml` lists;
+business days are Mon-Fri minus those dates.
 
 A page job runs in the script's folder, in the Analytics conda environment;
 it counts as succeeded when the script exits with code 0.

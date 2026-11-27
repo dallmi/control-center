@@ -4,7 +4,7 @@ from pathlib import Path
 from control_center.config import Check, Config, Job, Schedule, Settings, Step
 from control_center.state import RunRecord, StateStore
 from control_center.status import (
-    DueState, due_state, job_statuses, next_run, schedule_text,
+    DueState, due_state, duration_stats, job_statuses, next_run, schedule_text,
     upcoming_runs,
 )
 from tests.fakes import FakePlatform
@@ -92,7 +92,16 @@ def test_month_fixed_day():
     assert due_state(j, [], at("2026-12-03", "10:00"), HOLS).state == "not_due"
     assert due_state(j, [], at("2026-12-03", "18:00"), HOLS).state == "not_due"
     feb = job(period="month", schedule=Schedule("day", None, 31, ("18:30",)))
-    assert due_state(feb, [], at("2026-02-28", "20:00"), HOLS).state == "not_due"
+    # no 31st and Sat 28th: Fri 27th is the attempt day
+    assert due_state(feb, [], at("2026-02-27", "10:00"), HOLS).state == "not_due"
+    assert due_state(feb, [], at("2026-02-28", "20:00"), HOLS).state == "overdue"
+    sat = job(period="month", schedule=Schedule("day", None, 5, ("18:30",)))
+    assert due_state(sat, [], at("2026-12-05", "20:00"), HOLS).state == "not_due"
+    assert due_state(sat, [], at("2026-12-07", "20:00"), HOLS).state == "overdue"
+
+
+def test_schedule_text_day_n_says_it_moves():
+    assert schedule_text(Schedule("day", None, 5, ("18:30",))) == "day 5 (or next business day), 18:30"
 
 
 def test_geduld_like():
@@ -122,7 +131,7 @@ def test_schedule_text():
     assert schedule_text(Schedule("business_day", None, 2, ("08:00",))) == "2nd business day 08:00"
     assert schedule_text(Schedule("business_day", None, 3, ("08:00",))) == "3rd business day 08:00"
     assert schedule_text(Schedule("business_day", None, 11, ("08:00",))) == "11th business day 08:00"
-    assert schedule_text(Schedule("day", None, 3, ("18:30",))) == "day 3, 18:30"
+    assert schedule_text(Schedule("day", None, 3, ("18:30",))) == "day 3 (or next business day), 18:30"
 
 
 def test_schedule_text_weekdays():
@@ -403,3 +412,34 @@ def test_listing_carries_recent_runs_and_upcoming(tmp_path):
     assert newest["failed_step"] == "two" and len(newest["reason"]) == 200
     assert d["recent"][1]["failed_step"] == ""
     assert d["upcoming"][:2] == ["2026-11-30T09:00:00", "2026-11-30T11:00:00"]
+
+
+# ------------------------------------------------ typical durations
+
+def hist(outcome, secs, steps):
+    return {"run_id": "x", "outcome": outcome, "seconds": secs,
+            "steps": [{"name": n, "status": st, "seconds": d} for n, st, d in steps]}
+
+
+def test_duration_stats_counts_only_succeeded_runs():
+    lines = [
+        hist("succeeded", 100, [("Load", "ok", 40), ("Write", "ok", 60)]),
+        hist("succeeded", 200, [("Load", "ok", 80), ("Write", "ok", 120)]),
+        hist("failed", 5, [("Load", "failed", 5), ("Write", "not_run", None)]),
+        hist("no_new_data", 1, [("Load", "not_run", None), ("Write", "not_run", None)]),
+        hist("succeeded", 300, [("Load", "ok", 90), ("Extra", "ok", 210)]),
+    ]
+    st = duration_stats(lines)
+    assert st["runs"] == 3 and st["all_runs"] == 5
+    assert st["avg"] == 200 and st["longest"] == 300 and st["last"] == 300
+    # steps in the order of the newest succeeded run, then older names
+    assert st["steps"] == [
+        {"name": "Load", "runs": 3, "avg": 70, "longest": 90},
+        {"name": "Extra", "runs": 1, "avg": 210, "longest": 210},
+        {"name": "Write", "runs": 2, "avg": 90, "longest": 120},
+    ]
+
+
+def test_duration_stats_empty():
+    assert duration_stats([]) == {"runs": 0, "all_runs": 0, "avg": None,
+                                  "longest": None, "last": None, "steps": []}

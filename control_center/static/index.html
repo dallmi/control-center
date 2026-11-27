@@ -267,6 +267,8 @@ button { font-family: var(--font-sans); }
 .tape button.cancelled { background: var(--grey-3); }
 .tape button.no_new_data { background: var(--grey-1); }
 .tape button.shown { outline: 2px solid var(--black); outline-offset: 1px; }
+.ds-table.plain tbody tr td, .ds-table.plain tbody tr:hover td { background: var(--white); }
+.ds-table.plain { max-width: 44rem; margin-top: var(--sp-2); }
 #history tbody tr, #activity-rows tr { cursor: pointer; }
 #history tbody tr td, #activity-rows tr td { background: var(--white); }
 #history tbody tr:hover td, #activity-rows tr:hover td { background: var(--row-alt); }
@@ -438,6 +440,11 @@ kbd {
       </div>
 
       <div class="part">
+        <div class="part-head"><h3 class="ds-h3">Typical duration</h3><span id="durations-note" class="ds-muted"></span></div>
+        <div id="durations"></div>
+      </div>
+
+      <div class="part">
         <div class="part-head"><h3 class="ds-h3">History</h3><span id="history-note" class="ds-muted"></span></div>
         <div id="tape" class="tape" hidden></div>
         <div class="ds-table-wrap">
@@ -479,7 +486,7 @@ kbd {
                 <option value="daily">Every day</option>
                 <option value="business">Business days (Mon-Fri)</option>
                 <option value="weekdays">Selected weekdays</option>
-                <option value="day">Monthly on day N</option>
+                <option value="day">Monthly on day N (or the next business day)</option>
                 <option value="business_day">Monthly on the Nth business day</option>
               </select>
             </label>
@@ -644,6 +651,7 @@ kbd {
     historyKey: "",       // what the history was last loaded for
     history: [],
     historyAll: false,
+    durations: null,      // typical durations from the job's permanent run history
     fastUntil: 0,
     pollFailed: false,    // a poll step failed during the current refresh
     editing: null,        // job_id the job form edits, or null = adding a job
@@ -1492,6 +1500,7 @@ kbd {
       state.historyKey = "";
       state.history = [];
       state.historyAll = false;
+      state.durations = null;
     }
     var pin = runId || null;
     if (fresh || pin !== state.pinnedRun) {
@@ -1544,7 +1553,12 @@ kbd {
     var key = historyKey(job);
     if (key !== state.historyKey || state.history.some(function (r) { return r.outcome === "running"; })) {
       var h = await api("GET", "/api/jobs/" + enc(job.job_id) + "/runs");
-      if (h.ok && h.data) { state.history = h.data.runs || []; state.historyKey = key; }
+      if (h.ok && h.data) {
+        state.history = h.data.runs || [];
+        state.durations = h.data.durations || null;
+        state.historyKey = key;
+        renderDetailHead(job);  // the typical duration is known now
+      }
       else { pollError("History: " + errorText(h)); }
     }
 
@@ -1570,7 +1584,54 @@ kbd {
       state.run = null;
     }
     renderRunView(job);
+    renderDurations();
     renderHistory(job);
+  }
+
+  // What a successful run usually takes, in seconds: the average over the
+  // permanent history once it is loaded for the open job, else the median
+  // of the runs in the listing. Null when no run has succeeded yet.
+  function usualSeconds(job) {
+    var d = state.durations;
+    if (d && d.runs && state.selected === job.job_id) { return d.avg; }
+    return typical(job);
+  }
+
+  // Average and longest duration of successful runs, per step.
+  function renderDurations() {
+    var d = state.durations;
+    $("durations-note").textContent = d && d.runs
+      ? d.runs + " successful of " + d.all_runs + " runs logged; the log is never pruned" : "";
+    paint($("durations"), JSON.stringify(d), function (box) {
+      if (!d || !d.runs) {
+        box.appendChild(el("div", { className: "ds-muted", text: "No successful run recorded yet." }));
+        return;
+      }
+      box.appendChild(el("div", { className: "run-head" }, [
+        el("span", { className: "when", text: "average " + duration(d.avg) }),
+        el("span", { className: "ds-muted", text: "longest " + duration(d.longest) }),
+        el("span", { className: "ds-muted", text: "last " + duration(d.last) })
+      ]));
+      if (!d.steps.length) { return; }
+      var longest = 0;
+      d.steps.forEach(function (st) { if (st.longest > longest) { longest = st.longest; } });
+      box.appendChild(el("table", { className: "ds-table plain" }, [
+        el("thead", {}, [el("tr", {}, [
+          el("th", { text: "Step" }), el("th", { className: "num", text: "Runs" }),
+          el("th", { className: "num", text: "Average" }), el("th", { className: "num", text: "Longest" })
+        ])]),
+        el("tbody", {}, d.steps.map(function (st) {
+          return el("tr", {}, [
+            el("td", { text: st.name }),
+            el("td", { className: "num", text: String(st.runs) }),
+            el("td", { className: "num" }, [el("span", { className: "dur" }, [
+              longest ? el("i", { style: "width:" + Math.max(2, Math.round(st.avg / longest * 64)) + "px" }) : null,
+              duration(st.avg)])]),
+            el("td", { className: "num", text: duration(st.longest) })
+          ]);
+        }))
+      ]));
+    });
   }
 
   function fact(label, value, sub) {
@@ -1602,18 +1663,21 @@ kbd {
       return r.outcome === "succeeded" || r.outcome === "failed" || r.outcome === "interrupted";
     });
     var good = real.filter(function (r) { return r.outcome === "succeeded"; });
-    var usual = typical(job), next = parseTime(job.next_attempt), b = bucket(job);
+    var usual = usualSeconds(job), next = parseTime(job.next_attempt), b = bucket(job);
+    var logged = state.durations && state.durations.runs ? state.durations : null;
     var lastGood = good.length ? parseTime(good[0].started) : null;
     var sig = JSON.stringify([statusLabel(job), b, job.next_attempt, next ? rel(next) : "", real.length, good.length,
-      usual, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule]);
+      usual, logged, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule]);
     paint($("d-facts"), sig, function (dl) {
       dl.appendChild(fact("Status", [job.running ? spinner() : el("span", { className: "sq " + b, "aria-hidden": "true" }),
         statusLabel(job)]));
       dl.appendChild(fact("Next run", next ? stamp(next) : (job.schedule === "manual" ? "When you run it" : DASH),
         next ? rel(next) : null));
       dl.appendChild(fact("Last success", lastGood ? stamp(lastGood) : "None on record", lastGood ? rel(lastGood) : null));
-      dl.appendChild(fact("Usually takes", usual === null ? DASH : duration(usual),
-        usual === null ? null : "median of " + good.length + (good.length === 1 ? " run" : " runs")));
+      dl.appendChild(fact("Typical duration", usual === null ? DASH : duration(usual),
+        usual === null ? null : (logged
+          ? "average of " + logged.runs + (logged.runs === 1 ? " successful run" : " successful runs")
+          : "median of " + good.length + (good.length === 1 ? " run" : " runs"))));
       dl.appendChild(fact("Succeeded", real.length ? good.length + " of " + real.length : DASH,
         real.length ? "of the runs on record" : null));
     });
@@ -1628,7 +1692,13 @@ kbd {
     var secs = step.started ? span(step.started, step.ended) : null;
     var took = secs === null ? "" : duration(secs);
     var meta;
-    if (step.status === "running") { meta = [spinner(), "running" + (took ? ", " + took : "")]; }
+    if (step.status === "running") {
+      var usualStep = null;
+      ((state.durations && state.durations.steps) || []).forEach(function (st) {
+        if (st.name === step.name) { usualStep = st.avg; }
+      });
+      meta = [spinner(), "running" + (took ? ", " + took : "") + (usualStep === null ? "" : " of about " + duration(usualStep))];
+    }
     else if (step.status === "ok") { meta = [icon("check"), "done" + (took ? " in " + took : "")]; }
     else if (step.status === "failed") {
       meta = [icon("cross"), "failed" + (step.exit_code === null || step.exit_code === undefined ? "" : ", exit code " + step.exit_code) +
@@ -1688,7 +1758,7 @@ kbd {
     view.setAttribute("data-run", run.run_id);
     var running = run.outcome === "running";
     var base = "/api/runs/" + enc(run.job_id) + "/" + enc(run.run_id);
-    var usual = typical(job);
+    var usual = usualSeconds(job);
 
     view.appendChild(el("div", { className: "run-head" }, [
       outcomeNode(run.outcome),

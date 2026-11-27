@@ -105,6 +105,10 @@ def test_success_writes_seen_and_notifies_on_scheduled(tmp_path, env):
     assert log.index("=== Load ===") < log.index("loaded hello") \
         < log.index("=== Write ===") < log.index("RESULT ok")
     assert lock_files(store) == []
+    (line,) = store.history("j")
+    assert line["run_id"] == rec.run_id and line["outcome"] == "succeeded"
+    assert [s["name"] for s in line["steps"]] == ["Load", "Write"]
+    assert all(s["seconds"] is not None for s in line["steps"])
 
 
 def test_manual_success_does_not_notify(tmp_path, env):

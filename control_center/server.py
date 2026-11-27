@@ -20,7 +20,9 @@ from control_center.periods import next_attempt
 from control_center.platform import Platform
 from control_center.scheduler import sync_schedules
 from control_center.state import StateStore, machine_id
-from control_center.status import UPCOMING_DAYS, job_statuses, schedule_text
+from control_center.status import (
+    UPCOMING_DAYS, duration_stats, job_statuses, schedule_text,
+)
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
@@ -285,8 +287,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _job_runs(self, job_id: str) -> dict:
         self._require_job(job_id)
-        runs = self.server.store.runs(job_id, self.server.now())[:MAX_RUNS]
-        return {"runs": [r.to_dict() for r in runs]}
+        store = self.server.store
+        runs = store.runs(job_id, self.server.now())[:MAX_RUNS]
+        return {"runs": [r.to_dict() for r in runs],
+                "durations": duration_stats(store.history(job_id))}
 
     def _run_detail(self, job_id: str, run_id: str, query: dict) -> dict:
         store = self.server.store

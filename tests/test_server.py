@@ -3,7 +3,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -190,6 +190,12 @@ def test_runs_listing_and_unknown_run(env):
     store.save(rec)
     status, data = client.json("GET", "/api/jobs/alpha/runs")
     assert status == 200 and len(data["runs"]) == 1
+    assert data["durations"]["runs"] == 0  # a running run is not in the history
+    rec.outcome, rec.ended = "succeeded", NOW + timedelta(seconds=30)
+    store.save(rec)
+    store.append_history(rec)
+    data = client.json("GET", "/api/jobs/alpha/runs")[1]
+    assert data["durations"]["runs"] == 1 and data["durations"]["avg"] == 30
     assert client.json("GET", "/api/runs/alpha/20200101-000000")[0] == 404
     assert client.json("GET", "/api/jobs/nope/runs")[0] == 404
 
