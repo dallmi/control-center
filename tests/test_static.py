@@ -58,3 +58,10 @@ def test_page_declares_each_top_level_name_once():
     names = re.findall(r"^  (?:var|function) ([A-Za-z_$][\w$]*)", html, re.M)
     dupes = sorted({n for n in names if names.count(n) > 1})
     assert dupes == []
+
+
+def test_page_shows_typical_durations():
+    html = PAGE.read_text(encoding="ascii")
+    assert 'id="durations"' in html
+    assert "Typical duration" in html
+    assert "data.durations" in html

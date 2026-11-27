@@ -27,6 +27,34 @@ HASH_CACHE_MAX = 2000  # entries kept in hash-cache.json, newest last
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
+def _seconds(start: str | datetime | None,
+             end: str | datetime | None) -> int | None:
+    if not start or not end:
+        return None
+    try:
+        a = start if isinstance(start, datetime) else datetime.fromisoformat(start)
+        b = end if isinstance(end, datetime) else datetime.fromisoformat(end)
+    except ValueError:
+        return None
+    return max(0, round((b - a).total_seconds()))
+
+
+def history_line(rec: "RunRecord") -> dict:
+    """One finished run in the history: when it ran, how it ended and how
+    long each step took (seconds; None for a step that did not run)."""
+    return {
+        "run_id": rec.run_id, "trigger": rec.trigger, "machine": rec.machine,
+        "started": _iso(rec.started),
+        "ended": _iso(rec.ended) if rec.ended else None,
+        "seconds": _seconds(rec.started, rec.ended),
+        "outcome": rec.outcome, "reason": rec.reason,
+        "steps": [{"name": st.name, "status": st.status,
+                   "exit_code": st.exit_code, "started": st.started,
+                   "ended": st.ended, "seconds": _seconds(st.started, st.ended)}
+                  for st in rec.steps],
+    }
+
+
 class _Unavailable(Exception):
     """A lock file operation kept failing with an OS error."""
 
@@ -320,6 +348,50 @@ class StateStore:
     def prune(self, job_id: str) -> None:
         for rec in self._load_all(job_id)[KEEP_RUNS:]:
             self._delete_run(job_id, rec.run_id)
+
+    # -- history ------------------------------------------------------
+
+    def history_path(self, job_id: str) -> Path:
+        return self.root / "history" / f"{job_id}.jsonl"
+
+    def append_history(self, rec: RunRecord) -> None:
+        """Append one line for a finished run to the job's history, which is
+        never pruned (records and logs keep only the newest KEEP_RUNS). The
+        first append also writes the finished records already there."""
+        path = self.history_path(rec.job_id)
+        if path.exists():
+            known = {line.get("run_id") for line in self.history(rec.job_id)}
+            todo = [rec]
+        else:
+            known = set()
+            todo = sorted((r for r in self._load_all(rec.job_id)
+                           if r.ended is not None and r.outcome != "running"),
+                          key=lambda r: (r.started, r.run_id))
+            if rec.run_id not in {r.run_id for r in todo}:
+                todo.append(rec)
+        text = "".join(json.dumps(history_line(r)) + "\n"
+                       for r in todo if r.run_id not in known)
+        if not text:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+    def history(self, job_id: str) -> list[dict]:
+        """History lines, oldest first; unreadable lines are skipped."""
+        try:
+            raw = self.history_path(job_id).read_text(encoding="utf-8")
+        except OSError:
+            return []
+        out = []
+        for line in raw.splitlines():
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                out.append(data)
+        return out
 
     # -- locks --------------------------------------------------------
 

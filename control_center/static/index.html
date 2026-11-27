@@ -215,6 +215,11 @@ section { margin-bottom: var(--sp-5); }
     </div>
 
     <div class="part">
+      <div class="ds-h3">Typical duration</div>
+      <div id="durations"></div>
+    </div>
+
+    <div class="part">
       <div class="ds-h3">History</div>
       <div class="ds-table-wrap">
         <table id="history" class="ds-table">
@@ -250,6 +255,7 @@ section { margin-bottom: var(--sp-5); }
     runSig: "",           // what the run view last showed
     historyKey: "",       // what the history was last loaded for
     history: [],
+    durations: null,      // typical durations from the job's run history
     fastUntil: 0,
     messages: { action: "", offline: "" },
     pollFailed: false,    // a poll step failed during the current refresh
@@ -533,6 +539,7 @@ section { margin-bottom: var(--sp-5); }
       state.runLog = "";
       state.historyKey = "";
       state.history = [];
+      state.durations = null;
       $("sched").hidden = true;
       closeJobEdit();
     }
@@ -572,7 +579,11 @@ section { margin-bottom: var(--sp-5); }
     var key = historyKey(job);
     if (key !== state.historyKey || state.history.some(function (r) { return r.outcome === "running"; })) {
       var h = await api("GET", "/api/jobs/" + enc(job.job_id) + "/runs");
-      if (h.ok && h.data) { state.history = h.data.runs || []; state.historyKey = key; }
+      if (h.ok && h.data) {
+        state.history = h.data.runs || [];
+        state.durations = h.data.durations || null;
+        state.historyKey = key;
+      }
       else { pollError("History: " + errorText(h)); }
     }
 
@@ -596,7 +607,40 @@ section { margin-bottom: var(--sp-5); }
 
   function renderDetail(job) {
     renderRunView(job);
+    renderDurations();
     renderHistory();
+  }
+
+  // Average and longest duration of successful runs, per job and per step.
+  function renderDurations() {
+    var box = $("durations");
+    clear(box);
+    var d = state.durations;
+    if (!d || !d.runs) {
+      box.appendChild(el("div", { className: "ds-empty", text: "No successful run recorded yet." }));
+      return;
+    }
+    box.appendChild(el("div", { className: "run-head" }, [
+      el("span", { text: "average " + duration(d.avg) }),
+      el("span", { className: "ds-muted", text: "longest " + duration(d.longest) }),
+      el("span", { className: "ds-muted", text: "last " + duration(d.last) }),
+      el("span", { className: "ds-muted", text: d.runs + " successful of " + d.all_runs + " runs logged" })
+    ]));
+    if (!d.steps.length) { return; }
+    box.appendChild(el("table", { className: "ds-table" }, [
+      el("thead", {}, [el("tr", {}, [
+        el("th", { text: "Step" }), el("th", { className: "num", text: "Runs" }),
+        el("th", { className: "num", text: "Average" }), el("th", { className: "num", text: "Longest" })
+      ])]),
+      el("tbody", {}, d.steps.map(function (st) {
+        return el("tr", {}, [
+          el("td", { text: st.name }),
+          el("td", { className: "num", text: String(st.runs) }),
+          el("td", { className: "num", text: duration(st.avg) }),
+          el("td", { className: "num", text: duration(st.longest) })
+        ]);
+      }))
+    ]));
   }
 
   function renderRunView(job) {

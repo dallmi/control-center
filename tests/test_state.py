@@ -373,3 +373,71 @@ def test_hash_cache_is_bounded(tmp_path, monkeypatch):
     cache.flush()
     fresh = store.hash_cache()
     assert [fresh.get(f"k{i}") for i in range(5)] == [None, None] + hs[2:]
+
+
+
+# ------------------------------------------------------------ history
+
+def finished(store, job, started, outcome="succeeded", secs=10, steps=(("a", 4), ("b", 6))):
+    rec = store.new_run(job, "scheduled", [n for n, _ in steps], 1, started)
+    t = started
+    for i, (n, d) in enumerate(steps):
+        rec.steps[i] = StepResult(n, "ok", 0, t.isoformat(timespec="seconds"),
+                                  (t + timedelta(seconds=d)).isoformat(timespec="seconds"))
+        t += timedelta(seconds=d)
+    rec.outcome = outcome
+    rec.ended = started + timedelta(seconds=secs)
+    store.save(rec)
+    return rec
+
+
+def test_history_appends_one_line_per_finished_run(tmp_path):
+    store, _ = make_store(tmp_path)
+    r1 = finished(store, "job", T0)
+    store.append_history(r1)
+    r2 = finished(store, "job", T0 + timedelta(days=1), outcome="failed", secs=3)
+    store.append_history(r2)
+    lines = store.history("job")
+    assert [l["run_id"] for l in lines] == [r1.run_id, r2.run_id]
+    assert lines[0] == {
+        "run_id": r1.run_id, "trigger": "scheduled", "machine": "m1",
+        "started": "2026-03-02T09:00:00", "ended": "2026-03-02T09:00:10",
+        "seconds": 10, "outcome": "succeeded", "reason": "",
+        "steps": [
+            {"name": "a", "status": "ok", "exit_code": 0, "started": "2026-03-02T09:00:00",
+             "ended": "2026-03-02T09:00:04", "seconds": 4},
+            {"name": "b", "status": "ok", "exit_code": 0, "started": "2026-03-02T09:00:04",
+             "ended": "2026-03-02T09:00:10", "seconds": 6},
+        ]}
+    assert lines[1]["outcome"] == "failed" and lines[1]["seconds"] == 3
+
+
+def test_history_outlives_pruned_records(tmp_path):
+    store, _ = make_store(tmp_path)
+    for i in range(KEEP_RUNS + 5):
+        store.append_history(finished(store, "job", T0 + timedelta(hours=i)))
+    assert len(store.runs("job", T0)) == KEEP_RUNS
+    assert len(store.history("job")) == KEEP_RUNS + 5
+
+
+def test_history_starts_with_the_records_already_there(tmp_path):
+    store, _ = make_store(tmp_path)
+    old = [finished(store, "job", T0 + timedelta(hours=i)) for i in range(3)]
+    running = store.new_run("job", "manual", ["a"], 1, T0 + timedelta(hours=5))
+    new = finished(store, "job", T0 + timedelta(hours=6))
+    store.append_history(new)  # first append: seeds from the finished records
+    ids = [l["run_id"] for l in store.history("job")]
+    assert ids == [r.run_id for r in old] + [new.run_id]
+    assert running.run_id not in ids
+    store.append_history(new)  # a second append never duplicates a run
+    assert [l["run_id"] for l in store.history("job")] == ids
+
+
+def test_history_skips_broken_lines(tmp_path):
+    store, _ = make_store(tmp_path)
+    store.append_history(finished(store, "job", T0))
+    with open(store.history_path("job"), "a", encoding="utf-8") as f:
+        f.write("{broken\n\n")
+    store.append_history(finished(store, "job", T0 + timedelta(hours=1)))
+    assert len(store.history("job")) == 2
+    assert store.history("nope") == []

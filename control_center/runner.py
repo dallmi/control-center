@@ -117,13 +117,17 @@ class _Run:
         for attempt in range(1, FINISH_ATTEMPTS + 1):
             try:
                 self.store.save(self.rec)
-                return
+                break
             except OSError as exc:
                 if attempt == FINISH_ATTEMPTS:
                     print(f"{self.job.id}: could not save the final record "
                           f"({outcome}): {exc}")
                     return
                 time.sleep(FINISH_RETRY_DELAY)
+        try:
+            self.store.append_history(self.rec)
+        except OSError as exc:
+            print(f"{self.job.id}: could not write the run history: {exc}")
 
     def cancel_requested(self) -> bool:
         return self.store.cancel_requested(self.job.id, self.rec.run_id)

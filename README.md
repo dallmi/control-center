@@ -71,7 +71,14 @@ Upgrading to content hashes: `jobs.toml` is never touched, so add
   `locks/`, `seen/` (content hashes of processed inputs), `hash-cache.json`
   (so large inputs are read once, not on every page refresh). Plain files,
   because SQLite locking is unreliable on a network share. The newest 50 runs
-  per job are kept. A scheduled run or the
+  per job are kept, with their full output in `logs/`.
+  `history/<job>.jsonl` keeps one line per finished run for good: trigger,
+  start, end, outcome, and each step's start, end, exit code and seconds.
+  It is never pruned; the first run after an update starts it with the
+  records already there. The detail panel's **Typical duration** shows the
+  average, longest and last duration of the successful runs, per job and per
+  step. Each line is plain JSON, so Excel (Power Query) or pandas
+  (`pd.read_json(path, lines=True)`) reads it directly. A scheduled run or the
   reminder that crashes unexpectedly (no console under `pythonw`) shows a
   notification and appends the traceback to `state/cli-errors.log`.
 - Task Scheduler: tasks named `CC-<job id>` plus `CC-remind`. Nothing else in

@@ -136,6 +136,27 @@ def due_state(job: Job, runs: list[RunRecord], now: datetime,
     return DueState("overdue")
 
 
+def duration_stats(lines: list[dict]) -> dict:
+    """Typical durations from the history (oldest first): succeeded runs
+    only, as failed or empty attempts end early. Seconds, rounded."""
+    ok = [l for l in lines if l.get("outcome") == "succeeded"
+          and isinstance(l.get("seconds"), (int, float))]
+    secs = [l["seconds"] for l in ok]
+    per_step: dict[str, list] = {}
+    for l in reversed(ok):  # newest first decides the order of the steps
+        for st in l.get("steps") or []:
+            if st.get("status") == "ok" and isinstance(st.get("seconds"), (int, float)):
+                per_step.setdefault(st.get("name", ""), []).append(st["seconds"])
+    return {
+        "runs": len(ok), "all_runs": len(lines),
+        "avg": round(sum(secs) / len(secs)) if secs else None,
+        "longest": max(secs) if secs else None,
+        "last": secs[-1] if secs else None,
+        "steps": [{"name": name, "runs": len(v), "avg": round(sum(v) / len(v)),
+                   "longest": max(v)} for name, v in per_step.items()],
+    }
+
+
 def _ordinal(n: int) -> str:
     if 10 <= n % 100 <= 20:
         return f"{n}th"

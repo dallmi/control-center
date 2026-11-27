@@ -4,7 +4,7 @@ from pathlib import Path
 from control_center.config import Check, Config, Job, Schedule, Settings, Step
 from control_center.state import RunRecord, StateStore
 from control_center.status import (
-    DueState, due_state, job_statuses, next_run, schedule_text,
+    DueState, due_state, duration_stats, job_statuses, next_run, schedule_text,
 )
 from tests.fakes import FakePlatform
 
@@ -343,3 +343,33 @@ def test_next_run_input_driven_job_keeps_every_attempt():
 
 def test_next_run_manual_is_none():
     assert next_run(job(schedule=Schedule("manual")), [], at(FRI, "08:00"), HOLS) is None
+
+
+
+def hist(outcome, secs, steps):
+    return {"run_id": "x", "outcome": outcome, "seconds": secs,
+            "steps": [{"name": n, "status": st, "seconds": d} for n, st, d in steps]}
+
+
+def test_duration_stats_counts_only_succeeded_runs():
+    lines = [
+        hist("succeeded", 100, [("Load", "ok", 40), ("Write", "ok", 60)]),
+        hist("succeeded", 200, [("Load", "ok", 80), ("Write", "ok", 120)]),
+        hist("failed", 5, [("Load", "failed", 5), ("Write", "not_run", None)]),
+        hist("no_new_data", 1, [("Load", "not_run", None), ("Write", "not_run", None)]),
+        hist("succeeded", 300, [("Load", "ok", 90), ("Extra", "ok", 210)]),
+    ]
+    st = duration_stats(lines)
+    assert st["runs"] == 3 and st["all_runs"] == 5
+    assert st["avg"] == 200 and st["longest"] == 300 and st["last"] == 300
+    # steps in the order of the newest succeeded run, then older names
+    assert st["steps"] == [
+        {"name": "Load", "runs": 3, "avg": 70, "longest": 90},
+        {"name": "Extra", "runs": 1, "avg": 210, "longest": 210},
+        {"name": "Write", "runs": 2, "avg": 90, "longest": 120},
+    ]
+
+
+def test_duration_stats_empty():
+    assert duration_stats([]) == {"runs": 0, "all_runs": 0, "avg": None,
+                                  "longest": None, "last": None, "steps": []}

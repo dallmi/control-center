@@ -2056,13 +2056,17 @@ class _Run:
         for attempt in range(1, FINISH_ATTEMPTS + 1):
             try:
                 self.store.save(self.rec)
-                return
+                break
             except OSError as exc:
                 if attempt == FINISH_ATTEMPTS:
                     print(f"{self.job.id}: could not save the final record "
                           f"({outcome}): {exc}")
                     return
                 time.sleep(FINISH_RETRY_DELAY)
+        try:
+            self.store.append_history(self.rec)
+        except OSError as exc:
+            print(f"{self.job.id}: could not write the run history: {exc}")
 
     def cancel_requested(self) -> bool:
         return self.store.cancel_requested(self.job.id, self.rec.run_id)
@@ -2387,7 +2391,7 @@ from control_center.config import (
 from control_center.platform import Platform
 from control_center.scheduler import sync_schedules
 from control_center.state import StateStore, machine_id
-from control_center.status import job_statuses, schedule_text
+from control_center.status import duration_stats, job_statuses, schedule_text
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
@@ -2626,8 +2630,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _job_runs(self, job_id: str) -> dict:
         self._require_job(job_id)
-        runs = self.server.store.runs(job_id, self.server.now())[:MAX_RUNS]
-        return {"runs": [r.to_dict() for r in runs]}
+        store = self.server.store
+        runs = store.runs(job_id, self.server.now())[:MAX_RUNS]
+        return {"runs": [r.to_dict() for r in runs],
+                "durations": duration_stats(store.history(job_id))}
 
     def _run_detail(self, job_id: str, run_id: str, query: dict) -> dict:
         store = self.server.store
@@ -2881,6 +2887,34 @@ LOCK_OS_RETRIES = 3
 LOCK_RETRY_DELAY = 0.2
 HASH_CACHE_MAX = 2000  # entries kept in hash-cache.json, newest last
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def _seconds(start: str | datetime | None,
+             end: str | datetime | None) -> int | None:
+    if not start or not end:
+        return None
+    try:
+        a = start if isinstance(start, datetime) else datetime.fromisoformat(start)
+        b = end if isinstance(end, datetime) else datetime.fromisoformat(end)
+    except ValueError:
+        return None
+    return max(0, round((b - a).total_seconds()))
+
+
+def history_line(rec: "RunRecord") -> dict:
+    """One finished run in the history: when it ran, how it ended and how
+    long each step took (seconds; None for a step that did not run)."""
+    return {
+        "run_id": rec.run_id, "trigger": rec.trigger, "machine": rec.machine,
+        "started": _iso(rec.started),
+        "ended": _iso(rec.ended) if rec.ended else None,
+        "seconds": _seconds(rec.started, rec.ended),
+        "outcome": rec.outcome, "reason": rec.reason,
+        "steps": [{"name": st.name, "status": st.status,
+                   "exit_code": st.exit_code, "started": st.started,
+                   "ended": st.ended, "seconds": _seconds(st.started, st.ended)}
+                  for st in rec.steps],
+    }
 
 
 class _Unavailable(Exception):
@@ -3176,6 +3210,50 @@ class StateStore:
     def prune(self, job_id: str) -> None:
         for rec in self._load_all(job_id)[KEEP_RUNS:]:
             self._delete_run(job_id, rec.run_id)
+
+    # -- history ------------------------------------------------------
+
+    def history_path(self, job_id: str) -> Path:
+        return self.root / "history" / f"{job_id}.jsonl"
+
+    def append_history(self, rec: RunRecord) -> None:
+        """Append one line for a finished run to the job's history, which is
+        never pruned (records and logs keep only the newest KEEP_RUNS). The
+        first append also writes the finished records already there."""
+        path = self.history_path(rec.job_id)
+        if path.exists():
+            known = {line.get("run_id") for line in self.history(rec.job_id)}
+            todo = [rec]
+        else:
+            known = set()
+            todo = sorted((r for r in self._load_all(rec.job_id)
+                           if r.ended is not None and r.outcome != "running"),
+                          key=lambda r: (r.started, r.run_id))
+            if rec.run_id not in {r.run_id for r in todo}:
+                todo.append(rec)
+        text = "".join(json.dumps(history_line(r)) + "\n"
+                       for r in todo if r.run_id not in known)
+        if not text:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+
+    def history(self, job_id: str) -> list[dict]:
+        """History lines, oldest first; unreadable lines are skipped."""
+        try:
+            raw = self.history_path(job_id).read_text(encoding="utf-8")
+        except OSError:
+            return []
+        out = []
+        for line in raw.splitlines():
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                out.append(data)
+        return out
 
     # -- locks --------------------------------------------------------
 
@@ -3804,6 +3882,11 @@ section { margin-bottom: var(--sp-5); }
     </div>
 
     <div class="part">
+      <div class="ds-h3">Typical duration</div>
+      <div id="durations"></div>
+    </div>
+
+    <div class="part">
       <div class="ds-h3">History</div>
       <div class="ds-table-wrap">
         <table id="history" class="ds-table">
@@ -3839,6 +3922,7 @@ section { margin-bottom: var(--sp-5); }
     runSig: "",           // what the run view last showed
     historyKey: "",       // what the history was last loaded for
     history: [],
+    durations: null,      // typical durations from the job's run history
     fastUntil: 0,
     messages: { action: "", offline: "" },
     pollFailed: false,    // a poll step failed during the current refresh
@@ -4122,6 +4206,7 @@ section { margin-bottom: var(--sp-5); }
       state.runLog = "";
       state.historyKey = "";
       state.history = [];
+      state.durations = null;
       $("sched").hidden = true;
       closeJobEdit();
     }
@@ -4161,7 +4246,11 @@ section { margin-bottom: var(--sp-5); }
     var key = historyKey(job);
     if (key !== state.historyKey || state.history.some(function (r) { return r.outcome === "running"; })) {
       var h = await api("GET", "/api/jobs/" + enc(job.job_id) + "/runs");
-      if (h.ok && h.data) { state.history = h.data.runs || []; state.historyKey = key; }
+      if (h.ok && h.data) {
+        state.history = h.data.runs || [];
+        state.durations = h.data.durations || null;
+        state.historyKey = key;
+      }
       else { pollError("History: " + errorText(h)); }
     }
 
@@ -4185,7 +4274,40 @@ section { margin-bottom: var(--sp-5); }
 
   function renderDetail(job) {
     renderRunView(job);
+    renderDurations();
     renderHistory();
+  }
+
+  // Average and longest duration of successful runs, per job and per step.
+  function renderDurations() {
+    var box = $("durations");
+    clear(box);
+    var d = state.durations;
+    if (!d || !d.runs) {
+      box.appendChild(el("div", { className: "ds-empty", text: "No successful run recorded yet." }));
+      return;
+    }
+    box.appendChild(el("div", { className: "run-head" }, [
+      el("span", { text: "average " + duration(d.avg) }),
+      el("span", { className: "ds-muted", text: "longest " + duration(d.longest) }),
+      el("span", { className: "ds-muted", text: "last " + duration(d.last) }),
+      el("span", { className: "ds-muted", text: d.runs + " successful of " + d.all_runs + " runs logged" })
+    ]));
+    if (!d.steps.length) { return; }
+    box.appendChild(el("table", { className: "ds-table" }, [
+      el("thead", {}, [el("tr", {}, [
+        el("th", { text: "Step" }), el("th", { className: "num", text: "Runs" }),
+        el("th", { className: "num", text: "Average" }), el("th", { className: "num", text: "Longest" })
+      ])]),
+      el("tbody", {}, d.steps.map(function (st) {
+        return el("tr", {}, [
+          el("td", { text: st.name }),
+          el("td", { className: "num", text: String(st.runs) }),
+          el("td", { className: "num", text: duration(st.avg) }),
+          el("td", { className: "num", text: duration(st.longest) })
+        ]);
+      }))
+    ]));
   }
 
   function renderRunView(job) {
@@ -4716,6 +4838,27 @@ def due_state(job: Job, runs: list[RunRecord], now: datetime,
     if now.date() == target and now <= attempts[-1]:
         return DueState("due")
     return DueState("overdue")
+
+
+def duration_stats(lines: list[dict]) -> dict:
+    """Typical durations from the history (oldest first): succeeded runs
+    only, as failed or empty attempts end early. Seconds, rounded."""
+    ok = [l for l in lines if l.get("outcome") == "succeeded"
+          and isinstance(l.get("seconds"), (int, float))]
+    secs = [l["seconds"] for l in ok]
+    per_step: dict[str, list] = {}
+    for l in reversed(ok):  # newest first decides the order of the steps
+        for st in l.get("steps") or []:
+            if st.get("status") == "ok" and isinstance(st.get("seconds"), (int, float)):
+                per_step.setdefault(st.get("name", ""), []).append(st["seconds"])
+    return {
+        "runs": len(ok), "all_runs": len(lines),
+        "avg": round(sum(secs) / len(secs)) if secs else None,
+        "longest": max(secs) if secs else None,
+        "last": secs[-1] if secs else None,
+        "steps": [{"name": name, "runs": len(v), "avg": round(sum(v) / len(v)),
+                   "longest": max(v)} for name, v in per_step.items()],
+    }
 
 
 def _ordinal(n: int) -> str:
