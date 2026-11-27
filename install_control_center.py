@@ -1200,6 +1200,7 @@ def _schedule_table(s: Schedule) -> dict:
 '''
 
 FILES['control_center/periods.py'] = r'''"""Business-day and attempt-time rules (pure date logic)."""
+import calendar
 from datetime import date, datetime, time, timedelta
 
 from control_center.config import WEEKDAY_NAMES, Schedule
@@ -1222,6 +1223,27 @@ def nth_business_day(year: int, month: int, n: int, holidays: frozenset[date]) -
         d += timedelta(days=1)
 
 
+def day_target(year: int, month: int, n: int, holidays: frozenset[date]) -> date:
+    """The attempt day of a "day N" schedule in that month.
+
+    Day N, or the month's last day when it has no day N. Falling on a
+    weekend or holiday, it moves to the next business day; if that is in
+    the next month, to the last business day before instead, so every
+    month has exactly one attempt day.
+    """
+    last = calendar.monthrange(year, month)[1]
+    d = date(year, month, min(n, last))
+    fwd = d
+    while not is_business_day(fwd, holidays):
+        fwd += timedelta(days=1)
+    if fwd.month == month:
+        return fwd
+    back = d
+    while not is_business_day(back, holidays) and back.day > 1:
+        back -= timedelta(days=1)
+    return back
+
+
 def period_start(period: str, at: datetime) -> datetime:
     if period == "month":
         return datetime(at.year, at.month, 1)
@@ -1237,7 +1259,7 @@ def is_attempt_day(schedule: Schedule, d: date, holidays: frozenset[date]) -> bo
     if kind == "business_day":
         return d == nth_business_day(d.year, d.month, schedule.n, holidays)
     if kind == "day":
-        return d.day == schedule.n
+        return d == day_target(d.year, d.month, schedule.n, holidays)
     return False
 
 
@@ -3730,7 +3752,7 @@ section { margin-bottom: var(--sp-5); }
                 <option value="daily">Every day</option>
                 <option value="business">Business days (Mon-Fri)</option>
                 <option value="weekdays">Selected weekdays</option>
-                <option value="day">Monthly on day N</option>
+                <option value="day">Monthly on day N (or the next business day)</option>
                 <option value="business_day">Monthly on the Nth business day</option>
               </select>
             </label>
@@ -4569,7 +4591,8 @@ from control_center.config import (
     UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
 )
 from control_center.periods import (
-    attempts_on, is_attempt_day, next_attempt, nth_business_day, period_start,
+    attempts_on, day_target, is_attempt_day, next_attempt, nth_business_day,
+    period_start,
 )
 from control_center.platform import Platform
 from control_center.state import RunRecord, StateStore
@@ -4593,10 +4616,7 @@ def _month_target_date(job: Job, now: datetime, holidays) -> date | None:
     s = job.schedule
     if s.kind == "business_day":
         return nth_business_day(now.year, now.month, s.n, holidays)
-    try:
-        return date(now.year, now.month, s.n)
-    except ValueError:
-        return None  # the month has no such day
+    return day_target(now.year, now.month, s.n, holidays)
 
 
 def month_from_names(job: Job) -> bool:
@@ -4715,7 +4735,7 @@ def schedule_text(s: Schedule) -> str:
         return f"{', '.join(w.capitalize() for w in s.weekdays)} {clock}"
     if s.kind == "business_day":
         return f"{_ordinal(s.n)} business day {clock}"
-    return f"day {s.n}, {clock}"
+    return f"day {s.n} (or next business day), {clock}"
 
 
 @dataclass

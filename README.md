@@ -106,6 +106,14 @@ stored as, for example,
 one weekly trigger per time on those days. Holidays do not apply to
 selected-weekdays schedules: they run on every ticked weekday.
 
+Monthly on day N never runs on a weekend or holiday: such a day moves to the
+next business day. A month without day N (31 in November) uses its last day.
+Should the move leave the month, the job runs on the last business day before
+instead, so every month has exactly one attempt day.
+
+Which days count as holidays is only what `holidays` in `jobs.toml` lists;
+business days are Mon-Fri minus those dates.
+
 A page job runs in the script's folder, in the Analytics conda environment;
 it counts as succeeded when the script exits with code 0.
 

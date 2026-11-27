@@ -91,7 +91,16 @@ def test_month_fixed_day():
     assert due_state(j, [], at("2026-12-03", "10:00"), HOLS).state == "not_due"
     assert due_state(j, [], at("2026-12-03", "18:00"), HOLS).state == "not_due"
     feb = job(period="month", schedule=Schedule("day", None, 31, ("18:30",)))
-    assert due_state(feb, [], at("2026-02-28", "20:00"), HOLS).state == "not_due"
+    # no 31st and Sat 28th: Fri 27th is the attempt day
+    assert due_state(feb, [], at("2026-02-27", "10:00"), HOLS).state == "not_due"
+    assert due_state(feb, [], at("2026-02-28", "20:00"), HOLS).state == "overdue"
+    sat = job(period="month", schedule=Schedule("day", None, 5, ("18:30",)))
+    assert due_state(sat, [], at("2026-12-05", "20:00"), HOLS).state == "not_due"
+    assert due_state(sat, [], at("2026-12-07", "20:00"), HOLS).state == "overdue"
+
+
+def test_schedule_text_day_n_says_it_moves():
+    assert schedule_text(Schedule("day", None, 5, ("18:30",))) == "day 5 (or next business day), 18:30"
 
 
 def test_geduld_like():
@@ -121,7 +130,7 @@ def test_schedule_text():
     assert schedule_text(Schedule("business_day", None, 2, ("08:00",))) == "2nd business day 08:00"
     assert schedule_text(Schedule("business_day", None, 3, ("08:00",))) == "3rd business day 08:00"
     assert schedule_text(Schedule("business_day", None, 11, ("08:00",))) == "11th business day 08:00"
-    assert schedule_text(Schedule("day", None, 3, ("18:30",))) == "day 3, 18:30"
+    assert schedule_text(Schedule("day", None, 3, ("18:30",))) == "day 3 (or next business day), 18:30"
 
 
 def test_schedule_text_weekdays():
