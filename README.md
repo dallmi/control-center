@@ -128,6 +128,11 @@ same interpreter (`python check_paths.py`). It prints OK / MISSING for the conda
 activation script, every job folder, every step's script and every folder the
 checks look in. Fix each MISSING line in `jobs.toml`.
 
+To see when Task Scheduler last started each job and with what result, copy
+`tools/task_status.cmd` anywhere on the work machine and double-click it. It
+lists every `CC-*` task with its last run, result code (`0x0` = OK), next run
+and state.
+
 ## Manual checklist on Windows
 
 The Windows adapters are tested with fakes; verify them by hand on the work
