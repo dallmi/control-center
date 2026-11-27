@@ -2440,6 +2440,27 @@ def sync_schedules(cfg: Config, platform: Platform, python_exe: Path,
     if errors:
         raise RuntimeError("; ".join(dict.fromkeys(errors)))
     return SyncResult(registered, removed)
+
+
+def sync_job(cfg: Config, platform: Platform, python_exe: Path,
+             app_dir: Path, job_id: str) -> None:
+    """Bring the task of one job in line and leave every other task alone:
+    register it, or delete it when the job is gone or has no schedule.
+
+    This is what a save in the page needs. It is one call to Task
+    Scheduler where sync_schedules makes one per job, so the page gets its
+    answer without waiting for tasks that did not change. Raises
+    RuntimeError when Task Scheduler refuses."""
+    name = TASK_PREFIX + job_id
+    for spec in desired_tasks(cfg, python_exe, app_dir):
+        if spec.name == name:
+            platform.register_task(spec)
+            return
+    if cfg.ui_error:  # a broken jobs.ui.toml hides its jobs; their tasks must survive
+        return
+    for existing in platform.list_tasks(TASK_PREFIX):
+        if existing.lower() == name.lower():
+            platform.delete_task(existing)
 '''
 
 FILES['control_center/script_args.py'] = r'''"""Read the command-line options a Python script defines with argparse.
@@ -2643,7 +2664,7 @@ from control_center.config import (
 )
 from control_center.periods import next_attempt
 from control_center.platform import Platform
-from control_center.scheduler import sync_schedules
+from control_center.scheduler import sync_job
 from control_center.state import StateStore, machine_id
 from control_center.status import (
     UPCOMING_DAYS, duration_stats, job_statuses, schedule_text,
@@ -2987,16 +3008,20 @@ class _Handler(BaseHTTPRequestHandler):
             def write(cfg: Config) -> None:
                 save_schedule(cfg.path, job_id, sched)
         out = self._write_and_sync(write, "jobs.ui.toml" if page
-                                   else "jobs.toml")
+                                   else "jobs.toml", job_id)
         out["schedule"] = schedule_text(sched)
         return out
 
     def _backup_dir(self) -> Path:
         return self.server.app_dir / "state" / "backup"
 
-    def _write_and_sync(self, write, what: str) -> dict:
-        """Run write(cfg) under the schedule lock, then bring the tasks in
-        line. Returns {"sync_error"?}; maps failures to HTTP errors."""
+    def _write_and_sync(self, write, what: str,
+                        job_id: str | None = None) -> dict:
+        """Run write(cfg) under the schedule lock, then bring the task of
+        the job it changed in line: job_id, or the id write() returns for
+        a new job. Only that task is touched, so the answer does not wait
+        for the others; serve, remind and sync-schedules sync them all.
+        Returns {"sync_error"?}; maps failures to HTTP errors."""
         srv = self.server
         with srv.schedule_lock:  # one rewrite of the job files at a time
             try:
@@ -3019,8 +3044,8 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _error(409, f"saved, but {what} is now invalid: {e}")
             out = {} if result is None else {"id": result}
             try:
-                sync_schedules(cfg, srv.platform, Path(sys.executable),
-                               srv.app_dir)
+                sync_job(cfg, srv.platform, Path(sys.executable),
+                         srv.app_dir, result if job_id is None else job_id)
             except RuntimeError as e:
                 out["sync_error"] = str(e)  # saved, but Task Scheduler failed
             return out
@@ -3133,7 +3158,7 @@ class _Handler(BaseHTTPRequestHandler):
         def write(cfg: Config):
             ui_jobs.delete_job(cfg, job_id, self._backup_dir())
 
-        out = self._write_and_sync(write, "jobs.ui.toml")
+        out = self._write_and_sync(write, "jobs.ui.toml", job_id)
         out["deleted"] = job_id
         return out
 
@@ -4581,7 +4606,7 @@ kbd {
       <div id="s-result" class="result" hidden></div>
     </div>
     <div class="dlg-foot">
-      <button type="submit" id="s-save" class="ds-btn ds-btn-primary">Save schedule</button>
+      <button type="submit" id="s-save" class="ds-btn ds-btn-primary"><span class="lbl">Save schedule</span></button>
       <button type="button" class="ds-btn dlg-close">Cancel</button>
     </div>
   </form>
@@ -4615,7 +4640,7 @@ kbd {
       <div id="j-result" class="result" hidden></div>
     </div>
     <div class="dlg-foot">
-      <button type="submit" id="j-save" class="ds-btn ds-btn-primary">Save job</button>
+      <button type="submit" id="j-save" class="ds-btn ds-btn-primary"><span class="lbl">Save job</span></button>
       <button type="button" class="ds-btn dlg-close">Cancel</button>
     </div>
   </form>
@@ -6166,6 +6191,17 @@ kbd {
   function showResult(id, text) {
     $(id).textContent = text;
     $(id).hidden = !text;
+    // a long form scrolls: a message below the visible part would go unseen
+    if (text) { $(id).scrollIntoView({ block: "nearest" }); }
+  }
+
+  // Send a save: until the server has answered, the button waits and says so.
+  async function busy(button, send) {
+    var label = button.querySelector(".lbl").textContent;
+    button.disabled = true;
+    setLabel(button, "Saving...");
+    try { return await send(); }
+    finally { button.disabled = false; setLabel(button, label); }
   }
 
   function savedText(prefix, data) {
@@ -6198,14 +6234,15 @@ kbd {
     ev.preventDefault();
     var jobId = schedJob;
     if (!jobId) { return; }
-    var res;
-    $("s-save").disabled = true;
-    try { res = await api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", readPicker()); }
-    catch (e) {
+    var res, schedule = readPicker();
+    try {
+      res = await busy($("s-save"), function () {
+        return api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", schedule);
+      });
+    } catch (e) {
       formError("sched-dialog", "s-result", "Schedule not saved, could not reach the server: " + e.message);
       return;
     }
-    finally { $("s-save").disabled = false; }
     if (!res.ok) { formError("sched-dialog", "s-result", "Schedule not saved: " + errorText(res)); return; }
     $("sched-dialog").close();
     toast(savedText("Schedule saved: " + res.data.schedule + ".", res.data), savedKind(res.data));
@@ -6597,15 +6634,14 @@ kbd {
     var body = { name: $("j-name").value.trim(), scripts: scripts, pause_seconds: pause, schedule: readPicker() };
     var editing = state.editing;
     var res;
-    $("j-save").disabled = true;
     try {
-      res = editing ? await api("PUT", "/api/ui-jobs/" + enc(editing), body)
-                    : await api("POST", "/api/ui-jobs", body);
+      res = await busy($("j-save"), function () {
+        return editing ? api("PUT", "/api/ui-jobs/" + enc(editing), body)
+                       : api("POST", "/api/ui-jobs", body);
+      });
     } catch (e) {
       formError("job-dialog", "j-result", "Job not saved, could not reach the server: " + e.message);
       return;
-    } finally {
-      $("j-save").disabled = false;
     }
     if (!res.ok) { formError("job-dialog", "j-result", "Job not saved: " + errorText(res)); return; }
     $("job-dialog").close();

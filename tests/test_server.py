@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from control_center.platform import TaskSpec
 from control_center.server import make_server
 from control_center.state import StateStore, machine_id
 from tests.fakes import FakePlatform, write_config
@@ -751,3 +752,26 @@ def test_script_options_rejects_bad_paths_and_survives_missing_files(env):
     assert client.call("POST", "/api/script-options",
                        {"path": str(tmp_path / "gone.py")},
                        header=False)[0] == 403
+
+
+def test_saving_touches_only_the_task_of_the_saved_job(env):
+    """A save answers after one call to Task Scheduler: the other tasks are
+    left to the full sync of serve, remind and sync-schedules."""
+    client, plat, _, tmp_path = env
+    plat.tasks["CC-stale"] = TaskSpec("CC-stale", "e", "a", "w", ())
+    jid = _add(client, tmp_path, schedule={
+        "kind": "days", "days": "business", "times": ["07:30"]})
+    assert set(plat.tasks) == {"CC-" + jid, "CC-stale"}
+    assert plat.deleted == []
+
+    status, _ = client.json("PUT", f"/api/jobs/{jid}/schedule",
+                            {"kind": "manual"})
+    assert status == 200
+    assert plat.deleted == ["CC-" + jid]
+    assert set(plat.tasks) == {"CC-stale"}
+
+    status, _ = client.json("PUT", f"/api/jobs/{jid}/schedule", WEEKLY_BODY)
+    assert status == 200 and set(plat.tasks) == {"CC-" + jid, "CC-stale"}
+    status, _ = client.json("DELETE", f"/api/ui-jobs/{jid}")
+    assert status == 200
+    assert set(plat.tasks) == {"CC-stale"}

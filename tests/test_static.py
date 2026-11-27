@@ -102,3 +102,12 @@ def test_page_has_script_sequences_and_argument_forms():
                    "function dragScript(", "function readArgs(",
                    "function writeArgs("]:
         assert marker in html
+
+
+def test_save_buttons_say_that_they_are_saving_and_errors_scroll_into_view():
+    html = PAGE.read_text(encoding="ascii")
+    assert html.count('setLabel(button, "Saving...")') == 1
+    assert "function busy(" in html
+    assert '<span class="lbl">Save job</span>' in html
+    assert '<span class="lbl">Save schedule</span>' in html
+    assert "scrollIntoView" in html

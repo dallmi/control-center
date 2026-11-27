@@ -589,7 +589,7 @@ kbd {
       <div id="s-result" class="result" hidden></div>
     </div>
     <div class="dlg-foot">
-      <button type="submit" id="s-save" class="ds-btn ds-btn-primary">Save schedule</button>
+      <button type="submit" id="s-save" class="ds-btn ds-btn-primary"><span class="lbl">Save schedule</span></button>
       <button type="button" class="ds-btn dlg-close">Cancel</button>
     </div>
   </form>
@@ -623,7 +623,7 @@ kbd {
       <div id="j-result" class="result" hidden></div>
     </div>
     <div class="dlg-foot">
-      <button type="submit" id="j-save" class="ds-btn ds-btn-primary">Save job</button>
+      <button type="submit" id="j-save" class="ds-btn ds-btn-primary"><span class="lbl">Save job</span></button>
       <button type="button" class="ds-btn dlg-close">Cancel</button>
     </div>
   </form>
@@ -2174,6 +2174,17 @@ kbd {
   function showResult(id, text) {
     $(id).textContent = text;
     $(id).hidden = !text;
+    // a long form scrolls: a message below the visible part would go unseen
+    if (text) { $(id).scrollIntoView({ block: "nearest" }); }
+  }
+
+  // Send a save: until the server has answered, the button waits and says so.
+  async function busy(button, send) {
+    var label = button.querySelector(".lbl").textContent;
+    button.disabled = true;
+    setLabel(button, "Saving...");
+    try { return await send(); }
+    finally { button.disabled = false; setLabel(button, label); }
   }
 
   function savedText(prefix, data) {
@@ -2206,14 +2217,15 @@ kbd {
     ev.preventDefault();
     var jobId = schedJob;
     if (!jobId) { return; }
-    var res;
-    $("s-save").disabled = true;
-    try { res = await api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", readPicker()); }
-    catch (e) {
+    var res, schedule = readPicker();
+    try {
+      res = await busy($("s-save"), function () {
+        return api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", schedule);
+      });
+    } catch (e) {
       formError("sched-dialog", "s-result", "Schedule not saved, could not reach the server: " + e.message);
       return;
     }
-    finally { $("s-save").disabled = false; }
     if (!res.ok) { formError("sched-dialog", "s-result", "Schedule not saved: " + errorText(res)); return; }
     $("sched-dialog").close();
     toast(savedText("Schedule saved: " + res.data.schedule + ".", res.data), savedKind(res.data));
@@ -2605,15 +2617,14 @@ kbd {
     var body = { name: $("j-name").value.trim(), scripts: scripts, pause_seconds: pause, schedule: readPicker() };
     var editing = state.editing;
     var res;
-    $("j-save").disabled = true;
     try {
-      res = editing ? await api("PUT", "/api/ui-jobs/" + enc(editing), body)
-                    : await api("POST", "/api/ui-jobs", body);
+      res = await busy($("j-save"), function () {
+        return editing ? api("PUT", "/api/ui-jobs/" + enc(editing), body)
+                       : api("POST", "/api/ui-jobs", body);
+      });
     } catch (e) {
       formError("job-dialog", "j-result", "Job not saved, could not reach the server: " + e.message);
       return;
-    } finally {
-      $("j-save").disabled = false;
     }
     if (!res.ok) { formError("job-dialog", "j-result", "Job not saved: " + errorText(res)); return; }
     $("job-dialog").close();

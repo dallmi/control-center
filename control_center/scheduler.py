@@ -86,3 +86,24 @@ def sync_schedules(cfg: Config, platform: Platform, python_exe: Path,
     if errors:
         raise RuntimeError("; ".join(dict.fromkeys(errors)))
     return SyncResult(registered, removed)
+
+
+def sync_job(cfg: Config, platform: Platform, python_exe: Path,
+             app_dir: Path, job_id: str) -> None:
+    """Bring the task of one job in line and leave every other task alone:
+    register it, or delete it when the job is gone or has no schedule.
+
+    This is what a save in the page needs. It is one call to Task
+    Scheduler where sync_schedules makes one per job, so the page gets its
+    answer without waiting for tasks that did not change. Raises
+    RuntimeError when Task Scheduler refuses."""
+    name = TASK_PREFIX + job_id
+    for spec in desired_tasks(cfg, python_exe, app_dir):
+        if spec.name == name:
+            platform.register_task(spec)
+            return
+    if cfg.ui_error:  # a broken jobs.ui.toml hides its jobs; their tasks must survive
+        return
+    for existing in platform.list_tasks(TASK_PREFIX):
+        if existing.lower() == name.lower():
+            platform.delete_task(existing)

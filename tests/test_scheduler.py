@@ -4,7 +4,7 @@ from pathlib import Path
 from control_center.config import Schedule, load_config
 from control_center.platform import TaskSpec, TaskTrigger
 from control_center.scheduler import (
-    REMIND_TASK, desired_tasks, sync_schedules, task_python,
+    REMIND_TASK, desired_tasks, sync_job, sync_schedules, task_python,
 )
 from tests.fakes import FakePlatform
 
@@ -103,3 +103,50 @@ def test_sync_deletes_nothing_while_ui_file_broken():
     res = sync_schedules(cfg, fake, PY, APP)
     assert res.removed == [] and fake.deleted == []
     assert "CC-page" in fake.tasks and "CC-cplan" in fake.tasks
+
+
+def test_sync_job_registers_only_the_task_of_that_job():
+    fake = FakePlatform()
+    fake.tasks["CC-old"] = TaskSpec("CC-old", "e", "a", "w", ())
+    listed = []
+    real = fake.list_tasks
+    fake.list_tasks = lambda prefix: listed.append(prefix) or real(prefix)
+    sync_job(_cfg(), fake, PY, APP, "cplan")
+    assert set(fake.tasks) == {"CC-cplan", "CC-old"}
+    assert fake.tasks["CC-cplan"].triggers[0].time == "07:30"
+    assert fake.deleted == []
+    assert listed == []  # one call to Task Scheduler, not one per job
+
+
+def test_sync_job_removes_the_task_of_a_job_without_schedule():
+    cfg = _cfg()
+    manual = next(j for j in cfg.jobs if j.schedule.kind == "manual")
+    for jid in (manual.id, "gone"):  # set to manual, and deleted
+        fake = FakePlatform()
+        for n in ("CC-" + jid, "CC-cplan", "Other"):
+            fake.tasks[n] = TaskSpec(n, "e", "a", "w", ())
+        sync_job(cfg, fake, PY, APP, jid)
+        assert fake.deleted == ["CC-" + jid]
+        assert set(fake.tasks) == {"CC-cplan", "Other"}
+
+
+def test_sync_job_deletes_nothing_when_there_is_no_task():
+    fake = FakePlatform()
+    fake.tasks["CC-cplan"] = TaskSpec("CC-cplan", "e", "a", "w", ())
+    sync_job(_cfg(), fake, PY, APP, "gone")
+    assert fake.deleted == [] and set(fake.tasks) == {"CC-cplan"}
+
+
+def test_sync_job_matches_the_task_name_case_insensitively():
+    fake = FakePlatform()
+    fake.tasks["cc-gone"] = TaskSpec("cc-gone", "e", "a", "w", ())
+    sync_job(_cfg(), fake, PY, APP, "gone")
+    assert fake.deleted == ["cc-gone"]
+
+
+def test_sync_job_deletes_nothing_while_ui_file_broken():
+    fake = FakePlatform()
+    fake.tasks["CC-page"] = TaskSpec("CC-page", "e", "a", "w", ())
+    cfg = replace(_cfg(), ui_error="jobs.ui.toml: invalid TOML")
+    sync_job(cfg, fake, PY, APP, "page")
+    assert fake.deleted == [] and "CC-page" in fake.tasks

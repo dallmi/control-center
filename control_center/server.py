@@ -18,7 +18,7 @@ from control_center.config import (
 )
 from control_center.periods import next_attempt
 from control_center.platform import Platform
-from control_center.scheduler import sync_schedules
+from control_center.scheduler import sync_job
 from control_center.state import StateStore, machine_id
 from control_center.status import (
     UPCOMING_DAYS, duration_stats, job_statuses, schedule_text,
@@ -362,16 +362,20 @@ class _Handler(BaseHTTPRequestHandler):
             def write(cfg: Config) -> None:
                 save_schedule(cfg.path, job_id, sched)
         out = self._write_and_sync(write, "jobs.ui.toml" if page
-                                   else "jobs.toml")
+                                   else "jobs.toml", job_id)
         out["schedule"] = schedule_text(sched)
         return out
 
     def _backup_dir(self) -> Path:
         return self.server.app_dir / "state" / "backup"
 
-    def _write_and_sync(self, write, what: str) -> dict:
-        """Run write(cfg) under the schedule lock, then bring the tasks in
-        line. Returns {"sync_error"?}; maps failures to HTTP errors."""
+    def _write_and_sync(self, write, what: str,
+                        job_id: str | None = None) -> dict:
+        """Run write(cfg) under the schedule lock, then bring the task of
+        the job it changed in line: job_id, or the id write() returns for
+        a new job. Only that task is touched, so the answer does not wait
+        for the others; serve, remind and sync-schedules sync them all.
+        Returns {"sync_error"?}; maps failures to HTTP errors."""
         srv = self.server
         with srv.schedule_lock:  # one rewrite of the job files at a time
             try:
@@ -394,8 +398,8 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _error(409, f"saved, but {what} is now invalid: {e}")
             out = {} if result is None else {"id": result}
             try:
-                sync_schedules(cfg, srv.platform, Path(sys.executable),
-                               srv.app_dir)
+                sync_job(cfg, srv.platform, Path(sys.executable),
+                         srv.app_dir, result if job_id is None else job_id)
             except RuntimeError as e:
                 out["sync_error"] = str(e)  # saved, but Task Scheduler failed
             return out
@@ -508,7 +512,7 @@ class _Handler(BaseHTTPRequestHandler):
         def write(cfg: Config):
             ui_jobs.delete_job(cfg, job_id, self._backup_dir())
 
-        out = self._write_and_sync(write, "jobs.ui.toml")
+        out = self._write_and_sync(write, "jobs.ui.toml", job_id)
         out["deleted"] = job_id
         return out
 
