@@ -37,6 +37,8 @@ class FakePlatform:
         self._name = name
         self.http_code = http_code  # what http_status answers; None = no answer
         self.http_calls: list[tuple[str, float]] = []
+        self.picked: str | None = None  # what pick_file answers
+        self.pick_dirs: list[str] = []
 
     def notify(self, title: str, body: str) -> None:
         self.notifications.append((title, body))
@@ -83,3 +85,7 @@ class FakePlatform:
     def spawn_detached(self, argv: list[str], cwd: Path) -> int:
         self.spawned.append((list(argv), Path(cwd)))
         return 40000 + len(self.spawned)
+
+    def pick_file(self, initial_dir: str) -> str | None:
+        self.pick_dirs.append(initial_dir)
+        return self.picked

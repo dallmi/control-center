@@ -56,7 +56,9 @@ def env(tmp_path):
     t.start()
     store = StateStore(tmp_path / "state", machine_id(plat.computer_name()),
                        plat.pid_alive)
-    yield Client(server.server_address[1]), plat, store, tmp_path
+    client = Client(server.server_address[1])
+    client.server = server
+    yield client, plat, store, tmp_path
     server.shutdown()
     server.server_close()
 
@@ -390,3 +392,214 @@ def test_jobs_listing_only_no_new_data(env):
     (job,) = data["jobs"]
     assert job["last"]["outcome"] == "no_new_data"
     assert job["last_check"] == "2026-11-30T09:00:00"
+
+
+# ------------------------------------------------------------ page jobs
+
+WEEKLY_BODY = {"kind": "weekdays", "weekdays": ["tue", "thu"],
+               "times": ["09:00"]}
+
+
+def _script(tmp_path, name="export.py"):
+    folder = tmp_path / "tools"
+    folder.mkdir(exist_ok=True)
+    p = folder / name
+    p.write_text("print('hi')\n", encoding="utf-8")
+    return str(p)
+
+
+def _ui_body(tmp_path, **over):
+    body = {"path": _script(tmp_path), "name": "Export", "args": "--quiet",
+            "schedule": {"kind": "days", "days": "business",
+                         "times": ["07:30"]}}
+    body.update(over)
+    return body
+
+
+def _add(client, tmp_path, **over):
+    status, data = client.json("POST", "/api/ui-jobs",
+                               _ui_body(tmp_path, **over))
+    assert status == 200, data
+    return data["id"]
+
+
+def test_pick_file_endpoint(env):
+    client, plat, _, _ = env
+    plat.picked = "D:\\Tools\\x.py"
+    assert client.json("POST", "/api/pick-file") == (
+        200, {"path": "D:\\Tools\\x.py"})
+    assert len(plat.pick_dirs) == 1
+    plat.picked = None
+    assert client.json("POST", "/api/pick-file") == (200, {"cancelled": True})
+
+
+def test_pick_file_second_call_409(env):
+    client, plat, _, _ = env
+    srv = client.server
+    assert srv.pick_lock.acquire(blocking=False)
+    try:
+        status, data = client.json("POST", "/api/pick-file")
+    finally:
+        srv.pick_lock.release()
+    assert status == 409 and "error" in data
+    assert plat.pick_dirs == []
+
+
+def test_ui_job_add_edit_delete(env):
+    client, plat, _, tmp_path = env
+    jid = _add(client, tmp_path, schedule={
+        "kind": "days", "days": "business", "times": ["07:30"]})
+    assert jid == "export"
+    _, _, raw = client.call("GET", "/api/jobs")
+    job = next(j for j in json.loads(raw)["jobs"] if j["job_id"] == jid)
+    assert job["source"] == "jobs.ui.toml"
+    assert job["script"] == _script(tmp_path)
+    assert job["args"] == "--quiet"
+    alpha = next(j for j in json.loads(raw)["jobs"]
+                 if j["job_id"] == "alpha")
+    assert alpha["script"] == "" and alpha["args"] == ""
+    assert "CC-export" in plat.tasks
+    assert (tmp_path / "jobs.ui.toml").exists()
+
+    status, data = client.json("PUT", f"/api/ui-jobs/{jid}", _ui_body(
+        tmp_path, name="Renamed", args="", schedule=WEEKLY_BODY))
+    assert (status, data) == (200, {"id": jid})
+    _, _, raw = client.call("GET", "/api/jobs")
+    job = next(j for j in json.loads(raw)["jobs"] if j["job_id"] == jid)
+    assert job["name"] == "Renamed" and job["args"] == ""
+    assert job["schedule_raw"]["kind"] == "weekdays"
+    assert plat.tasks["CC-export"].triggers[0].kind == "weekly"
+
+    status, data = client.json("DELETE", f"/api/ui-jobs/{jid}")
+    assert (status, data) == (200, {"deleted": jid})
+    assert "CC-export" not in plat.tasks
+    _, _, raw = client.call("GET", "/api/jobs")
+    assert [j["job_id"] for j in json.loads(raw)["jobs"]] == ["alpha"]
+    assert list((tmp_path / "state" / "backup").glob("jobs.ui-*.toml"))
+
+
+def test_ui_job_add_invalid_400(env):
+    client, plat, _, tmp_path = env
+    status, data = client.json("POST", "/api/ui-jobs", _ui_body(
+        tmp_path, path=str(tmp_path / "missing.py")))
+    assert status == 400 and "not found" in data["error"]
+    status, data = client.json("POST", "/api/ui-jobs", _ui_body(
+        tmp_path, schedule={"kind": "days", "days": "business",
+                            "times": ["7:30"]}))
+    assert status == 400 and "times" in data["error"]
+    status, data = client.json("POST", "/api/ui-jobs", {"name": "x"})
+    assert status == 400
+    status, data = client.json("POST", "/api/ui-jobs", _ui_body(
+        tmp_path, name=5))
+    assert status == 400
+    assert not (tmp_path / "jobs.ui.toml").exists()
+
+
+def test_ui_job_unknown_id_404(env):
+    client, _, _, tmp_path = env
+    assert client.json("PUT", "/api/ui-jobs/nope",
+                       _ui_body(tmp_path))[0] == 404
+    assert client.json("DELETE", "/api/ui-jobs/nope")[0] == 404
+
+
+def test_ui_job_put_on_jobs_toml_job_409(env):
+    client, _, _, tmp_path = env
+    before = (tmp_path / "jobs.toml").read_text()
+    status, data = client.json("PUT", "/api/ui-jobs/alpha",
+                               _ui_body(tmp_path))
+    assert status == 409 and "jobs.toml" in data["error"]
+    status, data = client.json("DELETE", "/api/ui-jobs/alpha")
+    assert status == 409 and "jobs.toml" in data["error"]
+    assert (tmp_path / "jobs.toml").read_text() == before
+    assert not (tmp_path / "jobs.ui.toml").exists()
+
+
+def test_schedule_put_weekdays_on_page_job(env):
+    client, plat, _, tmp_path = env
+    jid = _add(client, tmp_path, schedule={
+        "kind": "day", "n": 5, "times": ["18:00"]})
+    ui = tmp_path / "jobs.ui.toml"
+    assert "period   = 'month'" in ui.read_text()
+    status, data = client.json("PUT", f"/api/jobs/{jid}/schedule",
+                               WEEKLY_BODY)
+    assert status == 200 and "schedule" in data
+    assert "period   = 'day'" in ui.read_text()
+    assert "weekdays" in ui.read_text()
+    assert "schedule = { weekdays" not in (tmp_path / "jobs.toml").read_text()
+    assert plat.tasks["CC-export"].triggers[0].kind == "weekly"
+    status, _ = client.json("PUT", f"/api/jobs/{jid}/schedule", {
+        "kind": "business_day", "n": 3, "times": ["08:00"]})
+    assert status == 200
+    assert "period   = 'month'" in ui.read_text()
+
+
+def test_schedule_put_weekdays_on_jobs_toml_job(env):
+    client, plat, _, tmp_path = env
+    status, _ = client.json("PUT", "/api/jobs/alpha/schedule", WEEKLY_BODY)
+    assert status == 200
+    assert "weekdays" in (tmp_path / "jobs.toml").read_text()
+
+
+def test_ui_job_writes_refused_while_ui_error(env):
+    client, plat, _, tmp_path = env
+    jid = _add(client, tmp_path)
+    ui = tmp_path / "jobs.ui.toml"
+    ui.write_text("[[job]]\nid = ", encoding="utf-8")
+    broken = ui.read_text()
+    calls = [
+        ("POST", "/api/ui-jobs", _ui_body(tmp_path)),
+        ("PUT", f"/api/ui-jobs/{jid}", _ui_body(tmp_path)),
+        ("PUT", "/api/ui-jobs/alpha", _ui_body(tmp_path)),
+        ("DELETE", f"/api/ui-jobs/{jid}", None),
+        ("PUT", f"/api/jobs/{jid}/schedule", WEEKLY_BODY),
+    ]
+    for method, path, body in calls:
+        status, data = client.json(method, path, body)
+        assert status == 409, (method, path, data)
+        assert "jobs.ui.toml" in data["error"]
+    assert ui.read_text() == broken
+    assert "CC-export" in plat.tasks  # the broken file hides, not deletes
+
+
+def test_hand_edited_job_in_ui_file_409(env):
+    client, _, _, tmp_path = env
+    (tmp_path / "jobs.ui.toml").write_text(
+        "[[job]]\nid = 'hand'\nname = 'Hand'\ncwd = '{projects}'\n"
+        "period = 'day'\nschedule = 'manual'\n"
+        "steps = [{ name = 'Go', cmd = 'echo hi' }]\n", encoding="utf-8")
+    status, data = client.json("DELETE", "/api/ui-jobs/hand")
+    assert status == 409 and "not a page job" in data["error"]
+    _, _, raw = client.call("GET", "/api/jobs")
+    hand = next(j for j in json.loads(raw)["jobs"] if j["job_id"] == "hand")
+    assert hand["script"] == "" and hand["args"] == ""
+
+
+def test_ui_job_write_oserror_is_readable_500(env, monkeypatch):
+    client, _, _, tmp_path = env
+    from control_center import ui_jobs
+
+    def boom(*a, **k):
+        raise PermissionError("backup folder is read-only")
+
+    jid = _add(client, tmp_path)
+    monkeypatch.setattr(ui_jobs, "_backup", boom)
+    status, data = client.json("DELETE", f"/api/ui-jobs/{jid}")
+    assert status == 500
+    assert data["error"].startswith("could not write jobs.ui.toml: ")
+    assert "read-only" in data["error"]
+
+
+def test_delete_requires_csrf_header(env):
+    client, plat, _, tmp_path = env
+    jid = _add(client, tmp_path)
+    status, _, _ = client.call("DELETE", f"/api/ui-jobs/{jid}", header=False)
+    assert status == 403
+    assert "CC-export" in plat.tasks
+
+
+def test_delete_bad_host_rejected(env):
+    client, _, _, tmp_path = env
+    jid = _add(client, tmp_path)
+    status, _, _ = client.call("DELETE", f"/api/ui-jobs/{jid}",
+                               host="evil.example:80")
+    assert status == 403

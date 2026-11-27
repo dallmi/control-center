@@ -1,6 +1,7 @@
 """Operating-system services the Control Center needs, behind one interface."""
 from __future__ import annotations
 
+import base64
 import csv
 import json
 import os
@@ -54,6 +55,8 @@ class Platform(Protocol):
     def spawn_detached(self, argv: list[str], cwd: Path) -> int: ...
 
     def http_status(self, url: str, timeout: float) -> int | None: ...
+
+    def pick_file(self, initial_dir: str) -> str | None: ...
 
 
 # ------------------------------------------------------------ script builders
@@ -224,6 +227,57 @@ def http_status_script(url: str, timeout: float) -> str:
     ]) + "\n"
 
 
+def pick_file_script(initial_dir: str) -> str:
+    """PowerShell that shows a Python-file open dialog in front of every
+    window and prints `PICKED:` plus the Base64 of the UTF-8 path (the
+    script itself stays ASCII; a cancelled dialog prints nothing)."""
+    return "\n".join([
+        "$ErrorActionPreference = 'Stop'",
+        "Add-Type -AssemblyName System.Windows.Forms",
+        "Add-Type -AssemblyName System.Drawing",
+        f"$dir = {ps_quote(initial_dir)}",
+        "# A hidden TopMost owner brings the dialog in front of the browser.",
+        "$owner = New-Object System.Windows.Forms.Form",
+        "$owner.TopMost = $true",
+        "$owner.ShowInTaskbar = $false",
+        "$owner.StartPosition = 'Manual'",
+        "$owner.Location = New-Object System.Drawing.Point(-32000, -32000)",
+        "$owner.Size = New-Object System.Drawing.Size(1, 1)",
+        "$owner.Show()",
+        "$owner.Activate()",
+        "try {",
+        "    $dlg = New-Object System.Windows.Forms.OpenFileDialog",
+        "    $dlg.Filter = 'Python files (*.py)|*.py'",
+        "    $dlg.Title = 'Choose a Python script'",
+        "    if ($dir -and (Test-Path -LiteralPath $dir -PathType Container))"
+        " { $dlg.InitialDirectory = $dir }",
+        "    if ($dlg.ShowDialog($owner) -eq "
+        "[System.Windows.Forms.DialogResult]::OK) {",
+        "        $bytes = [System.Text.Encoding]::UTF8.GetBytes("
+        "$dlg.FileName)",
+        "        Write-Output ('PICKED:' + "
+        "[System.Convert]::ToBase64String($bytes))",
+        "    }",
+        "} finally {",
+        "    $owner.Dispose()",
+        "}",
+    ]) + "\n"
+
+
+_PICKED_RE = re.compile(r"^PICKED:([A-Za-z0-9+/=]+)\s*$", re.MULTILINE)
+
+
+def parse_pick_output(stdout: str | None) -> str | None:
+    """The path printed by pick_file_script, else None."""
+    m = _PICKED_RE.search(stdout or "")
+    if m is None:
+        return None
+    try:
+        return base64.b64decode(m.group(1), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
 _STATUS_RE = re.compile(r"^STATUS ([0-9]{3})\s*$", re.MULTILINE)
 
 
@@ -314,7 +368,8 @@ class WindowsPlatform:
             errors="replace", timeout=timeout,
             creationflags=self._flags("CREATE_NO_WINDOW"))
 
-    def _run_ps(self, script: str) -> subprocess.CompletedProcess:
+    def _run_ps(self, script: str, timeout: float = 60
+                ) -> subprocess.CompletedProcess:
         """Run a script from a temp .ps1 file (no stdin console mode)."""
         path = self._script_dir() / f"cc-{uuid.uuid4().hex}.ps1"
         try:
@@ -322,7 +377,7 @@ class WindowsPlatform:
             return self._run(
                 ["powershell", "-NoProfile", "-NonInteractive",
                  "-ExecutionPolicy", "Bypass", "-File", str(path)],
-                timeout=60)
+                timeout=timeout)
         finally:
             try:
                 path.unlink()
@@ -345,6 +400,15 @@ class WindowsPlatform:
         except Exception:  # timeout, PowerShell missing: no answer
             return None
         return parse_http_status(r.stdout)
+
+    def pick_file(self, initial_dir: str) -> str | None:
+        """Show the file dialog on the user's screen; None when cancelled,
+        timed out or failed."""
+        try:
+            r = self._run_ps(pick_file_script(initial_dir), timeout=600)
+        except Exception:  # timeout, PowerShell missing: no choice made
+            return None
+        return parse_pick_output(r.stdout)
 
     def notify(self, title: str, body: str) -> None:
         try:
@@ -492,6 +556,9 @@ class PosixPlatform:
     def http_status(self, url: str, timeout: float) -> int | None:
         from control_center.checks import default_http_get
         return default_http_get(url, timeout)
+
+    def pick_file(self, initial_dir: str) -> str | None:
+        return os.environ.get("CONTROL_CENTER_PICK")
 
     def create_startup_shortcut(self, name: str, target: str, arguments: str,
                                 workdir: str) -> None:

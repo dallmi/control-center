@@ -1,5 +1,7 @@
+import ntpath
 import os
 import tomllib
+import types
 
 import pytest
 
@@ -7,7 +9,7 @@ from control_center.config import (
     UI_JOBS_FILE, ConfigError, Schedule, load_config,
 )
 from control_center.ui_jobs import (
-    PageJob, add_job, delete_job, make_id, page_job, render, update_job,
+    PageJob, UiFileConflict, add_job, delete_job, make_id, page_job, render, update_job,
     update_schedule, validate,
 )
 from tests.fakes import write_config
@@ -326,3 +328,53 @@ def test_page_job_rejects_foreign_command(tmp_path):
     path, ui, backup = _setup(tmp_path, MAIN_JOB)
     with pytest.raises(ConfigError, match="job 'a'"):
         page_job(load_config(path).job("a"))
+
+
+@pytest.mark.parametrize("bad", ["a\x01b", "a\x1fb", "a\x7fb", "a\x00b"])
+def test_validate_rejects_control_characters(tmp_path, bad):
+    script = _script(tmp_path, "x.py")
+    with pytest.raises(ConfigError, match="control character"):
+        validate(script, bad, "")
+    with pytest.raises(ConfigError, match="control character"):
+        validate(script, "Name", bad)
+
+
+def test_validate_allows_tab(tmp_path):
+    validate(_script(tmp_path, "x.py"), "A\tB", "--a\tb")
+
+
+@pytest.mark.parametrize("path, projects, expected", [
+    # drive letter and folder case differ
+    ("d:\\projects\\Rep\\x.py", "D:\\Projects",
+     "{projects}\\Rep\\x.py"),
+    # trailing separator in the setting: it is part of the expansion
+    ("D:\\Projects\\Rep\\x.py", "D:\\Projects\\",
+     "{projects}Rep\\x.py"),
+    ("D:\\Projects", "D:\\Projects\\", "{projects}"),
+    # a sibling folder sharing the prefix is outside
+    ("D:\\Projects2\\x.py", "D:\\Projects", "D:\\Projects2\\x.py"),
+    # UNC path in different case
+    ("\\\\SRV\\share\\proj\\a\\x.py", "\\\\srv\\Share\\Proj",
+     "{projects}\\a\\x.py"),
+    # another drive stays absolute
+    ("E:\\Projects\\x.py", "D:\\Projects", "E:\\Projects\\x.py"),
+])
+def test_projects_placeholder_windows_rules(monkeypatch, path, projects,
+                                            expected):
+    from control_center import ui_jobs
+    monkeypatch.setattr(ui_jobs, "os",
+                        types.SimpleNamespace(path=ntpath, sep="\\"))
+    assert ui_jobs._with_placeholder(path, projects) == expected
+
+
+def test_conflicts_are_ui_file_conflicts(tmp_path):
+    path, ui, backup = _setup(tmp_path, MAIN_JOB)
+    cfg = load_config(path)
+    with pytest.raises(UiFileConflict):
+        delete_job(cfg, "a", backup)
+    with pytest.raises(UiFileConflict):
+        page_job(cfg.job("a"))
+    ui.write_text("[[job]]\nid = ", encoding="utf-8")
+    with pytest.raises(UiFileConflict):
+        add_job(load_config(path), _script(tmp_path / "t", "x.py"), "X", "",
+                MANUAL, backup)

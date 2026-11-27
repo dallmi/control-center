@@ -5,6 +5,7 @@ from pathlib import Path
 from control_center.platform import (
     PosixPlatform, TaskSpec, WindowsPlatform, parse_task_names, ps_quote, TaskTrigger, current_platform, register_script,
     shortcut_script, toast_script, http_status_script, parse_http_status,
+    pick_file_script, parse_pick_output,
 )
 
 
@@ -300,3 +301,58 @@ def test_current_platform_passes_state_root(tmp_path, monkeypatch):
     p = plat_mod.current_platform(tmp_path)
     monkeypatch.undo()
     assert isinstance(p, WindowsPlatform) and p.state_root is tmp_path
+
+
+def test_pick_file_script_is_ascii_and_safe():
+    s = pick_file_script("D:\\Tools\\\u00dcbersicht")
+    s.encode("ascii")
+    assert "OpenFileDialog" in s and "TopMost" in s
+    assert "ToBase64String" in s
+    assert "Python files (*.py)|*.py" in s
+
+
+def test_parse_pick_output():
+    import base64
+    p = "D:\\Tools\\\u00dcbersicht\\x.py"
+    out = "noise\nPICKED:" + base64.b64encode(p.encode("utf-8")).decode() \
+        + "\n"
+    assert parse_pick_output(out) == p
+    assert parse_pick_output("") is None
+    assert parse_pick_output(None) is None
+    assert parse_pick_output("PICKED:!!notbase64!!") is None
+
+
+def test_windows_pick_file_runs_with_long_timeout(monkeypatch):
+    import base64
+    seen = {}
+
+    def fake_run(argv, **kw):
+        seen["timeout"] = kw["timeout"]
+        out = "PICKED:" + base64.b64encode(b"D:\\a\\b.py").decode() + "\n"
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert WindowsPlatform().pick_file("D:\\a") == "D:\\a\\b.py"
+    assert seen["timeout"] == 600
+
+
+def test_windows_pick_file_timeout_returns_none(monkeypatch):
+    def boom(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 600)
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert WindowsPlatform().pick_file("D:\\a") is None
+
+
+def test_windows_pick_file_cancel_returns_none(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw:
+                        subprocess.CompletedProcess(argv, 0, "", ""))
+    assert WindowsPlatform().pick_file("D:\\a") is None
+
+
+def test_posix_pick_file_reads_environment(tmp_path, monkeypatch):
+    plat = PosixPlatform(tmp_path)
+    monkeypatch.delenv("CONTROL_CENTER_PICK", raising=False)
+    assert plat.pick_file(str(tmp_path)) is None
+    monkeypatch.setenv("CONTROL_CENTER_PICK", "/x/y.py")
+    assert plat.pick_file(str(tmp_path)) == "/x/y.py"

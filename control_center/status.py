@@ -5,12 +5,15 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from control_center.checks import CheckResult, cached_hasher, evaluate_pre
-from control_center.config import Config, Job, Schedule
+from control_center.config import (
+    UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
+)
 from control_center.periods import (
     attempts_on, is_attempt_day, next_attempt, nth_business_day, period_start,
 )
 from control_center.platform import Platform
 from control_center.state import RunRecord, StateStore
+from control_center.ui_jobs import page_job
 
 
 @dataclass
@@ -146,6 +149,8 @@ class JobStatus:
     # Start of the newest no_new_data attempt, shown under `last` when newer.
     last_check: datetime | None = None
     source: str = "jobs.toml"
+    script: str = ""  # page jobs: the script path and its arguments
+    args: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -170,6 +175,8 @@ class JobStatus:
             "last_check": (self.last_check.isoformat(timespec="seconds")
                            if self.last_check else None),
             "source": self.source,
+            "script": self.script,
+            "args": self.args,
         }
 
 
@@ -204,6 +211,18 @@ def _last(runs: list[RunRecord]) -> RunRecord | None:
                 finished[0] if finished else None)
 
 
+def _page_fields(job: Job) -> dict:
+    """script/args of a page job; empty for every other job (a hand-edited
+    job in jobs.ui.toml is not in page form and shows no script)."""
+    if job.source != UI_JOBS_FILE:
+        return {}
+    try:
+        pj = page_job(job)
+    except ConfigError:
+        return {}
+    return {"script": pj.script, "args": pj.args}
+
+
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
                  now: datetime) -> list[JobStatus]:
     out = []
@@ -226,6 +245,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             last_check=next((r.started for r in runs
                              if r.outcome == "no_new_data"), None),
             source=job.source,
+            **_page_fields(job),
         ))
     cache.flush()
     return out

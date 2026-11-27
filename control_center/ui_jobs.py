@@ -33,6 +33,12 @@ HEADER = ("# jobs.ui.toml - written by the Control Center page; hand-added "
           "comments are not kept.\n")
 
 
+class UiFileConflict(ConfigError):
+    """The request cannot be applied to jobs.ui.toml as it stands (broken
+    file, job owned by jobs.toml, hand-edited job); the caller maps it to
+    409."""
+
+
 @dataclass(frozen=True)
 class PageJob:
     id: str
@@ -46,7 +52,7 @@ def page_job(job: Job) -> PageJob:
     """Split the one step of a page job back into script and arguments."""
     m = CMD_RE.fullmatch(job.steps[0].cmd) if len(job.steps) == 1 else None
     if m is None:
-        raise ConfigError(
+        raise UiFileConflict(
             f"job '{job.id}': not a page job (needs one step "
             "'python \"<script>\" [arguments]')")
     return PageJob(job.id, job.name, m.group("script"), m.group("args") or "",
@@ -78,6 +84,10 @@ def validate(script: str, name: str, args: str) -> None:
         raise ConfigError(f"script not found: {script}")
     if not name.strip():
         raise ConfigError("name must not be empty")
+    for label, text in (("name", name), ("arguments", args)):
+        if any((ord(c) < 0x20 and c not in "\t\r\n") or ord(c) == 0x7F
+               for c in text):
+            raise ConfigError(f"{label} must not contain control characters")
     if "\n" in name or "\r" in name:
         raise ConfigError("name must be a single line")
     if "\n" in args or "\r" in args:
@@ -155,7 +165,7 @@ def render(jobs: list[PageJob], projects: str) -> str:
 
 def _page_jobs(cfg: Config) -> list[PageJob]:
     if cfg.ui_error:
-        raise ConfigError(f"fix jobs.ui.toml first: {cfg.ui_error}")
+        raise UiFileConflict(f"fix jobs.ui.toml first: {cfg.ui_error}")
     return [page_job(j) for j in cfg.jobs if j.source == UI_JOBS_FILE]
 
 
@@ -164,7 +174,7 @@ def _index(cfg: Config, jobs: list[PageJob], job_id: str) -> int:
         if j.id == job_id:
             return i
     if any(j.id == job_id for j in cfg.jobs):
-        raise ConfigError(f"job '{job_id}' is defined in jobs.toml")
+        raise UiFileConflict(f"job '{job_id}' is defined in jobs.toml")
     raise KeyError(job_id)
 
 

@@ -11,8 +11,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from control_center import ui_jobs
 from control_center.config import (
-    Config, ConfigError, Schedule, load_config, parse_schedule, save_schedule,
+    UI_JOBS_FILE, Config, ConfigError, Schedule, load_config, parse_schedule,
+    save_schedule,
 )
 from control_center.platform import Platform
 from control_center.scheduler import sync_schedules
@@ -130,7 +132,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._drain_body()
             if not self._host_ok():
                 raise _error(403, "bad Host header")
-            if method in ("POST", "PUT") \
+            if method in ("POST", "PUT", "DELETE") \
                     and self.headers.get(CSRF_HEADER) != "1":
                 raise _error(403, f"missing {CSRF_HEADER} header")
             split = urlsplit(self.path)
@@ -161,6 +163,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         self._dispatch("PUT")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
 
     def _body_json(self) -> dict:
         if not 0 <= self._body_len <= MAX_BODY:
@@ -223,10 +228,19 @@ class _Handler(BaseHTTPRequestHandler):
             if len(segs) == 5 and segs[:2] == ["api", "runs"] \
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
+            if segs == ["api", "pick-file"]:
+                return self._pick_file()
+            if segs == ["api", "ui-jobs"]:
+                return self._ui_job_write(None)
         elif method == "PUT":
+            if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
+                return self._ui_job_write(segs[2])
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "schedule":
                 return self._put_schedule(segs[2])
+        elif method == "DELETE":
+            if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
+                return self._ui_job_delete(segs[2])
         raise _error(404, "not found")
 
     def _jobs(self) -> dict:
@@ -305,41 +319,145 @@ class _Handler(BaseHTTPRequestHandler):
         raise _Reply(202, {"cancel_requested": True})
 
     def _put_schedule(self, job_id: str) -> dict:
-        srv = self.server
         cfg = self._require_job(job_id)
-        body = self._body_json()
-        kind = body.get("kind")
-        if kind == "manual":
-            sched = Schedule("manual")
+        sched = _schedule_from_body(self._body_json())
+        page = cfg.job(job_id).source == UI_JOBS_FILE
+        if page:
+            def write(cfg: Config) -> None:
+                ui_jobs.update_schedule(cfg, job_id, sched, self._backup_dir())
         else:
-            if kind == "days":
-                table = {"days": body.get("days")}
-            elif kind in ("business_day", "day"):
-                table = {kind: body.get("n")}
-            else:
-                raise _error(400, "kind must be manual, days, business_day "
-                                  "or day")
-            table["times"] = body.get("times")
-            try:
-                sched = parse_schedule(table, "schedule")
-            except ConfigError as e:
-                raise _error(400, str(e))
-        with srv.schedule_lock:  # one rewrite of jobs.toml at a time
-            try:
+            def write(cfg: Config) -> None:
                 save_schedule(cfg.path, job_id, sched)
-            except ConfigError as e:
-                raise _error(400, str(e))
+        out = self._write_and_sync(write, "jobs.ui.toml" if page
+                                   else "jobs.toml")
+        out["schedule"] = schedule_text(sched)
+        return out
+
+    def _backup_dir(self) -> Path:
+        return self.server.app_dir / "state" / "backup"
+
+    def _write_and_sync(self, write, what: str) -> dict:
+        """Run write(cfg) under the schedule lock, then bring the tasks in
+        line. Returns {"sync_error"?}; maps failures to HTTP errors."""
+        srv = self.server
+        with srv.schedule_lock:  # one rewrite of the job files at a time
             try:
                 cfg = self._config()
             except ConfigError as e:
-                raise _error(409, f"saved, but jobs.toml is now invalid: {e}")
-            out = {"schedule": schedule_text(sched)}
+                raise _error(409, f"configuration error: {e}")
+            try:
+                result = write(cfg)
+            except ui_jobs.UiFileConflict as e:
+                raise _error(409, str(e))
+            except ConfigError as e:
+                raise _error(400, str(e))
+            except KeyError:
+                raise _error(404, "unknown job")
+            except OSError as e:
+                raise _error(500, f"could not write {what}: {e}")
+            try:
+                cfg = self._config()
+            except ConfigError as e:
+                raise _error(409, f"saved, but {what} is now invalid: {e}")
+            out = {} if result is None else {"id": result}
             try:
                 sync_schedules(cfg, srv.platform, Path(sys.executable),
                                srv.app_dir)
             except RuntimeError as e:
                 out["sync_error"] = str(e)  # saved, but Task Scheduler failed
             return out
+
+    def _pick_file(self) -> dict:
+        srv = self.server
+        if not srv.pick_lock.acquire(blocking=False):
+            raise _error(409, "a file dialog is already open")
+        try:
+            try:
+                start = self._config().settings.projects
+            except ConfigError:
+                start = ""
+            path = srv.platform.pick_file(start)
+        finally:
+            srv.pick_lock.release()
+        return {"path": path} if path else {"cancelled": True}
+
+    def _ui_target(self, job_id: str) -> None:
+        """409 unless job_id can be changed through jobs.ui.toml; 404 when
+        no such job exists."""
+        try:
+            cfg = self._config()
+        except ConfigError as e:
+            raise _error(409, f"configuration error: {e}")
+        if cfg.ui_error:
+            raise _error(409, f"fix jobs.ui.toml first: {cfg.ui_error}")
+        try:
+            job = cfg.job(job_id)
+        except ConfigError:
+            raise _error(404, f"unknown job '{job_id}'")
+        if job.source != UI_JOBS_FILE:
+            raise _error(409, f"job '{job_id}' is defined in jobs.toml")
+
+    def _ui_job_write(self, job_id: str | None) -> dict:
+        """POST (job_id None) adds a page job, PUT replaces one."""
+        body = self._body_json()
+        if job_id is not None:
+            self._ui_target(job_id)
+        fields = {}
+        for key in ("path", "name"):
+            if not isinstance(body.get(key), str):
+                raise _error(400, f"{key} must be text")
+            fields[key] = body[key]
+        args = body.get("args", "")
+        if not isinstance(args, str):
+            raise _error(400, "args must be text")
+        sched_body = body.get("schedule")
+        if not isinstance(sched_body, dict):
+            raise _error(400, "schedule must be an object")
+        sched = _schedule_from_body(sched_body)
+
+        def write(cfg: Config):
+            if cfg.ui_error:
+                raise ui_jobs.UiFileConflict(
+                    f"fix jobs.ui.toml first: {cfg.ui_error}")
+            if job_id is None:
+                return ui_jobs.add_job(cfg, fields["path"], fields["name"],
+                                       args, sched, self._backup_dir())
+            ui_jobs.update_job(cfg, job_id, fields["path"], fields["name"],
+                               args, sched, self._backup_dir())
+            return job_id
+
+        return self._write_and_sync(write, "jobs.ui.toml")
+
+    def _ui_job_delete(self, job_id: str) -> dict:
+        self._ui_target(job_id)
+
+        def write(cfg: Config):
+            ui_jobs.delete_job(cfg, job_id, self._backup_dir())
+
+        out = self._write_and_sync(write, "jobs.ui.toml")
+        out["deleted"] = job_id
+        return out
+
+
+def _schedule_from_body(body: dict) -> Schedule:
+    """The Schedule a schedule request body describes; 400 when invalid."""
+    kind = body.get("kind")
+    if kind == "manual":
+        return Schedule("manual")
+    if kind == "days":
+        table = {"days": body.get("days")}
+    elif kind == "weekdays":
+        table = {"weekdays": body.get("weekdays")}
+    elif kind in ("business_day", "day"):
+        table = {kind: body.get("n")}
+    else:
+        raise _error(400, "kind must be manual, days, weekdays, "
+                          "business_day or day")
+    table["times"] = body.get("times")
+    try:
+        return parse_schedule(table, "schedule")
+    except ConfigError as e:
+        raise _error(400, str(e))
 
 
 class ControlCenterServer(ThreadingHTTPServer):
@@ -354,6 +472,7 @@ class ControlCenterServer(ThreadingHTTPServer):
         self.store = store
         self.now = now
         self.schedule_lock = threading.Lock()
+        self.pick_lock = threading.Lock()  # one file dialog at a time
 
 
 def make_server(app_dir: Path, platform: Platform, port: int | None = None,

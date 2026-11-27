@@ -1260,6 +1260,7 @@ def next_attempt(schedule: Schedule, after: datetime, holidays: frozenset[date])
 FILES['control_center/platform.py'] = r'''"""Operating-system services the Control Center needs, behind one interface."""
 from __future__ import annotations
 
+import base64
 import csv
 import json
 import os
@@ -1313,6 +1314,8 @@ class Platform(Protocol):
     def spawn_detached(self, argv: list[str], cwd: Path) -> int: ...
 
     def http_status(self, url: str, timeout: float) -> int | None: ...
+
+    def pick_file(self, initial_dir: str) -> str | None: ...
 
 
 # ------------------------------------------------------------ script builders
@@ -1483,6 +1486,57 @@ def http_status_script(url: str, timeout: float) -> str:
     ]) + "\n"
 
 
+def pick_file_script(initial_dir: str) -> str:
+    """PowerShell that shows a Python-file open dialog in front of every
+    window and prints `PICKED:` plus the Base64 of the UTF-8 path (the
+    script itself stays ASCII; a cancelled dialog prints nothing)."""
+    return "\n".join([
+        "$ErrorActionPreference = 'Stop'",
+        "Add-Type -AssemblyName System.Windows.Forms",
+        "Add-Type -AssemblyName System.Drawing",
+        f"$dir = {ps_quote(initial_dir)}",
+        "# A hidden TopMost owner brings the dialog in front of the browser.",
+        "$owner = New-Object System.Windows.Forms.Form",
+        "$owner.TopMost = $true",
+        "$owner.ShowInTaskbar = $false",
+        "$owner.StartPosition = 'Manual'",
+        "$owner.Location = New-Object System.Drawing.Point(-32000, -32000)",
+        "$owner.Size = New-Object System.Drawing.Size(1, 1)",
+        "$owner.Show()",
+        "$owner.Activate()",
+        "try {",
+        "    $dlg = New-Object System.Windows.Forms.OpenFileDialog",
+        "    $dlg.Filter = 'Python files (*.py)|*.py'",
+        "    $dlg.Title = 'Choose a Python script'",
+        "    if ($dir -and (Test-Path -LiteralPath $dir -PathType Container))"
+        " { $dlg.InitialDirectory = $dir }",
+        "    if ($dlg.ShowDialog($owner) -eq "
+        "[System.Windows.Forms.DialogResult]::OK) {",
+        "        $bytes = [System.Text.Encoding]::UTF8.GetBytes("
+        "$dlg.FileName)",
+        "        Write-Output ('PICKED:' + "
+        "[System.Convert]::ToBase64String($bytes))",
+        "    }",
+        "} finally {",
+        "    $owner.Dispose()",
+        "}",
+    ]) + "\n"
+
+
+_PICKED_RE = re.compile(r"^PICKED:([A-Za-z0-9+/=]+)\s*$", re.MULTILINE)
+
+
+def parse_pick_output(stdout: str | None) -> str | None:
+    """The path printed by pick_file_script, else None."""
+    m = _PICKED_RE.search(stdout or "")
+    if m is None:
+        return None
+    try:
+        return base64.b64decode(m.group(1), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
 _STATUS_RE = re.compile(r"^STATUS ([0-9]{3})\s*$", re.MULTILINE)
 
 
@@ -1573,7 +1627,8 @@ class WindowsPlatform:
             errors="replace", timeout=timeout,
             creationflags=self._flags("CREATE_NO_WINDOW"))
 
-    def _run_ps(self, script: str) -> subprocess.CompletedProcess:
+    def _run_ps(self, script: str, timeout: float = 60
+                ) -> subprocess.CompletedProcess:
         """Run a script from a temp .ps1 file (no stdin console mode)."""
         path = self._script_dir() / f"cc-{uuid.uuid4().hex}.ps1"
         try:
@@ -1581,7 +1636,7 @@ class WindowsPlatform:
             return self._run(
                 ["powershell", "-NoProfile", "-NonInteractive",
                  "-ExecutionPolicy", "Bypass", "-File", str(path)],
-                timeout=60)
+                timeout=timeout)
         finally:
             try:
                 path.unlink()
@@ -1604,6 +1659,15 @@ class WindowsPlatform:
         except Exception:  # timeout, PowerShell missing: no answer
             return None
         return parse_http_status(r.stdout)
+
+    def pick_file(self, initial_dir: str) -> str | None:
+        """Show the file dialog on the user's screen; None when cancelled,
+        timed out or failed."""
+        try:
+            r = self._run_ps(pick_file_script(initial_dir), timeout=600)
+        except Exception:  # timeout, PowerShell missing: no choice made
+            return None
+        return parse_pick_output(r.stdout)
 
     def notify(self, title: str, body: str) -> None:
         try:
@@ -1751,6 +1815,9 @@ class PosixPlatform:
     def http_status(self, url: str, timeout: float) -> int | None:
         from control_center.checks import default_http_get
         return default_http_get(url, timeout)
+
+    def pick_file(self, initial_dir: str) -> str | None:
+        return os.environ.get("CONTROL_CENTER_PICK")
 
     def create_startup_shortcut(self, name: str, target: str, arguments: str,
                                 workdir: str) -> None:
@@ -2288,8 +2355,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from control_center import ui_jobs
 from control_center.config import (
-    Config, ConfigError, Schedule, load_config, parse_schedule, save_schedule,
+    UI_JOBS_FILE, Config, ConfigError, Schedule, load_config, parse_schedule,
+    save_schedule,
 )
 from control_center.platform import Platform
 from control_center.scheduler import sync_schedules
@@ -2407,7 +2476,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._drain_body()
             if not self._host_ok():
                 raise _error(403, "bad Host header")
-            if method in ("POST", "PUT") \
+            if method in ("POST", "PUT", "DELETE") \
                     and self.headers.get(CSRF_HEADER) != "1":
                 raise _error(403, f"missing {CSRF_HEADER} header")
             split = urlsplit(self.path)
@@ -2438,6 +2507,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         self._dispatch("PUT")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
 
     def _body_json(self) -> dict:
         if not 0 <= self._body_len <= MAX_BODY:
@@ -2500,10 +2572,19 @@ class _Handler(BaseHTTPRequestHandler):
             if len(segs) == 5 and segs[:2] == ["api", "runs"] \
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
+            if segs == ["api", "pick-file"]:
+                return self._pick_file()
+            if segs == ["api", "ui-jobs"]:
+                return self._ui_job_write(None)
         elif method == "PUT":
+            if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
+                return self._ui_job_write(segs[2])
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "schedule":
                 return self._put_schedule(segs[2])
+        elif method == "DELETE":
+            if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
+                return self._ui_job_delete(segs[2])
         raise _error(404, "not found")
 
     def _jobs(self) -> dict:
@@ -2582,41 +2663,145 @@ class _Handler(BaseHTTPRequestHandler):
         raise _Reply(202, {"cancel_requested": True})
 
     def _put_schedule(self, job_id: str) -> dict:
-        srv = self.server
         cfg = self._require_job(job_id)
-        body = self._body_json()
-        kind = body.get("kind")
-        if kind == "manual":
-            sched = Schedule("manual")
+        sched = _schedule_from_body(self._body_json())
+        page = cfg.job(job_id).source == UI_JOBS_FILE
+        if page:
+            def write(cfg: Config) -> None:
+                ui_jobs.update_schedule(cfg, job_id, sched, self._backup_dir())
         else:
-            if kind == "days":
-                table = {"days": body.get("days")}
-            elif kind in ("business_day", "day"):
-                table = {kind: body.get("n")}
-            else:
-                raise _error(400, "kind must be manual, days, business_day "
-                                  "or day")
-            table["times"] = body.get("times")
-            try:
-                sched = parse_schedule(table, "schedule")
-            except ConfigError as e:
-                raise _error(400, str(e))
-        with srv.schedule_lock:  # one rewrite of jobs.toml at a time
-            try:
+            def write(cfg: Config) -> None:
                 save_schedule(cfg.path, job_id, sched)
-            except ConfigError as e:
-                raise _error(400, str(e))
+        out = self._write_and_sync(write, "jobs.ui.toml" if page
+                                   else "jobs.toml")
+        out["schedule"] = schedule_text(sched)
+        return out
+
+    def _backup_dir(self) -> Path:
+        return self.server.app_dir / "state" / "backup"
+
+    def _write_and_sync(self, write, what: str) -> dict:
+        """Run write(cfg) under the schedule lock, then bring the tasks in
+        line. Returns {"sync_error"?}; maps failures to HTTP errors."""
+        srv = self.server
+        with srv.schedule_lock:  # one rewrite of the job files at a time
             try:
                 cfg = self._config()
             except ConfigError as e:
-                raise _error(409, f"saved, but jobs.toml is now invalid: {e}")
-            out = {"schedule": schedule_text(sched)}
+                raise _error(409, f"configuration error: {e}")
+            try:
+                result = write(cfg)
+            except ui_jobs.UiFileConflict as e:
+                raise _error(409, str(e))
+            except ConfigError as e:
+                raise _error(400, str(e))
+            except KeyError:
+                raise _error(404, "unknown job")
+            except OSError as e:
+                raise _error(500, f"could not write {what}: {e}")
+            try:
+                cfg = self._config()
+            except ConfigError as e:
+                raise _error(409, f"saved, but {what} is now invalid: {e}")
+            out = {} if result is None else {"id": result}
             try:
                 sync_schedules(cfg, srv.platform, Path(sys.executable),
                                srv.app_dir)
             except RuntimeError as e:
                 out["sync_error"] = str(e)  # saved, but Task Scheduler failed
             return out
+
+    def _pick_file(self) -> dict:
+        srv = self.server
+        if not srv.pick_lock.acquire(blocking=False):
+            raise _error(409, "a file dialog is already open")
+        try:
+            try:
+                start = self._config().settings.projects
+            except ConfigError:
+                start = ""
+            path = srv.platform.pick_file(start)
+        finally:
+            srv.pick_lock.release()
+        return {"path": path} if path else {"cancelled": True}
+
+    def _ui_target(self, job_id: str) -> None:
+        """409 unless job_id can be changed through jobs.ui.toml; 404 when
+        no such job exists."""
+        try:
+            cfg = self._config()
+        except ConfigError as e:
+            raise _error(409, f"configuration error: {e}")
+        if cfg.ui_error:
+            raise _error(409, f"fix jobs.ui.toml first: {cfg.ui_error}")
+        try:
+            job = cfg.job(job_id)
+        except ConfigError:
+            raise _error(404, f"unknown job '{job_id}'")
+        if job.source != UI_JOBS_FILE:
+            raise _error(409, f"job '{job_id}' is defined in jobs.toml")
+
+    def _ui_job_write(self, job_id: str | None) -> dict:
+        """POST (job_id None) adds a page job, PUT replaces one."""
+        body = self._body_json()
+        if job_id is not None:
+            self._ui_target(job_id)
+        fields = {}
+        for key in ("path", "name"):
+            if not isinstance(body.get(key), str):
+                raise _error(400, f"{key} must be text")
+            fields[key] = body[key]
+        args = body.get("args", "")
+        if not isinstance(args, str):
+            raise _error(400, "args must be text")
+        sched_body = body.get("schedule")
+        if not isinstance(sched_body, dict):
+            raise _error(400, "schedule must be an object")
+        sched = _schedule_from_body(sched_body)
+
+        def write(cfg: Config):
+            if cfg.ui_error:
+                raise ui_jobs.UiFileConflict(
+                    f"fix jobs.ui.toml first: {cfg.ui_error}")
+            if job_id is None:
+                return ui_jobs.add_job(cfg, fields["path"], fields["name"],
+                                       args, sched, self._backup_dir())
+            ui_jobs.update_job(cfg, job_id, fields["path"], fields["name"],
+                               args, sched, self._backup_dir())
+            return job_id
+
+        return self._write_and_sync(write, "jobs.ui.toml")
+
+    def _ui_job_delete(self, job_id: str) -> dict:
+        self._ui_target(job_id)
+
+        def write(cfg: Config):
+            ui_jobs.delete_job(cfg, job_id, self._backup_dir())
+
+        out = self._write_and_sync(write, "jobs.ui.toml")
+        out["deleted"] = job_id
+        return out
+
+
+def _schedule_from_body(body: dict) -> Schedule:
+    """The Schedule a schedule request body describes; 400 when invalid."""
+    kind = body.get("kind")
+    if kind == "manual":
+        return Schedule("manual")
+    if kind == "days":
+        table = {"days": body.get("days")}
+    elif kind == "weekdays":
+        table = {"weekdays": body.get("weekdays")}
+    elif kind in ("business_day", "day"):
+        table = {kind: body.get("n")}
+    else:
+        raise _error(400, "kind must be manual, days, weekdays, "
+                          "business_day or day")
+    table["times"] = body.get("times")
+    try:
+        return parse_schedule(table, "schedule")
+    except ConfigError as e:
+        raise _error(400, str(e))
 
 
 class ControlCenterServer(ThreadingHTTPServer):
@@ -2631,6 +2816,7 @@ class ControlCenterServer(ThreadingHTTPServer):
         self.store = store
         self.now = now
         self.schedule_lock = threading.Lock()
+        self.pick_lock = threading.Lock()  # one file dialog at a time
 
 
 def make_server(app_dir: Path, platform: Platform, port: int | None = None,
@@ -4123,12 +4309,15 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from control_center.checks import CheckResult, cached_hasher, evaluate_pre
-from control_center.config import Config, Job, Schedule
+from control_center.config import (
+    UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
+)
 from control_center.periods import (
     attempts_on, is_attempt_day, next_attempt, nth_business_day, period_start,
 )
 from control_center.platform import Platform
 from control_center.state import RunRecord, StateStore
+from control_center.ui_jobs import page_job
 
 
 @dataclass
@@ -4264,6 +4453,8 @@ class JobStatus:
     # Start of the newest no_new_data attempt, shown under `last` when newer.
     last_check: datetime | None = None
     source: str = "jobs.toml"
+    script: str = ""  # page jobs: the script path and its arguments
+    args: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -4288,6 +4479,8 @@ class JobStatus:
             "last_check": (self.last_check.isoformat(timespec="seconds")
                            if self.last_check else None),
             "source": self.source,
+            "script": self.script,
+            "args": self.args,
         }
 
 
@@ -4322,6 +4515,18 @@ def _last(runs: list[RunRecord]) -> RunRecord | None:
                 finished[0] if finished else None)
 
 
+def _page_fields(job: Job) -> dict:
+    """script/args of a page job; empty for every other job (a hand-edited
+    job in jobs.ui.toml is not in page form and shows no script)."""
+    if job.source != UI_JOBS_FILE:
+        return {}
+    try:
+        pj = page_job(job)
+    except ConfigError:
+        return {}
+    return {"script": pj.script, "args": pj.args}
+
+
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
                  now: datetime) -> list[JobStatus]:
     out = []
@@ -4344,6 +4549,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             last_check=next((r.started for r in runs
                              if r.outcome == "no_new_data"), None),
             source=job.source,
+            **_page_fields(job),
         ))
     cache.flush()
     return out
@@ -4384,6 +4590,12 @@ HEADER = ("# jobs.ui.toml - written by the Control Center page; hand-added "
           "comments are not kept.\n")
 
 
+class UiFileConflict(ConfigError):
+    """The request cannot be applied to jobs.ui.toml as it stands (broken
+    file, job owned by jobs.toml, hand-edited job); the caller maps it to
+    409."""
+
+
 @dataclass(frozen=True)
 class PageJob:
     id: str
@@ -4397,7 +4609,7 @@ def page_job(job: Job) -> PageJob:
     """Split the one step of a page job back into script and arguments."""
     m = CMD_RE.fullmatch(job.steps[0].cmd) if len(job.steps) == 1 else None
     if m is None:
-        raise ConfigError(
+        raise UiFileConflict(
             f"job '{job.id}': not a page job (needs one step "
             "'python \"<script>\" [arguments]')")
     return PageJob(job.id, job.name, m.group("script"), m.group("args") or "",
@@ -4429,6 +4641,10 @@ def validate(script: str, name: str, args: str) -> None:
         raise ConfigError(f"script not found: {script}")
     if not name.strip():
         raise ConfigError("name must not be empty")
+    for label, text in (("name", name), ("arguments", args)):
+        if any((ord(c) < 0x20 and c not in "\t\r\n") or ord(c) == 0x7F
+               for c in text):
+            raise ConfigError(f"{label} must not contain control characters")
     if "\n" in name or "\r" in name:
         raise ConfigError("name must be a single line")
     if "\n" in args or "\r" in args:
@@ -4506,7 +4722,7 @@ def render(jobs: list[PageJob], projects: str) -> str:
 
 def _page_jobs(cfg: Config) -> list[PageJob]:
     if cfg.ui_error:
-        raise ConfigError(f"fix jobs.ui.toml first: {cfg.ui_error}")
+        raise UiFileConflict(f"fix jobs.ui.toml first: {cfg.ui_error}")
     return [page_job(j) for j in cfg.jobs if j.source == UI_JOBS_FILE]
 
 
@@ -4515,7 +4731,7 @@ def _index(cfg: Config, jobs: list[PageJob], job_id: str) -> int:
         if j.id == job_id:
             return i
     if any(j.id == job_id for j in cfg.jobs):
-        raise ConfigError(f"job '{job_id}' is defined in jobs.toml")
+        raise UiFileConflict(f"job '{job_id}' is defined in jobs.toml")
     raise KeyError(job_id)
 
 
