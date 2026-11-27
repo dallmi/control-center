@@ -220,7 +220,7 @@ def main():
         b = task.get(name)
         ca = ("OK " if a["ok"] else "FAIL ") + _short(a["detail"], 22)
         cb = ("-" if b is None else
-              ("OK " if b["ok"] else "FAIL ") + _short(b["detail"], 30))
+              ("OK " if b["ok"] else "FAIL ") + _short(b["detail"], 50))
         say(f"{name:<16} {_short(ca, 28):<28} {cb}")
     if "_fatal" in task:
         say("scheduled task: " + _short(task["_fatal"].splitlines()[-1], 64))
