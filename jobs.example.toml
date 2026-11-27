@@ -6,6 +6,10 @@
 # - Output paths in the checks below are taken from each project's README and
 #   MUST be confirmed against the project before the first real run.
 # - No recursive globs ('**'): only '*' and '?' within one folder.
+# - Steps run in order; a step starts only when the one before succeeded.
+#   Optional per job: pause_seconds = 10 waits that long before each step
+#   after the first (a network drive may need a moment to show new files).
+#   Optional per step: cwd = '...' runs that step in another folder.
 
 [settings]
 # `projects` must be a drive-letter path (X:\...), not a UNC path (\\server\...):

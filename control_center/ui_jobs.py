@@ -1,4 +1,5 @@
-"""Jobs added on the page: one Python script each, kept in jobs.ui.toml.
+"""Jobs added on the page, kept in jobs.ui.toml: one Python script, or
+several that run one after another (each only when the one before succeeded).
 
 The page owns that file. Every write regenerates it from the page jobs in a
 fixed layout, validates the result by loading the whole configuration from
@@ -14,12 +15,13 @@ from datetime import datetime
 from pathlib import Path
 
 from control_center.config import (
-    UI_JOBS_FILE, Config, ConfigError, Job, Schedule, format_schedule,
-    load_config,
+    MAX_PAUSE_SECONDS, UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
+    format_schedule, load_config,
 )
 from control_center.state import _write_atomic
 
 KEEP_BACKUPS = 20
+MAX_SCRIPTS = 20  # scripts in one page job
 MONTHLY_KINDS = frozenset({"day", "business_day"})
 # Placeholder expansion at load time would change these (% { }); a quote
 # would end the quoted script path in the command.
@@ -40,23 +42,39 @@ class UiFileConflict(ConfigError):
 
 
 @dataclass(frozen=True)
+class Script:
+    path: str  # real absolute path, {projects} expanded
+    args: str = ""
+
+
+@dataclass(frozen=True)
 class PageJob:
     id: str
     name: str
-    script: str  # real absolute path, {projects} expanded
+    script: str  # the first (or only) script; real absolute path
     args: str
     schedule: Schedule
+    more: tuple[Script, ...] = ()  # further scripts, run in this order
+    pause_seconds: int = 0  # wait before each script after the first
+
+    @property
+    def scripts(self) -> tuple[Script, ...]:
+        return (Script(self.script, self.args),) + self.more
 
 
 def page_job(job: Job) -> PageJob:
-    """Split the one step of a page job back into script and arguments."""
-    m = CMD_RE.fullmatch(job.steps[0].cmd) if len(job.steps) == 1 else None
-    if m is None:
-        raise UiFileConflict(
-            f"job '{job.id}': not a page job (needs one step "
-            "'python \"<script>\" [arguments]')")
-    return PageJob(job.id, job.name, m.group("script"), m.group("args") or "",
-                   job.schedule)
+    """Split the steps of a page job back into scripts and arguments."""
+    scripts = []
+    for step in job.steps:
+        m = CMD_RE.fullmatch(step.cmd)
+        if m is None:
+            raise UiFileConflict(
+                f"job '{job.id}': not a page job (every step must be "
+                "'python \"<script>\" [arguments]')")
+        scripts.append(Script(m.group("script"), m.group("args") or ""))
+    first = scripts[0]
+    return PageJob(job.id, job.name, first.path, first.args, job.schedule,
+                   tuple(scripts[1:]), job.pause_seconds)
 
 
 def make_id(stem: str, taken: set[str]) -> str:
@@ -72,7 +90,28 @@ def make_id(stem: str, taken: set[str]) -> str:
 
 
 def validate(script: str, name: str, args: str) -> None:
-    """Raise ConfigError unless the page may save this job."""
+    """Raise ConfigError unless the page may save this one-script job."""
+    validate_name(name)
+    validate_script(script, args)
+
+
+def validate_name(name: str) -> None:
+    if not name.strip():
+        raise ConfigError("name must not be empty")
+    _no_control_chars("name", name)
+    if "\n" in name or "\r" in name:
+        raise ConfigError("name must be a single line")
+
+
+def _no_control_chars(label: str, text: str) -> None:
+    if any((ord(c) < 0x20 and c not in "\t\r\n") or ord(c) == 0x7F
+           for c in text):
+        raise ConfigError(f"{label} must not contain control characters")
+
+
+def validate_script(script: str, args: str) -> None:
+    """Raise ConfigError unless the page may save this script with these
+    arguments."""
     if not Path(script).is_absolute():
         raise ConfigError(f"script must be an absolute path: {script}")
     if not script.lower().endswith(".py"):
@@ -83,14 +122,7 @@ def validate(script: str, name: str, args: str) -> None:
             f"script path must not contain {' '.join(bad)}: {script}")
     if not Path(script).is_file():
         raise ConfigError(f"script not found: {script}")
-    if not name.strip():
-        raise ConfigError("name must not be empty")
-    for label, text in (("name", name), ("arguments", args)):
-        if any((ord(c) < 0x20 and c not in "\t\r\n") or ord(c) == 0x7F
-               for c in text):
-            raise ConfigError(f"{label} must not contain control characters")
-    if "\n" in name or "\r" in name:
-        raise ConfigError("name must be a single line")
+    _no_control_chars("arguments", args)
     if "\n" in args or "\r" in args:
         raise ConfigError("arguments must be a single line")
     bad = sorted({c for c in args if c in ARGS_BAD_CHARS})
@@ -144,11 +176,30 @@ def render(jobs: list[PageJob], projects: str) -> str:
     """The whole jobs.ui.toml for these jobs."""
     blocks = [HEADER]
     for j in jobs:
-        script = _with_placeholder(j.script, projects)
+        scripts = j.scripts
+        several = len(scripts) > 1
         cwd = _with_placeholder(os.path.dirname(j.script), projects)
         period = "month" if j.schedule.kind in MONTHLY_KINDS else "day"
-        cmd = f'python "{script}"' + (f" {j.args}" if j.args else "")
-        step_name = "Run " + os.path.basename(j.script)
+        steps, used = [], set()
+        for s in scripts:
+            script = _with_placeholder(s.path, projects)
+            cmd = f'python "{script}"' + (f" {s.args}" if s.args else "")
+            # Step names are the keys of the per-step durations: keep them
+            # apart when two scripts share a file name.
+            base = "Run " + os.path.basename(s.path)
+            step_name, n = base, 1
+            while step_name in used:
+                n += 1
+                step_name = f"{base} ({n})"
+            used.add(step_name)
+            # Each script runs in its own folder, as a one-script job does.
+            own = (f", cwd = "
+                   f"{_toml_str(_with_placeholder(os.path.dirname(s.path), projects))}"
+                   if several else "")
+            steps.append(f"  {{ name = {_toml_str(step_name)}, "
+                         f"cmd = {_toml_str(cmd)}{own} }},\n")
+        pause = (f"pause_seconds = {j.pause_seconds}\n"
+                 if several and j.pause_seconds else "")
         blocks.append(
             "\n[[job]]\n"
             f"id       = {_toml_str(j.id)}\n"
@@ -156,9 +207,8 @@ def render(jobs: list[PageJob], projects: str) -> str:
             f"cwd      = {_toml_str(cwd)}\n"
             f"period   = '{period}'\n"
             f"schedule = {format_schedule(j.schedule)}\n"
-            "steps = [\n"
-            f"  {{ name = {_toml_str(step_name)}, cmd = {_toml_str(cmd)} }},\n"
-            "]\n")
+            + pause +
+            "steps = [\n" + "".join(steps) + "]\n")
     return "".join(blocks)
 
 
@@ -217,24 +267,42 @@ def _save(cfg: Config, jobs: list[PageJob], backup_dir: Path) -> None:
     _write_atomic(ui_path, render(jobs, cfg.settings.projects), verify=verify)
 
 
+def _checked(job: PageJob) -> PageJob:
+    """`job` when the page may save it; raises ConfigError otherwise."""
+    validate_name(job.name)
+    if len(job.scripts) > MAX_SCRIPTS:
+        raise ConfigError(f"a job may run at most {MAX_SCRIPTS} scripts")
+    for s in job.scripts:
+        validate_script(s.path, s.args)
+    pause = job.pause_seconds
+    if (isinstance(pause, bool) or not isinstance(pause, int)
+            or not 0 <= pause <= MAX_PAUSE_SECONDS):
+        raise ConfigError("the wait between scripts must be a whole number "
+                          f"of seconds, 0..{MAX_PAUSE_SECONDS}")
+    return job
+
+
 def add_job(cfg: Config, script: str, name: str, args: str,
-            schedule: Schedule, backup_dir: Path) -> str:
-    """Add a page job; returns its new id."""
+            schedule: Schedule, backup_dir: Path, *,
+            more: tuple[Script, ...] = (), pause_seconds: int = 0) -> str:
+    """Add a page job; returns its new id. `more` are further scripts that
+    run after `script`, each only when the one before succeeded."""
     jobs = _page_jobs(cfg)
-    validate(script, name, args)
     job_id = make_id(Path(script).stem, {j.id for j in cfg.jobs})
-    _save(cfg, jobs + [PageJob(job_id, name, script, args, schedule)],
-          backup_dir)
+    job = _checked(PageJob(job_id, name, script, args, schedule,
+                           tuple(more), pause_seconds))
+    _save(cfg, jobs + [job], backup_dir)
     return job_id
 
 
 def update_job(cfg: Config, job_id: str, script: str, name: str, args: str,
-               schedule: Schedule, backup_dir: Path) -> None:
+               schedule: Schedule, backup_dir: Path, *,
+               more: tuple[Script, ...] = (), pause_seconds: int = 0) -> None:
     """Replace everything of a page job but its id."""
     jobs = _page_jobs(cfg)
     i = _index(cfg, jobs, job_id)
-    validate(script, name, args)
-    jobs[i] = PageJob(job_id, name, script, args, schedule)
+    jobs[i] = _checked(PageJob(job_id, name, script, args, schedule,
+                               tuple(more), pause_seconds))
     _save(cfg, jobs, backup_dir)
 
 

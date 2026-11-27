@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from control_center import ui_jobs
+from control_center import script_args, ui_jobs
 from control_center.config import (
     UI_JOBS_FILE, Config, ConfigError, Schedule, load_config, parse_schedule,
     save_schedule,
@@ -233,7 +233,9 @@ class _Handler(BaseHTTPRequestHandler):
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
             if segs == ["api", "pick-file"]:
-                return self._pick_file()
+                return self._pick_file(query.get("multiple") == ["1"])
+            if segs == ["api", "script-options"]:
+                return self._script_options()
             if segs == ["api", "ui-jobs"]:
                 return self._ui_job_write(None)
             if segs == ["api", "schedule", "preview"]:
@@ -398,7 +400,10 @@ class _Handler(BaseHTTPRequestHandler):
                 out["sync_error"] = str(e)  # saved, but Task Scheduler failed
             return out
 
-    def _pick_file(self) -> dict:
+    def _pick_file(self, multiple: bool = False) -> dict:
+        """Show the file dialog. With `multiple` several scripts may be
+        chosen; they come back sorted by name ("paths"), as numbered
+        scripts are usually meant to run in that order."""
         srv = self.server
         if not srv.pick_lock.acquire(blocking=False):
             raise _error(409, "a file dialog is already open")
@@ -407,10 +412,33 @@ class _Handler(BaseHTTPRequestHandler):
                 start = self._config().settings.projects
             except ConfigError:
                 start = ""
-            path = srv.platform.pick_file(start)
+            if multiple:
+                paths = sorted(
+                    srv.platform.pick_files(start),
+                    key=lambda p: (re.split(r"[\\/]", p)[-1].lower(), p))
+            else:
+                path = srv.platform.pick_file(start)
+                paths = [path] if path else []
         finally:
             srv.pick_lock.release()
-        return {"path": path} if path else {"cancelled": True}
+        if not paths:
+            return {"cancelled": True}
+        return {"path": paths[0], "paths": paths}
+
+    def _script_options(self) -> dict:
+        """The argparse options of a script, read from its text (it is not
+        run). An unreadable script has none; the page then offers free
+        text only."""
+        path = self._body_json().get("path")
+        if not isinstance(path, str) or not path:
+            raise _error(400, "path must be text")
+        if not Path(path).is_absolute() or not path.lower().endswith(".py"):
+            raise _error(400, "path must be an absolute .py path")
+        try:
+            return script_args.script_options(Path(path))
+        except OSError as e:
+            return {"options": [], "subcommands": False,
+                    "error": f"could not read the script: {e}"}
 
     def _ui_target(self, job_id: str) -> None:
         """409 unless job_id can be changed through jobs.ui.toml; 404 when
@@ -433,14 +461,27 @@ class _Handler(BaseHTTPRequestHandler):
         body = self._body_json()
         if job_id is not None:
             self._ui_target(job_id)
-        fields = {}
-        for key in ("path", "name"):
-            if not isinstance(body.get(key), str):
-                raise _error(400, f"{key} must be text")
-            fields[key] = body[key]
-        args = body.get("args", "")
-        if not isinstance(args, str):
-            raise _error(400, "args must be text")
+        name = body.get("name")
+        if not isinstance(name, str):
+            raise _error(400, "name must be text")
+        # One script as {path, args}, or several as {scripts: [{path, args}]}.
+        raw = body.get("scripts")
+        if raw is None:
+            raw = [{"path": body.get("path"), "args": body.get("args", "")}]
+        if not isinstance(raw, list) or not raw:
+            raise _error(400, "scripts must be a non-empty list")
+        scripts = []
+        for item in raw:
+            if not isinstance(item, dict) \
+                    or not isinstance(item.get("path"), str):
+                raise _error(400, "path must be text")
+            if not isinstance(item.get("args", ""), str):
+                raise _error(400, "args must be text")
+            scripts.append(ui_jobs.Script(item["path"], item.get("args", "")))
+        pause = body.get("pause_seconds", 0)
+        if isinstance(pause, bool) or not isinstance(pause, int):
+            raise _error(400, "pause_seconds must be a whole number")
+        first, more = scripts[0], tuple(scripts[1:])
         sched_body = body.get("schedule")
         if not isinstance(sched_body, dict):
             raise _error(400, "schedule must be an object")
@@ -451,10 +492,12 @@ class _Handler(BaseHTTPRequestHandler):
                 raise ui_jobs.UiFileConflict(
                     f"fix jobs.ui.toml first: {cfg.ui_error}")
             if job_id is None:
-                return ui_jobs.add_job(cfg, fields["path"], fields["name"],
-                                       args, sched, self._backup_dir())
-            ui_jobs.update_job(cfg, job_id, fields["path"], fields["name"],
-                               args, sched, self._backup_dir())
+                return ui_jobs.add_job(cfg, first.path, name, first.args,
+                                       sched, self._backup_dir(), more=more,
+                                       pause_seconds=pause)
+            ui_jobs.update_job(cfg, job_id, first.path, name, first.args,
+                               sched, self._backup_dir(), more=more,
+                               pause_seconds=pause)
             return job_id
 
         return self._write_and_sync(write, "jobs.ui.toml")

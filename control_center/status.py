@@ -234,8 +234,11 @@ class JobStatus:
     # Start of the newest no_new_data attempt, shown under `last` when newer.
     last_check: datetime | None = None
     source: str = "jobs.toml"
-    script: str = ""  # page jobs: the script path and its arguments
+    script: str = ""  # page jobs: the (first) script path and its arguments
     args: str = ""
+    # page jobs: every script in run order, as {"path", "args"}
+    scripts: list[dict] = field(default_factory=list)
+    pause_seconds: int = 0  # wait before each step after the first
     # The board: every kept run, newest first, and the attempts ahead.
     recent: list[RunRecord] = field(default_factory=list)
     upcoming: list[datetime] = field(default_factory=list)
@@ -265,6 +268,8 @@ class JobStatus:
             "source": self.source,
             "script": self.script,
             "args": self.args,
+            "scripts": self.scripts,
+            "pause_seconds": self.pause_seconds,
             "recent": [brief_run(r) for r in self.recent],
             "upcoming": [a.isoformat(timespec="seconds")
                          for a in self.upcoming],
@@ -311,7 +316,8 @@ def _page_fields(job: Job) -> dict:
         pj = page_job(job)
     except ConfigError:
         return {}
-    return {"script": pj.script, "args": pj.args}
+    return {"script": pj.script, "args": pj.args,
+            "scripts": [{"path": s.path, "args": s.args} for s in pj.scripts]}
 
 
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
@@ -336,6 +342,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             last_check=next((r.started for r in runs
                              if r.outcome == "no_new_data"), None),
             source=job.source,
+            pause_seconds=job.pause_seconds,
             recent=runs,
             upcoming=upcoming_runs(job, runs, now, cfg.settings.holidays),
             **_page_fields(job),

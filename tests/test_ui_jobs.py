@@ -9,8 +9,8 @@ from control_center.config import (
     UI_JOBS_FILE, ConfigError, Schedule, load_config,
 )
 from control_center.ui_jobs import (
-    PageJob, UiFileConflict, add_job, delete_job, make_id, page_job, render, update_job,
-    update_schedule, validate,
+    PageJob, Script, UiFileConflict, add_job, delete_job, make_id, page_job,
+    render, update_job, update_schedule, validate,
 )
 from tests.fakes import write_config
 
@@ -382,3 +382,98 @@ def test_conflicts_are_ui_file_conflicts(tmp_path):
     with pytest.raises(UiFileConflict):
         add_job(load_config(path), _script(tmp_path / "t", "x.py"), "X", "",
                 MANUAL, backup)
+
+
+# ------------------------------------------------ several scripts in one job
+
+def test_sequence_roundtrip_and_layout(tmp_path):
+    path, ui, backup = _setup(tmp_path)
+    a = _script(tmp_path / "cc" / "one", "01_export.py")
+    b = _script(tmp_path / "cc" / "two", "02_clean.py")
+    c = _script(tmp_path / "elsewhere", "03_publish.py")
+    jid = add_job(load_config(path), a, "Month end", "--full", WEEKLY, backup,
+                  more=(Script(b), Script(c, "--to prod")), pause_seconds=10)
+    assert jid == "01_export"
+
+    cfg = load_config(path)
+    job = cfg.job(jid)
+    assert cfg.ui_error is None
+    assert [s.name for s in job.steps] == [
+        "Run 01_export.py", "Run 02_clean.py", "Run 03_publish.py"]
+    # every script runs in its own folder
+    assert [str(s.cwd) for s in job.steps] == [
+        os.path.dirname(a), os.path.dirname(b), os.path.dirname(c)]
+    assert job.pause_seconds == 10
+    pj = page_job(job)
+    assert pj == PageJob(jid, "Month end", a, "--full", WEEKLY,
+                         (Script(b), Script(c, "--to prod")), 10)
+    assert pj.scripts == (Script(a, "--full"), Script(b), Script(c, "--to prod"))
+
+    text = ui.read_text(encoding="utf-8")
+    sep = os.sep
+    assert "pause_seconds = 10\n" in text
+    assert (f"  {{ name = 'Run 02_clean.py', cmd = 'python "
+            f"\"{{projects}}{sep}two{sep}02_clean.py\"', "
+            f"cwd = '{{projects}}{sep}two' }},\n") in text
+
+
+def test_one_script_job_is_written_as_before(tmp_path):
+    job = PageJob("x", "X", str(tmp_path / "p" / "x.py"), "", MANUAL,
+                  pause_seconds=10)
+    text = render([job], str(tmp_path / "p"))
+    assert "pause_seconds" not in text and "cwd = " not in text.split("steps")[1]
+
+
+def test_sequence_reorder_through_update(tmp_path):
+    path, _, backup = _setup(tmp_path)
+    a = _script(tmp_path / "t", "a.py")
+    b = _script(tmp_path / "t", "b.py")
+    jid = add_job(load_config(path), a, "Seq", "", MANUAL, backup,
+                  more=(Script(b),), pause_seconds=5)
+    update_job(load_config(path), jid, b, "Seq", "", MANUAL, backup,
+               more=(Script(a, "-v"),), pause_seconds=0)
+    job = load_config(path).job(jid)
+    assert [s.name for s in job.steps] == ["Run b.py", "Run a.py"]
+    assert job.pause_seconds == 0
+    assert page_job(job).scripts == (Script(b), Script(a, "-v"))
+
+
+def test_same_file_name_twice_gets_distinct_step_names(tmp_path):
+    path, _, backup = _setup(tmp_path)
+    a = _script(tmp_path / "one", "load.py")
+    b = _script(tmp_path / "two", "load.py")
+    jid = add_job(load_config(path), a, "Twice", "", MANUAL, backup,
+                  more=(Script(b), Script(a, "--again")))
+    assert [s.name for s in load_config(path).job(jid).steps] == [
+        "Run load.py", "Run load.py (2)", "Run load.py (3)"]
+
+
+def test_sequence_validates_every_script_and_the_pause(tmp_path):
+    path, ui, backup = _setup(tmp_path)
+    a = _script(tmp_path / "t", "a.py")
+    cfg = load_config(path)
+    with pytest.raises(ConfigError, match="script not found"):
+        add_job(cfg, a, "S", "", MANUAL, backup,
+                more=(Script(str(tmp_path / "t" / "gone.py")),))
+    with pytest.raises(ConfigError, match="arguments must not contain"):
+        add_job(cfg, a, "S", "", MANUAL, backup, more=(Script(a, "a & b"),))
+    for bad in (-1, 3601, 2.5, True):
+        with pytest.raises(ConfigError, match="wait between scripts"):
+            add_job(cfg, a, "S", "", MANUAL, backup, more=(Script(a),),
+                    pause_seconds=bad)
+    with pytest.raises(ConfigError, match="at most 20 scripts"):
+        add_job(cfg, a, "S", "", MANUAL, backup,
+                more=tuple(Script(a) for _ in range(20)))
+    assert not ui.exists()
+
+
+def test_update_schedule_keeps_the_scripts_and_the_pause(tmp_path):
+    path, _, backup = _setup(tmp_path)
+    a = _script(tmp_path / "t", "a.py")
+    b = _script(tmp_path / "t", "b.py")
+    jid = add_job(load_config(path), a, "Seq", "", MANUAL, backup,
+                  more=(Script(b, "-x"),), pause_seconds=7)
+    update_schedule(load_config(path), jid, WEEKLY, backup)
+    pj = page_job(load_config(path).job(jid))
+    assert pj.schedule == WEEKLY and pj.more == (Script(b, "-x"),)
+    assert pj.pause_seconds == 7

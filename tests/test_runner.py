@@ -4,6 +4,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -983,3 +984,98 @@ def test_processed_file_turned_cloud_only_stays_seen(tmp_path, env):
     rec = run(cfg, "j", "scheduled", store, plat)
     assert rec.outcome == "no_new_data", rec.reason
     assert plat.notifications == []
+
+
+# ------------------------------------------------------------ sequences
+
+def test_steps_run_in_their_own_folder(tmp_path, env):
+    store, plat = env
+    other = tmp_path / "other"
+    other.mkdir()
+    where = py("import os; open('here.txt', 'w').write(os.getcwd())")
+    job = make_job(tmp_path, [Step("A", where),
+                              Step("B", where, cwd=other)])
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert (tmp_path / "here.txt").exists()
+    assert Path((other / "here.txt").read_text()).resolve() == other.resolve()
+
+
+def test_pause_between_steps_not_before_the_first(tmp_path, env):
+    store, plat = env
+    stamp = py("import time; open('t.txt', 'a').write(str(time.time()) + '\\n')")
+    job = make_job(tmp_path, [Step("One", stamp), Step("Two", stamp),
+                              Step("Three", stamp)])
+    job = replace(job, pause_seconds=1)
+    began = time.monotonic()
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat,
+              poll_seconds=0.02)
+    took = time.monotonic() - began
+    assert rec.outcome == "succeeded", rec.reason
+    assert statuses(rec) == ["ok", "ok", "ok"]
+    t1, t2, t3 = (float(x) for x in (tmp_path / "t.txt").read_text().split())
+    assert t2 - t1 >= 0.95 and t3 - t2 >= 0.95
+    assert 2.0 <= took < 8
+    log = log_text(store, rec)
+    assert log.index("=== One ===") < log.index("--- waiting 1s before Two ---") \
+        < log.index("=== Two ===") < log.index("--- waiting 1s before Three ---")
+    assert "before One" not in log
+
+
+def test_no_pause_after_a_failed_step(tmp_path, env):
+    store, plat = env
+    job = replace(make_job(tmp_path, [Step("Bad", py("raise SystemExit(3)")),
+                                      Step("Next", py("print('x')"))]),
+                  pause_seconds=30)
+    began = time.monotonic()
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert time.monotonic() - began < 10
+    assert rec.outcome == "failed" and statuses(rec) == ["failed", "not_run"]
+    assert "waiting" not in log_text(store, rec)
+
+
+def test_step_shows_as_waiting_and_cancel_ends_the_pause(tmp_path, env):
+    store, plat = env
+    job = replace(make_job(tmp_path, [Step("One", py("print('one')")),
+                                      Step("Two", py("open('two.txt', 'w')"))]),
+                  pause_seconds=60)
+    seen = []
+
+    def cancel_when_waiting():
+        for _ in range(200):
+            time.sleep(0.05)
+            for rec in store.runs("j", datetime.now()):
+                if [s.status for s in rec.steps] == ["ok", "waiting"]:
+                    seen.append("waiting")
+                    store.request_cancel("j", rec.run_id)
+                    return
+
+    t = threading.Thread(target=cancel_when_waiting)
+    began = time.monotonic()
+    t.start()
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    t.join()
+    assert seen == ["waiting"]
+    assert time.monotonic() - began < 20
+    assert rec.outcome == "cancelled" and rec.reason == "cancelled by user"
+    assert statuses(rec) == ["ok", "not_run"]
+    assert not (tmp_path / "two.txt").exists()
+    assert plat.killed == []  # nothing was running
+
+
+def test_heartbeat_continues_during_the_pause(tmp_path, env, monkeypatch):
+    store, plat = env
+    job = replace(make_job(tmp_path, [Step("One", py("print('one')")),
+                                      Step("Two", py("print('two')"))]),
+                  pause_seconds=300)
+    saves = []
+    orig_save = store.save
+    monkeypatch.setattr(store, "save", lambda rec: (
+        saves.append([s.status for s in rec.steps]), orig_save(rec)))
+    # the fake clock moves 31 s per look, so the 300 s pause takes a few
+    # loops and every one of them is due for a heartbeat
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat,
+              poll_seconds=0.001, monotonic=ticker(31))
+    assert rec.outcome == "succeeded", rec.reason
+    waiting = [s for s in saves if s == ["ok", "waiting"]]
+    assert len(waiting) >= 3

@@ -22,8 +22,10 @@ JOB_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 SETTINGS_KEYS = frozenset({"projects", "conda_root", "conda_env", "remind_at",
                            "port", "holidays"})
 JOB_KEYS = frozenset({"id", "name", "cwd", "period", "schedule", "steps", "pre",
-                      "post", "vars", "group", "follow_up", "remind_from_day"})
-STEP_KEYS = frozenset({"name", "cmd", "expect_output"})
+                      "post", "vars", "group", "follow_up", "remind_from_day",
+                      "pause_seconds"})
+STEP_KEYS = frozenset({"name", "cmd", "expect_output", "cwd"})
+MAX_PAUSE_SECONDS = 3600
 CHECK_KEYS = frozenset({"check", "glob", "path", "url", "kind",
                         "name_period"})
 PERIOD_GROUPS = ("y", "m")  # named groups a name_period regex must have
@@ -53,6 +55,7 @@ class Step:
     name: str
     cmd: str
     expect_output: str | None = None
+    cwd: Path | None = None  # folder this step runs in; None = the job's cwd
 
 
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -82,6 +85,9 @@ class Job:
     follow_up: str
     remind_from_day: int | None
     source: str = "jobs.toml"  # "jobs.ui.toml" for jobs added on the page
+    # Wait this long before each step after the first, so a network drive
+    # can show what the step before wrote.
+    pause_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -328,7 +334,16 @@ def _load_job(raw: dict, ctx, env) -> Job:
         exp = s.get("expect_output")
         if exp is not None and not isinstance(exp, str):
             raise ConfigError(f"{sw}: expect_output must be a string")
-        steps.append(Step(_str(s, "name", sw), cmd, exp))
+        step_cwd = None
+        if "cwd" in s:
+            step_cwd = Path(_expand(_str(s, "cwd", sw), ctx, env,
+                                    f"{sw}.cwd"))
+        steps.append(Step(_str(s, "name", sw), cmd, exp, step_cwd))
+    pause = raw.get("pause_seconds", 0)
+    if (isinstance(pause, bool) or not isinstance(pause, int)
+            or not 0 <= pause <= MAX_PAUSE_SECONDS):
+        raise ConfigError(f"{w}: pause_seconds must be an integer "
+                          f"0..{MAX_PAUSE_SECONDS}")
     raw_vars = raw.get("vars", {})
     if not isinstance(raw_vars, dict):
         raise ConfigError(f"{w}: vars must be a table")
@@ -356,6 +371,7 @@ def _load_job(raw: dict, ctx, env) -> Job:
         vars=vars_, group=group,
         follow_up=_str(raw, "follow_up", w, ""),
         remind_from_day=remind,
+        pause_seconds=pause,
     )
 
 

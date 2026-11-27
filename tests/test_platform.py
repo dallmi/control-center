@@ -362,3 +362,58 @@ def test_posix_pick_file_reads_environment(tmp_path, monkeypatch):
     assert plat.pick_file(str(tmp_path)) is None
     monkeypatch.setenv("CONTROL_CENTER_PICK", "/x/y.py")
     assert plat.pick_file(str(tmp_path)) == "/x/y.py"
+
+
+# ------------------------------------------------ choosing several files
+
+def test_pick_file_script_single_or_multiple():
+    from control_center.platform import parse_pick_outputs
+    one = pick_file_script("D:\\Tools")
+    many = pick_file_script("D:\\Tools", multiple=True)
+    many.encode("ascii")
+    assert "$dlg.Multiselect = $false" in one
+    assert "$dlg.Multiselect = $true" in many
+    assert "foreach ($name in $dlg.FileNames)" in one
+    assert "foreach ($name in $dlg.FileNames)" in many
+    import base64
+    paths = ["D:\\a\\1.py", "D:\\\u00dc\\2.py"]
+    out = "".join("PICKED:" + base64.b64encode(p.encode("utf-8")).decode()
+                  + "\r\n" for p in paths) + "PICKED:!!bad!!\n"
+    assert parse_pick_outputs(out) == paths
+    assert parse_pick_output(out) == paths[0]
+    assert parse_pick_outputs(None) == []
+
+
+def test_windows_pick_files(monkeypatch):
+    import base64
+    import types
+    seen = {}
+
+    def fake_run_ps(self, script, timeout=60):
+        seen["multi"] = "$dlg.Multiselect = $true" in script
+        seen["timeout"] = timeout
+        lines = ["PICKED:" + base64.b64encode(p.encode()).decode()
+                 for p in ("D:\\a\\b.py", "D:\\a\\c.py")]
+        return types.SimpleNamespace(stdout="\n".join(lines) + "\n")
+
+    monkeypatch.setattr(WindowsPlatform, "_run_ps", fake_run_ps)
+    assert WindowsPlatform().pick_files("D:\\a") == ["D:\\a\\b.py",
+                                                    "D:\\a\\c.py"]
+    assert seen == {"multi": True, "timeout": 600}
+
+    def boom(self, script, timeout=60):
+        raise RuntimeError("no powershell")
+
+    monkeypatch.setattr(WindowsPlatform, "_run_ps", boom)
+    assert WindowsPlatform().pick_files("D:\\a") == []
+
+
+def test_posix_pick_files_reads_environment(tmp_path, monkeypatch):
+    import os as _os
+    plat = PosixPlatform(tmp_path)
+    monkeypatch.delenv("CONTROL_CENTER_PICK", raising=False)
+    assert plat.pick_files(str(tmp_path)) == []
+    monkeypatch.setenv("CONTROL_CENTER_PICK", _os.pathsep.join(["/x/a.py",
+                                                               "/x/b.py"]))
+    assert plat.pick_files(str(tmp_path)) == ["/x/a.py", "/x/b.py"]
+    assert plat.pick_file(str(tmp_path)) == "/x/a.py"

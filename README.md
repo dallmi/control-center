@@ -127,14 +127,39 @@ Keys: `J`/`K` next/previous job, `R` run, `E` edit schedule, `Esc` close,
 
 ### From the page
 
-For a job that runs one Python script, use **Add Python job** on the page. A
-file dialog opens on the machine (in front of the browser, starting in
-`projects`); the page waits until a file is chosen. Then give the job a name,
-optional arguments and a schedule, and save: the job is created, its task is
+For a job that runs one Python script, or several one after another, use
+**Add Python job** on the page. A file dialog opens on the machine (in front
+of the browser, starting in `projects`); the page waits until you have chosen.
+Several files can be chosen at once (Ctrl or Shift and click). Then give the
+job a name and a schedule, and save: the job is created, its task is
 registered in Task Scheduler and the job is selected. A job added this way
 carries a small "added in page" label in the list; its detail panel offers
-**Edit job** (path, name, arguments, schedule) and **Delete job** (removes the
-job and its task after a confirmation; the run history in `state/` stays).
+**Edit job** (scripts, order, arguments, name, schedule) and **Delete job**
+(removes the job and its task after a confirmation; the run history in
+`state/` stays).
+
+**Several scripts in one job.** The scripts run from top to bottom, and a
+script starts only when the one before succeeded (exit code 0); if one
+fails, the run ends there and the rest is not run. Chosen files are listed
+by name, so `01_...`, `02_...` start in the right order. To change the
+order, drag a script by the grip on its left, or focus the grip and press
+the up or down arrow. **Add scripts** adds more, the cross removes one.
+**Wait between scripts** (10 seconds unless changed, 0 to 3600) pauses
+before each script after the first, so a network drive can show the files
+the next script reads; the waiting script shows as "starts shortly" and the
+output notes the wait. Each script runs in its own folder. The whole job
+has one schedule, one Run button and one output; every script is a step with
+its own status and typical duration.
+
+**Arguments by choice.** For each script the page reads the options it
+defines with `argparse` (from the file's text; the script is not run) and
+offers them as a form under **Arguments**: a tick box for a switch such as
+`--full`, a list for an option with `choices`, a field for a value, with the
+script's help text beside it. What you pick is shown as the argument line
+and saved with the job, so it applies to every run, scheduled ones too.
+**Other arguments** takes anything else as you would type it. Only what is
+written out in `add_argument(...)` can be read; choices or defaults computed
+at run time, and scripts without `argparse`, get the plain text field.
 
 These jobs live in `jobs.ui.toml` next to `jobs.toml`. The file is owned by
 the page: it is regenerated on every change, so hand edits and comments are
@@ -246,6 +271,9 @@ machine once after installing:
 - [ ] After a missed attempt (PC off or network disabled over the scheduled
       time; do not sign out to test this), sign in and confirm the job ran
       within a few minutes.
+- [ ] In **Add Python job**, choosing several scripts at once lists all of
+      them, and a two-script job runs the second one only after the first,
+      after the wait.
 - [ ] **Add Python job** opens the file dialog in front of the browser, and
       choosing a script in a folder whose name has an umlaut (for example
       `Ablage-Ämter`) saves the job with that path intact.

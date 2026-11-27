@@ -38,6 +38,7 @@ class FakePlatform:
         self.http_code = http_code  # what http_status answers; None = no answer
         self.http_calls: list[tuple[str, float]] = []
         self.picked: str | None = None  # what pick_file answers
+        self.picked_many: list[str] = []  # what pick_files answers
         self.pick_dirs: list[str] = []
 
     def notify(self, title: str, body: str) -> None:
@@ -89,3 +90,7 @@ class FakePlatform:
     def pick_file(self, initial_dir: str) -> str | None:
         self.pick_dirs.append(initial_dir)
         return self.picked
+
+    def pick_files(self, initial_dir: str) -> list[str]:
+        self.pick_dirs.append(initial_dir)
+        return list(self.picked_many)

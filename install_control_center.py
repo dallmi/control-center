@@ -718,8 +718,10 @@ JOB_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 SETTINGS_KEYS = frozenset({"projects", "conda_root", "conda_env", "remind_at",
                            "port", "holidays"})
 JOB_KEYS = frozenset({"id", "name", "cwd", "period", "schedule", "steps", "pre",
-                      "post", "vars", "group", "follow_up", "remind_from_day"})
-STEP_KEYS = frozenset({"name", "cmd", "expect_output"})
+                      "post", "vars", "group", "follow_up", "remind_from_day",
+                      "pause_seconds"})
+STEP_KEYS = frozenset({"name", "cmd", "expect_output", "cwd"})
+MAX_PAUSE_SECONDS = 3600
 CHECK_KEYS = frozenset({"check", "glob", "path", "url", "kind",
                         "name_period"})
 PERIOD_GROUPS = ("y", "m")  # named groups a name_period regex must have
@@ -749,6 +751,7 @@ class Step:
     name: str
     cmd: str
     expect_output: str | None = None
+    cwd: Path | None = None  # folder this step runs in; None = the job's cwd
 
 
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
@@ -778,6 +781,9 @@ class Job:
     follow_up: str
     remind_from_day: int | None
     source: str = "jobs.toml"  # "jobs.ui.toml" for jobs added on the page
+    # Wait this long before each step after the first, so a network drive
+    # can show what the step before wrote.
+    pause_seconds: int = 0
 
 
 @dataclass(frozen=True)
@@ -1024,7 +1030,16 @@ def _load_job(raw: dict, ctx, env) -> Job:
         exp = s.get("expect_output")
         if exp is not None and not isinstance(exp, str):
             raise ConfigError(f"{sw}: expect_output must be a string")
-        steps.append(Step(_str(s, "name", sw), cmd, exp))
+        step_cwd = None
+        if "cwd" in s:
+            step_cwd = Path(_expand(_str(s, "cwd", sw), ctx, env,
+                                    f"{sw}.cwd"))
+        steps.append(Step(_str(s, "name", sw), cmd, exp, step_cwd))
+    pause = raw.get("pause_seconds", 0)
+    if (isinstance(pause, bool) or not isinstance(pause, int)
+            or not 0 <= pause <= MAX_PAUSE_SECONDS):
+        raise ConfigError(f"{w}: pause_seconds must be an integer "
+                          f"0..{MAX_PAUSE_SECONDS}")
     raw_vars = raw.get("vars", {})
     if not isinstance(raw_vars, dict):
         raise ConfigError(f"{w}: vars must be a table")
@@ -1052,6 +1067,7 @@ def _load_job(raw: dict, ctx, env) -> Job:
         vars=vars_, group=group,
         follow_up=_str(raw, "follow_up", w, ""),
         remind_from_day=remind,
+        pause_seconds=pause,
     )
 
 
@@ -1343,6 +1359,8 @@ class Platform(Protocol):
 
     def pick_file(self, initial_dir: str) -> str | None: ...
 
+    def pick_files(self, initial_dir: str) -> list[str]: ...
+
 
 # ------------------------------------------------------------ script builders
 # Pure functions, so they can be tested on any OS. Output is ASCII only.
@@ -1512,10 +1530,11 @@ def http_status_script(url: str, timeout: float) -> str:
     ]) + "\n"
 
 
-def pick_file_script(initial_dir: str) -> str:
+def pick_file_script(initial_dir: str, multiple: bool = False) -> str:
     """PowerShell that shows a Python-file open dialog in front of every
     window and prints `PICKED:` plus the Base64 of the UTF-8 path (the
-    script itself stays ASCII; a cancelled dialog prints nothing)."""
+    script itself stays ASCII; a cancelled dialog prints nothing). With
+    `multiple` several files can be chosen: one line each."""
     return "\n".join([
         "$ErrorActionPreference = 'Stop'",
         "Add-Type -AssemblyName System.Windows.Forms",
@@ -1536,15 +1555,19 @@ def pick_file_script(initial_dir: str) -> str:
         "try {",
         "    $dlg = New-Object System.Windows.Forms.OpenFileDialog",
         "    $dlg.Filter = 'Python files (*.py)|*.py'",
-        "    $dlg.Title = 'Choose a Python script'",
+        "    $dlg.Title = 'Choose Python scripts'" if multiple
+        else "    $dlg.Title = 'Choose a Python script'",
+        "    $dlg.Multiselect = $true" if multiple
+        else "    $dlg.Multiselect = $false",
         "    if ($dir -and (Test-Path -LiteralPath $dir -PathType Container))"
         " { $dlg.InitialDirectory = $dir }",
         "    if ($dlg.ShowDialog($owner) -eq "
         "[System.Windows.Forms.DialogResult]::OK) {",
-        "        $bytes = [System.Text.Encoding]::UTF8.GetBytes("
-        "$dlg.FileName)",
-        "        Write-Output ('PICKED:' + "
+        "        foreach ($name in $dlg.FileNames) {",
+        "            $bytes = [System.Text.Encoding]::UTF8.GetBytes($name)",
+        "            Write-Output ('PICKED:' + "
         "[System.Convert]::ToBase64String($bytes))",
+        "        }",
         "    }",
         "} finally {",
         "    $owner.Dispose()",
@@ -1555,15 +1578,22 @@ def pick_file_script(initial_dir: str) -> str:
 _PICKED_RE = re.compile(r"^PICKED:([A-Za-z0-9+/=]+)\s*$", re.MULTILINE)
 
 
+def parse_pick_outputs(stdout: str | None) -> list[str]:
+    """Every path printed by pick_file_script, in its order."""
+    paths = []
+    for m in _PICKED_RE.finditer(stdout or ""):
+        try:
+            paths.append(base64.b64decode(m.group(1), validate=True)
+                         .decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+    return paths
+
+
 def parse_pick_output(stdout: str | None) -> str | None:
-    """The path printed by pick_file_script, else None."""
-    m = _PICKED_RE.search(stdout or "")
-    if m is None:
-        return None
-    try:
-        return base64.b64decode(m.group(1), validate=True).decode("utf-8")
-    except (ValueError, UnicodeDecodeError):
-        return None
+    """The (first) path printed by pick_file_script, else None."""
+    paths = parse_pick_outputs(stdout)
+    return paths[0] if paths else None
 
 
 _STATUS_RE = re.compile(r"^STATUS ([0-9]{3})\s*$", re.MULTILINE)
@@ -1697,6 +1727,16 @@ class WindowsPlatform:
         except Exception:  # timeout, PowerShell missing: no choice made
             return None
         return parse_pick_output(r.stdout)
+
+    def pick_files(self, initial_dir: str) -> list[str]:
+        """Like pick_file, but several files may be chosen; [] when
+        cancelled, timed out or failed."""
+        try:
+            r = self._run_ps(pick_file_script(initial_dir, multiple=True),
+                             timeout=600)
+        except Exception:
+            return []
+        return parse_pick_outputs(r.stdout)
 
     def notify(self, title: str, body: str) -> None:
         try:
@@ -1846,7 +1886,13 @@ class PosixPlatform:
         return default_http_get(url, timeout)
 
     def pick_file(self, initial_dir: str) -> str | None:
-        return os.environ.get("CONTROL_CENTER_PICK")
+        paths = self.pick_files(initial_dir)
+        return paths[0] if paths else None
+
+    def pick_files(self, initial_dir: str) -> list[str]:
+        """Development: the paths in CONTROL_CENTER_PICK (os.pathsep apart)."""
+        picked = os.environ.get("CONTROL_CENTER_PICK") or ""
+        return [p for p in picked.split(os.pathsep) if p]
 
     def create_startup_shortcut(self, name: str, target: str, arguments: str,
                                 workdir: str) -> None:
@@ -2046,7 +2092,7 @@ class _Run:
         """Set the final outcome and save it; never raises OSError, so the
         caller still releases the locks and notifies the real outcome."""
         for s in self.rec.steps:
-            if s.status == "pending":
+            if s.status in ("pending", "waiting"):
                 s.status = "not_run"
         self.rec.outcome = outcome
         self.rec.reason = reason
@@ -2099,6 +2145,9 @@ class _Run:
                 if self.cancel_requested():
                     self.finish("cancelled", "cancelled by user")
                     return
+                if i and job.pause_seconds and self.pause(i, step, log):
+                    self.finish("cancelled", "cancelled by user")
+                    return
                 failure = self.run_step(i, step, log)
                 if failure is not None:
                     self.finish(*failure)
@@ -2138,6 +2187,28 @@ class _Run:
             self.store.write_seen(job.id, ids)
         self.finish("succeeded")
 
+    def pause(self, i: int, step: Step, log: BinaryIO) -> bool:
+        """Wait job.pause_seconds before step i: a network drive may need a
+        moment to show what the step before wrote. The step shows as
+        "waiting" meanwhile. Returns True when the run was cancelled."""
+        seconds = self.job.pause_seconds
+        log.write(f"--- waiting {seconds}s before {step.name} ---\n"
+                  .encode("utf-8"))
+        log.flush()
+        self.rec.steps[i].status = "waiting"
+        self.beat()
+        every = HEARTBEAT_EVERY.total_seconds()
+        end = self.monotonic() + seconds
+        while True:
+            left = end - self.monotonic()
+            if left <= 0:
+                return False
+            time.sleep(min(self.poll_seconds, left))
+            if self.monotonic() - self.last_beat >= every:
+                self.beat()
+            if self.cancel_requested():
+                return True
+
     def run_step(self, i: int, step: Step,
                  log: BinaryIO) -> tuple[str, str] | None:
         """Run one step; return (outcome, reason) when the run must end."""
@@ -2152,7 +2223,8 @@ class _Run:
 
         cmd = self.build(step, self.cfg.settings)
         self.proc = subprocess.Popen(
-            cmd, cwd=self.job.cwd, env=step_env(self.job, os.environ, self.cfg.settings),
+            cmd, cwd=step.cwd or self.job.cwd,
+            env=step_env(self.job, os.environ, self.cfg.settings),
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             **_popen_options())
         cancelled = False
@@ -2370,6 +2442,187 @@ def sync_schedules(cfg: Config, platform: Platform, python_exe: Path,
     return SyncResult(registered, removed)
 '''
 
+FILES['control_center/script_args.py'] = r'''"""Read the command-line options a Python script defines with argparse.
+
+The script is parsed as text, never imported or run, so looking at a script
+has no side effects. What can be read reliably is what is written literally
+in `add_argument(...)` calls: the flags, the action, choices, default, help,
+required, nargs and type. Anything computed at run time is left out; the page
+keeps a free-text field for the rest.
+"""
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+MAX_BYTES = 2_000_000
+MAX_OPTIONS = 60
+SKIP_ACTIONS = frozenset({"help", "version"})
+FLAG_ACTIONS = frozenset({"store_true", "store_false", "count", "store_const",
+                          "append_const"})
+_MISSING = object()
+
+
+def _literal(node: ast.AST, names: dict):
+    """The value a node spells out, or _MISSING when it is computed."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name) and node.id in names:
+        return names[node.id]
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        items = [_literal(e, names) for e in node.elts]
+        return _MISSING if any(i is _MISSING for i in items) else items
+    if (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, (int, float))):
+        return -node.operand.value
+    return _MISSING
+
+
+def _module_names(tree: ast.Module) -> dict:
+    """Module-level `NAME = <literal>` assignments (choices are often kept
+    in such a constant)."""
+    names: dict = {}
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)):
+            value = _literal(node.value, names)
+            if value is not _MISSING:
+                names[node.targets[0].id] = value
+    return names
+
+
+def _action(node: ast.AST | None) -> str:
+    if node is None:
+        return "store"
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Attribute):  # argparse.BooleanOptionalAction
+        return node.attr
+    if isinstance(node, ast.Name):
+        return node.id
+    return "store"
+
+
+def _type_name(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Name) and node.id in ("int", "float", "str"):
+        return node.id
+    return None
+
+
+def _text(value) -> str | None:
+    """A default or choice as the text one would type on the command line."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return None
+
+
+def _option(call: ast.Call, names: dict) -> dict | None:
+    flags = []
+    for arg in call.args:
+        value = _literal(arg, names)
+        if not isinstance(value, str) or not value:
+            return None  # a computed flag: nothing reliable to show
+        flags.append(value)
+    if not flags:
+        return None
+    kw = {k.arg: k.value for k in call.keywords if k.arg}
+    action = _action(kw.get("action"))
+    if action in SKIP_ACTIONS:
+        return None
+    optional = flags[0].startswith("-")
+    if optional and not all(f.startswith("-") for f in flags):
+        return None
+    name = next((f for f in flags if f.startswith("--")), flags[0])
+
+    def lit(key):
+        return _literal(kw[key], names) if key in kw else _MISSING
+
+    choices = lit("choices")
+    choice_texts = None
+    if isinstance(choices, list):
+        choice_texts = [t for t in (_text(c) for c in choices)
+                        if t is not None]
+    default = lit("default")
+    help_text = lit("help")
+    nargs = lit("nargs")
+    required = lit("required") is True
+    negative = None
+    if action == "BooleanOptionalAction" and name.startswith("--"):
+        kind, negative = "flag", "--no-" + name[2:]
+    elif optional and action in FLAG_ACTIONS:
+        kind = "flag"
+    elif not optional:
+        kind = "positional"
+        required = nargs not in ("?", "*")
+    elif choice_texts:
+        kind = "choice"
+    else:
+        kind = "value"
+    if kind == "positional" and action in FLAG_ACTIONS:
+        return None
+    default_text = None if default is _MISSING else _text(default)
+    if isinstance(help_text, str):
+        help_text = " ".join(help_text.replace(
+            "%(default)s", default_text or "").split())
+    else:
+        help_text = ""
+    metavar = lit("metavar")
+    return {
+        "flags": flags,
+        "name": name,
+        "kind": kind,
+        "choices": choice_texts if kind != "flag" else None,
+        "default": default_text,
+        "help": help_text,
+        "required": required,
+        "multiple": nargs in ("+", "*") or (
+            isinstance(nargs, int) and not isinstance(nargs, bool)
+            and nargs > 1) or action in ("append", "extend"),
+        "metavar": metavar if isinstance(metavar, str) else None,
+        "negative": negative,
+        "type": _type_name(kw.get("type")),
+    }
+
+
+def options_from_source(source: str) -> dict:
+    """{"options": [...], "subcommands": bool} for a script's source text.
+    A script that does not parse, or uses no argparse, has no options."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return {"options": [], "subcommands": False}
+    names = _module_names(tree)
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute)]
+    calls.sort(key=lambda n: (n.lineno, n.col_offset))
+    options, seen = [], set()
+    for call in calls:
+        if call.func.attr != "add_argument":
+            continue
+        opt = _option(call, names)
+        if opt is None or opt["name"] in seen:
+            continue
+        seen.add(opt["name"])
+        options.append(opt)
+        if len(options) >= MAX_OPTIONS:
+            break
+    return {"options": options,
+            "subcommands": any(c.func.attr == "add_subparsers"
+                               for c in calls)}
+
+
+def script_options(path: Path) -> dict:
+    """The options of the script at `path`; raises OSError when it cannot
+    be read."""
+    data = Path(path).read_bytes()[:MAX_BYTES + 1]
+    if len(data) > MAX_BYTES:
+        return {"options": [], "subcommands": False}
+    return options_from_source(data.decode("utf-8", errors="replace"))
+'''
+
 FILES['control_center/server.py'] = r'''"""Local HTTP server: one page plus a small JSON API. Standard library only."""
 from __future__ import annotations
 
@@ -2383,7 +2636,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from control_center import ui_jobs
+from control_center import script_args, ui_jobs
 from control_center.config import (
     UI_JOBS_FILE, Config, ConfigError, Schedule, load_config, parse_schedule,
     save_schedule,
@@ -2605,7 +2858,9 @@ class _Handler(BaseHTTPRequestHandler):
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
             if segs == ["api", "pick-file"]:
-                return self._pick_file()
+                return self._pick_file(query.get("multiple") == ["1"])
+            if segs == ["api", "script-options"]:
+                return self._script_options()
             if segs == ["api", "ui-jobs"]:
                 return self._ui_job_write(None)
             if segs == ["api", "schedule", "preview"]:
@@ -2770,7 +3025,10 @@ class _Handler(BaseHTTPRequestHandler):
                 out["sync_error"] = str(e)  # saved, but Task Scheduler failed
             return out
 
-    def _pick_file(self) -> dict:
+    def _pick_file(self, multiple: bool = False) -> dict:
+        """Show the file dialog. With `multiple` several scripts may be
+        chosen; they come back sorted by name ("paths"), as numbered
+        scripts are usually meant to run in that order."""
         srv = self.server
         if not srv.pick_lock.acquire(blocking=False):
             raise _error(409, "a file dialog is already open")
@@ -2779,10 +3037,33 @@ class _Handler(BaseHTTPRequestHandler):
                 start = self._config().settings.projects
             except ConfigError:
                 start = ""
-            path = srv.platform.pick_file(start)
+            if multiple:
+                paths = sorted(
+                    srv.platform.pick_files(start),
+                    key=lambda p: (re.split(r"[\\/]", p)[-1].lower(), p))
+            else:
+                path = srv.platform.pick_file(start)
+                paths = [path] if path else []
         finally:
             srv.pick_lock.release()
-        return {"path": path} if path else {"cancelled": True}
+        if not paths:
+            return {"cancelled": True}
+        return {"path": paths[0], "paths": paths}
+
+    def _script_options(self) -> dict:
+        """The argparse options of a script, read from its text (it is not
+        run). An unreadable script has none; the page then offers free
+        text only."""
+        path = self._body_json().get("path")
+        if not isinstance(path, str) or not path:
+            raise _error(400, "path must be text")
+        if not Path(path).is_absolute() or not path.lower().endswith(".py"):
+            raise _error(400, "path must be an absolute .py path")
+        try:
+            return script_args.script_options(Path(path))
+        except OSError as e:
+            return {"options": [], "subcommands": False,
+                    "error": f"could not read the script: {e}"}
 
     def _ui_target(self, job_id: str) -> None:
         """409 unless job_id can be changed through jobs.ui.toml; 404 when
@@ -2805,14 +3086,27 @@ class _Handler(BaseHTTPRequestHandler):
         body = self._body_json()
         if job_id is not None:
             self._ui_target(job_id)
-        fields = {}
-        for key in ("path", "name"):
-            if not isinstance(body.get(key), str):
-                raise _error(400, f"{key} must be text")
-            fields[key] = body[key]
-        args = body.get("args", "")
-        if not isinstance(args, str):
-            raise _error(400, "args must be text")
+        name = body.get("name")
+        if not isinstance(name, str):
+            raise _error(400, "name must be text")
+        # One script as {path, args}, or several as {scripts: [{path, args}]}.
+        raw = body.get("scripts")
+        if raw is None:
+            raw = [{"path": body.get("path"), "args": body.get("args", "")}]
+        if not isinstance(raw, list) or not raw:
+            raise _error(400, "scripts must be a non-empty list")
+        scripts = []
+        for item in raw:
+            if not isinstance(item, dict) \
+                    or not isinstance(item.get("path"), str):
+                raise _error(400, "path must be text")
+            if not isinstance(item.get("args", ""), str):
+                raise _error(400, "args must be text")
+            scripts.append(ui_jobs.Script(item["path"], item.get("args", "")))
+        pause = body.get("pause_seconds", 0)
+        if isinstance(pause, bool) or not isinstance(pause, int):
+            raise _error(400, "pause_seconds must be a whole number")
+        first, more = scripts[0], tuple(scripts[1:])
         sched_body = body.get("schedule")
         if not isinstance(sched_body, dict):
             raise _error(400, "schedule must be an object")
@@ -2823,10 +3117,12 @@ class _Handler(BaseHTTPRequestHandler):
                 raise ui_jobs.UiFileConflict(
                     f"fix jobs.ui.toml first: {cfg.ui_error}")
             if job_id is None:
-                return ui_jobs.add_job(cfg, fields["path"], fields["name"],
-                                       args, sched, self._backup_dir())
-            ui_jobs.update_job(cfg, job_id, fields["path"], fields["name"],
-                               args, sched, self._backup_dir())
+                return ui_jobs.add_job(cfg, first.path, name, first.args,
+                                       sched, self._backup_dir(), more=more,
+                                       pause_seconds=pause)
+            ui_jobs.update_job(cfg, job_id, first.path, name, first.args,
+                               sched, self._backup_dir(), more=more,
+                               pause_seconds=pause)
             return job_id
 
         return self._write_and_sync(write, "jobs.ui.toml")
@@ -3904,6 +4200,9 @@ button { font-family: var(--font-sans); }
 .detail-head .tools { flex: none; }
 .detail-title { font-size: 1.6rem; font-weight: 300; color: var(--black); line-height: 1.15; letter-spacing: -0.01em; }
 .detail-sub { margin-top: 0.3rem; color: var(--grey-4); }
+.detail-sub ol { list-style: none; margin-top: 0.35rem; }
+.detail-sub li { display: flex; gap: 0.5rem; align-items: baseline; }
+.detail-sub li .n { color: var(--grey-4); font-size: 0.75rem; min-width: 0.9rem; font-variant-numeric: tabular-nums; }
 .detail-sub code { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.8rem; color: var(--grey-6); overflow-wrap: anywhere; }
 .tools { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
 .facts {
@@ -3928,6 +4227,7 @@ button { font-family: var(--font-sans); }
 .step.ok { border-top-color: var(--grey-6); }
 .step.failed { border-top-color: var(--primary); }
 .step.running { border-top-color: var(--grey-6); animation: cc-pulse 1.6s ease-in-out infinite; }
+.step.waiting { border-top-color: var(--bronze-1); }
 .step .n { font-size: 0.75rem; color: var(--grey-4); }
 .step .name { color: var(--black); font-weight: 600; overflow-wrap: anywhere; }
 .step .meta { font-size: 0.75rem; color: var(--grey-4); display: flex; align-items: center; gap: 0.3rem; margin-top: 0.1rem; }
@@ -3955,6 +4255,7 @@ button { font-family: var(--font-sans); }
 .log .ln.head { font-weight: 700; background: var(--surface); margin-top: 0.3rem; }
 .log .ln.head:first-child { margin-top: 0; }
 .log .ln.err { border-left-color: var(--primary); background: var(--surface-alt); }
+.log .ln.wait { color: var(--grey-4); }
 
 .tape { display: flex; align-items: flex-end; gap: 2px; height: 2.6rem; margin-bottom: var(--sp-3); border-bottom: 1px solid var(--grey-1); }
 .tape button { width: 7px; min-height: 3px; padding: 0; border: 0; background: var(--grey-6); cursor: pointer; flex: none; }
@@ -4013,6 +4314,65 @@ dialog[open] { animation: cc-rise 0.14s ease-out; }
 .wd input:checked + span { background: var(--grey-6); border-color: var(--grey-6); color: var(--white); }
 .wd input:focus-visible + span { outline: 2px solid var(--black); outline-offset: 2px; }
 .time-row { display: inline-flex; align-items: center; }
+.form { display: flex; flex-direction: column; max-height: calc(100vh - 2rem - 2px); }
+.form .dlg-body { overflow-y: auto; }
+.form .dlg-foot { padding-top: var(--sp-4); border-top: 1px solid var(--grey-1); }
+.scripts + .row-f { margin-top: 0.35rem; }
+#job-dialog { width: min(52rem, calc(100vw - 2rem)); }
+.hint { font-size: 0.75rem; color: var(--grey-4); }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+/* the scripts of a job: cards in run order, dragged by the grip */
+.scripts { list-style: none; display: flex; flex-direction: column; gap: 0.5rem; }
+.scripts:empty { display: none; }
+.script { border: 1px solid var(--grey-1); background: var(--white); }
+.script.dragging { border-color: var(--grey-6); box-shadow: 0 8px 22px rgba(0, 0, 0, 0.2); position: relative; z-index: 1; }
+.script-head { display: flex; align-items: center; gap: 0.6rem; padding: 0.4rem 0.4rem 0.4rem 0.2rem; }
+.grip {
+  display: inline-flex; align-items: center; justify-content: center; width: 1.6rem; height: 2rem; flex: none;
+  border: 0; background: none; color: var(--grey-3); cursor: grab; touch-action: none;
+}
+.grip:hover, .grip:focus-visible { color: var(--black); }
+.script.dragging, .script.dragging .grip { cursor: grabbing; }
+.scripts.single .grip { visibility: hidden; }
+.script .num {
+  display: inline-flex; align-items: center; justify-content: center; width: 1.4rem; height: 1.4rem; flex: none;
+  background: var(--grey-6); color: var(--white); font-size: 0.75rem; font-variant-numeric: tabular-nums;
+}
+.scripts.single .num { display: none; }
+.script-id { flex: 1; min-width: 0; }
+.script-file { color: var(--black); font-weight: 600; font-size: 0.875rem; overflow-wrap: anywhere; }
+.script-path { font-size: 0.75rem; color: var(--grey-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.script-args { border-top: 1px solid var(--surface); padding: 0.5rem 0.75rem 0.65rem 2.4rem; }
+.scripts.single .script-args { padding-left: 0.75rem; }
+.args-toggle {
+  display: flex; align-items: center; gap: 0.5rem; width: 100%; padding: 0.1rem 0; border: 0; background: none;
+  cursor: pointer; font-size: 0.8rem; color: var(--grey-6); text-align: left;
+}
+.args-toggle .ico { width: 0.8rem; height: 0.8rem; transition: transform 0.12s; }
+.args-toggle[aria-expanded="true"] .ico { transform: rotate(90deg); }
+.args-now, .opts code {
+  font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.75rem; color: var(--black);
+}
+.args-now { background: var(--surface); padding: 0.05rem 0.35rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.opts {
+  display: grid; grid-template-columns: minmax(7rem, max-content) minmax(10rem, 15rem) minmax(0, 1fr);
+  gap: 0.45rem 0.9rem; align-items: center; margin-top: 0.65rem; font-size: 0.8rem;
+}
+.form .opts label { flex-direction: row; align-items: baseline; gap: 0.35rem; font-size: inherit; color: var(--grey-6); }
+.opts .req { color: var(--bronze-3); font-size: 0.6875rem; }
+.opts .opt-help { color: var(--grey-4); font-size: 0.75rem; }
+.opts select, .opts input[type="text"] { width: 100%; font-size: 0.8rem; padding: 0.3rem 0.45rem; }
+.opts input[type="checkbox"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--grey-6); }
+.opts .wide { grid-column: 2 / 4; }
+.form .args-plain input { width: 100%; }
+.pause { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; color: var(--grey-6); }
+.form .pause label { font-size: inherit; color: inherit; }
+.form .pause input.n { width: 4rem; }
+@media (max-width: 640px) {
+  .opts { grid-template-columns: minmax(0, 1fr); }
+  .opts .wide { grid-column: auto; }
+}
 .preview { background: var(--surface); padding: var(--sp-3) var(--sp-4); font-size: 0.8rem; min-height: 3.6rem; }
 .preview b { font-weight: 600; color: var(--black); }
 .preview.bad { border-left: 3px solid var(--bronze-1); }
@@ -4234,19 +4594,22 @@ kbd {
       <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
     </div>
     <div class="dlg-body">
-      <div class="row-f">
-        <label class="fill">Script
-          <input id="j-path" class="path" type="text" readonly tabindex="-1">
-        </label>
-        <button type="button" id="j-pick" class="ds-btn"><span class="lbl">Choose another file</span></button>
-      </div>
-      <div class="row-f">
-        <label class="fill">Name
-          <input id="j-name" type="text" autocomplete="off">
-        </label>
-        <label class="fill">Arguments (optional)
-          <input id="j-args" type="text" autocomplete="off">
-        </label>
+      <label>Name
+        <input id="j-name" type="text" autocomplete="off">
+      </label>
+      <div class="group">
+        <span id="j-scripts-label">Script</span>
+        <ol id="j-scripts" class="scripts" aria-labelledby="j-scripts-label"></ol>
+        <div class="row-f">
+          <button type="button" id="j-pick" class="ds-btn"><span class="lbl">Add scripts</span></button>
+          <span id="j-pause-wrap" class="pause" hidden>
+            <label for="j-pause">Wait between scripts</label>
+            <input id="j-pause" class="n" type="text" inputmode="numeric" autocomplete="off">
+            <span>seconds</span>
+          </span>
+        </div>
+        <span id="j-scripts-hint" class="hint"></span>
+        <span id="j-live" class="sr-only" aria-live="polite"></span>
       </div>
       <div id="j-picker-slot"></div>
       <div id="j-result" class="result" hidden></div>
@@ -4315,6 +4678,8 @@ kbd {
   };
   var ERROR_LINE = /(Traceback \(most recent call last\)|\b[A-Za-z_.]*(Error|Exception)\b|\b(ERROR|FATAL|CRITICAL)\b|\berror\s*:)/;
   var STEP_LINE = /^=== .* ===$/;
+  var WAIT_LINE = /^--- waiting \d+s before .* ---$/;
+  var DEFAULT_PAUSE = 10;      // seconds between the scripts of a new sequence
 
   var ICONS = {
     play: '<path d="M4.5 3v10l8.5-5z" fill="currentColor" stroke="none"/>',
@@ -4329,7 +4694,8 @@ kbd {
     left: '<path d="M10 3L5 8l5 5"/>',
     right: '<path d="M6 3l5 5-5 5"/>',
     down: '<path d="M8 2.5v8M4.5 7L8 10.5 11.5 7M4 13.5h8"/>',
-    out: '<path d="M9 3h4v4M13 3L7.5 8.5M11 9.5V13H3V5h3.5"/>'
+    out: '<path d="M9 3h4v4M13 3L7.5 8.5M11 9.5V13H3V5h3.5"/>',
+    grip: '<path d="M6 3.5h.01M10 3.5h.01M6 8h.01M10 8h.01M6 12.5h.01M10 12.5h.01" stroke-width="2.2" stroke-linecap="square"/>'
   };
 
   var state = {
@@ -4479,7 +4845,9 @@ kbd {
     var steps = run.steps || [];
     if (!steps.length) { return ""; }
     for (var i = 0; i < steps.length; i++) {
-      if (steps[i].status === "running") { return "step " + (i + 1) + "/" + steps.length; }
+      if (steps[i].status === "running" || steps[i].status === "waiting") {
+        return "step " + (i + 1) + "/" + steps.length;
+      }
     }
     var done = steps.filter(function (s) { return s.status === "ok"; }).length;
     if (done === 0) { return "starting"; }
@@ -5046,7 +5414,8 @@ kbd {
       el("div", { className: "cell job-cell" }, [
         el("div", { className: "job-line" }, [
           el("span", { className: "job-name", text: job.name }),
-          isPageJob(job) ? el("span", { className: "ds-badge neutral origin", text: "added in page" }) : null]),
+          isPageJob(job) ? el("span", { className: "ds-badge neutral origin",
+            text: (job.scripts || []).length > 1 ? job.scripts.length + " scripts, added in page" : "added in page" }) : null]),
         el("div", { className: "status-line" }, [
           job.running ? spinner() : el("span", { className: "sq " + b, "aria-hidden": "true" }),
           el("span", { className: "status-label", text: statusLabel(job) }),
@@ -5338,18 +5707,26 @@ kbd {
 
   function renderDetailHead(job) {
     $("d-title").textContent = job.name;
-    paint($("d-sub"), JSON.stringify([job.job_id, job.schedule, job.source, job.script, job.args]), function (p) {
+    var scripts = job.scripts || [];
+    paint($("d-sub"), JSON.stringify([job.job_id, job.schedule, job.source, scripts, job.pause_seconds]), function (p) {
       p.appendChild(document.createTextNode(job.schedule === "manual" ? "Runs when you start it. "
         : "Runs " + job.schedule + ". "));
       p.appendChild(document.createTextNode(isPageJob(job) ? "Added in the page as " : "Defined in jobs.toml as "));
       p.appendChild(el("code", { text: job.job_id }));
       p.appendChild(document.createTextNode("."));
-      if (job.script) {
+      if (scripts.length === 1) {
         p.appendChild(el("br"));
-        p.appendChild(el("code", { text: job.script + (job.args ? " " + job.args : "") }));
+        p.appendChild(el("code", { text: scripts[0].path + (scripts[0].args ? " " + scripts[0].args : "") }));
+      } else if (scripts.length > 1) {
+        p.appendChild(document.createTextNode(" " + scripts.length + " scripts, each starting only when the one before succeeded" +
+          (job.pause_seconds ? ", after a wait of " + job.pause_seconds + "s" : "") + ":"));
+        p.appendChild(el("ol", {}, scripts.map(function (s, i) {
+          return el("li", { title: s.path }, [el("span", { className: "n", text: String(i + 1) }),
+            el("code", { text: fileName(s.path) + (s.args ? " " + s.args : "") })]);
+        })));
       }
     });
-    $("d-edit-job").hidden = !(isPageJob(job) && job.script);
+    $("d-edit-job").hidden = !(isPageJob(job) && (job.scripts || []).length);
     $("d-delete-job").hidden = !isPageJob(job);
     var queued = isQueued(job.job_id);
     $("d-run").disabled = !canRun(job) || queued;
@@ -5395,6 +5772,11 @@ kbd {
       });
       meta = [spinner(), "running" + (took ? ", " + took : "") + (usualStep === null ? "" : " of about " + duration(usualStep))];
     }
+    else if (step.status === "waiting") {
+      var open = jobById(state.selected);
+      meta = [spinner(), "starts shortly" + (open && open.pause_seconds
+        ? ", after a wait of " + open.pause_seconds + "s" : "")];
+    }
     else if (step.status === "ok") { meta = [icon("check"), "done" + (took ? " in " + took : "")]; }
     else if (step.status === "failed") {
       meta = [icon("cross"), "failed" + (step.exit_code === null || step.exit_code === undefined ? "" : ", exit code " + step.exit_code) +
@@ -5417,6 +5799,7 @@ kbd {
     lines.forEach(function (line) {
       var cls = "ln";
       if (STEP_LINE.test(line)) { cls += " head"; inTrace = false; }
+      else if (WAIT_LINE.test(line)) { cls += " wait"; inTrace = false; }
       else if (ERROR_LINE.test(line)) { cls += " err"; inTrace = line.indexOf("Traceback (most recent call last)") >= 0; }
       else if (inTrace && /^\s/.test(line)) { cls += " err"; }
       else { inTrace = false; }
@@ -5833,15 +6216,16 @@ kbd {
 
   var picking = false;  // the file dialog on the machine is open
 
-  // Show the file dialog on the machine; resolves to a path or null. The
-  // request stays open while the dialog is, so the buttons wait meanwhile.
-  async function pickFile(button, failId) {
+  // Show the file dialog on the machine, where several scripts may be
+  // chosen; resolves to their paths, [] when cancelled. The request stays
+  // open while the dialog is, so the buttons wait meanwhile.
+  async function pickFiles(button, failId) {
     var label = button.querySelector(".lbl").textContent;
     picking = true;
     $("add-job").disabled = $("j-pick").disabled = true;
     setLabel(button, "Waiting for the file dialog...");
     var res = null, problem = "";
-    try { res = await api("POST", "/api/pick-file"); }
+    try { res = await api("POST", "/api/pick-file?multiple=1"); }
     catch (e) { problem = "Could not reach the server: " + e.message; }
     picking = false;
     $("j-pick").disabled = false;
@@ -5850,21 +6234,330 @@ kbd {
     if (res && !res.ok) { problem = "File dialog: " + errorText(res); }
     if (problem) {
       if (failId) { formError("job-dialog", failId, problem); } else { toast(problem, "error"); }
-      return null;
+      return [];
     }
-    return res.data && res.data.path ? res.data.path : null;
+    return res.data && res.data.paths ? res.data.paths : [];
   }
 
-  function scriptStem(path) {
-    return path.replace(/^.*[\\\/]/, "").replace(/\.py$/i, "");
+  function fileName(path) { return path.replace(/^.*[\\\/]/, ""); }
+
+  function folderOf(path) { return path.replace(/[\\\/][^\\\/]*$/, ""); }
+
+  function scriptStem(path) { return fileName(path).replace(/\.py$/i, ""); }
+
+  // ---- arguments: the options a script defines, as form controls
+
+  var formScripts = [];   // the scripts in the open job form, in run order
+  var optionCache = {};   // script path -> promise of its options
+  var optionSeq = 0;      // for the ids of the option controls
+
+  function isFlagToken(tok) { return /^-[^\d]/.test(tok); }
+
+  function unquote(tok) {
+    return tok.length > 1 && tok[0] === '"' && tok[tok.length - 1] === '"' ? tok.slice(1, -1) : tok;
+  }
+
+  function quoteArg(value) { return /\s/.test(value) && value[0] !== '"' ? '"' + value + '"' : value; }
+
+  // Sort the argument line of a script into its options (item.values) and
+  // whatever is left over (item.other).
+  function readArgs(item) {
+    var byFlag = {}, values = {}, other = [];
+    var positionals = item.options.filter(function (o) { return o.kind === "positional"; });
+    item.options.forEach(function (o) {
+      o.flags.forEach(function (f) { byFlag[f] = { opt: o, no: false }; });
+      if (o.negative) { byFlag[o.negative] = { opt: o, no: true }; }
+    });
+    var toks = item.args.match(/"[^"]*"|\S+/g) || [], i = 0;
+    while (i < toks.length) {
+      var tok = toks[i], hit = byFlag[tok], eq = tok.indexOf("=");
+      var named = eq > 2 && tok.slice(0, 2) === "--" ? byFlag[tok.slice(0, eq)] : null;
+      if (!hit && named && named.opt.kind !== "flag") {  // --name=value
+        values[named.opt.name] = unquote(tok.slice(eq + 1));
+        i++;
+      } else if (hit && hit.opt.kind === "flag") {
+        values[hit.opt.name] = hit.no ? "no" : "yes";
+        i++;
+      } else if (hit) {
+        var taken = [];
+        i++;
+        while (i < toks.length && !isFlagToken(toks[i]) && (hit.opt.multiple || !taken.length)) { taken.push(toks[i]); i++; }
+        values[hit.opt.name] = hit.opt.multiple ? taken.join(" ") : unquote(taken[0] || "");
+      } else {
+        var slot = null;
+        if (!isFlagToken(tok)) {
+          positionals.forEach(function (p) { if (!slot && values[p.name] === undefined) { slot = p; } });
+          if (!slot && positionals.length && positionals[positionals.length - 1].multiple) {
+            slot = positionals[positionals.length - 1];
+          }
+        }
+        if (!slot) { other.push(tok); }
+        else if (values[slot.name] === undefined) { values[slot.name] = slot.multiple ? tok : unquote(tok); }
+        else { values[slot.name] += " " + tok; }
+        i++;
+      }
+    }
+    item.values = values;
+    item.other = other.join(" ");
+  }
+
+  // The argument line the controls of a script stand for.
+  function writeArgs(item) {
+    var first = [], rest = [];
+    item.options.forEach(function (o) {
+      var v = item.values[o.name];
+      if (v === undefined || v === "") { return; }
+      if (o.kind === "positional") { first.push(o.multiple ? v : quoteArg(v)); }
+      else if (o.kind === "flag") { rest.push(v === "no" ? o.negative : o.name); }
+      else { rest.push(o.name + " " + (o.multiple ? v : quoteArg(v))); }
+    });
+    item.args = first.concat(rest, item.other ? [item.other] : []).join(" ");
+  }
+
+  function selectOf(id, pairs, value, onchange) {
+    var box = el("select", { id: id, onchange: function () { onchange(box.value); } }, pairs.map(function (p) {
+      return el("option", { value: p[0], text: p[1], selected: p[0] === value });
+    }));
+    return box;
+  }
+
+  // One option of a script: its name, a control that fits it, its help.
+  function optionCells(grid, item, o, changed) {
+    var id = "opt-" + (++optionSeq), now = item.values[o.name] || "", control;
+    var set = function (v) { item.values[o.name] = v; changed(); };
+    var unset = o.default ? "default (" + o.default + ")" : "not set";
+    if (o.kind === "flag" && o.negative) {
+      control = selectOf(id, [["", "not set"], ["yes", o.name], ["no", o.negative]], now, set);
+    } else if (o.kind === "flag") {
+      control = el("input", { id: id, type: "checkbox", checked: now === "yes",
+        onchange: function () { set(control.checked ? "yes" : ""); } });
+    } else if (o.choices && o.choices.length && !o.multiple) {
+      var pairs = [["", unset]].concat(o.choices.map(function (c) { return [c, c]; }));
+      if (now && o.choices.indexOf(now) < 0) { pairs.push([now, now]); }
+      control = selectOf(id, pairs, now, set);
+    } else {
+      control = el("input", { id: id, type: "text", autocomplete: "off", value: now,
+        inputmode: o.type === "int" || o.type === "float" ? "decimal" : null,
+        placeholder: o.default ? "default " + o.default : (o.multiple ? "values, separated by spaces" : null),
+        oninput: function () { set(control.value.trim()); } });
+    }
+    var help = o.help;
+    if (o.multiple && o.choices && o.choices.length) { help = (help ? help + " " : "") + "One or more of: " + o.choices.join(", ") + "."; }
+    grid.appendChild(el("label", { for: id }, [
+      el("code", { text: o.kind === "positional" ? (o.metavar || o.name) : o.name }),
+      o.required ? el("span", { className: "req", text: "required" }) : null]));
+    grid.appendChild(el("div", {}, [control]));
+    grid.appendChild(el("div", { className: "opt-help", text: help }));
+  }
+
+  // The arguments of one script: the options read from it as a form that
+  // folds away, or a plain line when it defines none.
+  function argsBox(item) {
+    var box = el("div", { className: "script-args" });
+    if (!item.options || !item.options.length) {
+      var plain = el("input", { type: "text", autocomplete: "off", value: item.args, placeholder: "none",
+        oninput: function () { item.args = plain.value.trim(); } });
+      box.appendChild(el("label", { className: "args-plain" }, [
+        item.subcommands ? "Arguments (this script uses subcommands; type them here)" : "Arguments (optional)", plain]));
+      return box;
+    }
+    var count = item.options.length;
+    var line = el("code", { className: "args-now" });
+    var none = el("span", { className: "ds-muted", text: "none set" });
+    var grid = el("div", { className: "opts", hidden: !item.open });
+    var toggle = el("button", { type: "button", className: "args-toggle", "aria-expanded": item.open ? "true" : "false",
+      onclick: function () {
+        item.open = !item.open;
+        grid.hidden = !item.open;
+        toggle.setAttribute("aria-expanded", item.open ? "true" : "false");
+      } }, [icon("right"), el("span", { className: "ds-strong", text: "Arguments" }), line, none,
+      el("span", { className: "grow" }),
+      el("span", { className: "ds-muted nowrap", text: count + (count === 1 ? " option" : " options") + " read from the script" })]);
+    var show = function () { line.textContent = item.args; line.hidden = !item.args; none.hidden = !!item.args; };
+    var changed = function () { writeArgs(item); show(); };
+    item.options.forEach(function (o) { optionCells(grid, item, o, changed); });
+    var otherId = "opt-" + (++optionSeq);
+    var other = el("input", { id: otherId, type: "text", autocomplete: "off", value: item.other,
+      placeholder: item.subcommands ? "subcommand and anything else" : "anything else, as you would type it",
+      oninput: function () { item.other = other.value.trim(); changed(); } });
+    grid.appendChild(el("label", { for: otherId, text: "Other arguments" }));
+    grid.appendChild(el("div", { className: "wide" }, [other]));
+    show();
+    box.appendChild(toggle);
+    box.appendChild(grid);
+    return box;
+  }
+
+  // Ask the server which options the script defines (it reads the file,
+  // it does not run it) and turn the card's plain line into the form.
+  function loadOptions(item) {
+    var path = item.path;
+    if (!optionCache[path]) {
+      optionCache[path] = api("POST", "/api/script-options", { path: path }).then(function (res) {
+        return res.ok && res.data ? res.data : { options: [] };
+      }, function () { delete optionCache[path]; return { options: [] }; });
+    }
+    optionCache[path].then(function (data) {
+      if (formScripts.indexOf(item) < 0 || item.options) { return; }
+      item.options = data.options || [];
+      item.subcommands = !!data.subcommands;
+      readArgs(item);
+      if (item.node && item.node.parentNode && (item.options.length || item.subcommands)) {
+        var old = item.node;
+        old.parentNode.replaceChild(scriptCard(item), old);
+        scriptChrome();
+      }
+    });
+  }
+
+  function newScript(path, args, fresh) {
+    var item = { path: path, args: args || "", options: null, subcommands: false, values: {}, other: "",
+                 open: !!fresh, node: null };
+    loadOptions(item);
+    return item;
+  }
+
+  // ---- the scripts of a job: cards in run order
+
+  function scriptCard(item) {
+    var li = el("li", { className: "script" });
+    var name = fileName(item.path);
+    var grip = el("button", { type: "button", className: "grip", title: "Drag to change the order (or use the arrow keys)",
+      "aria-label": "Move " + name + ". Drag, or use the up and down arrow keys." }, [icon("grip")]);
+    grip.addEventListener("pointerdown", function (ev) { dragScript(ev, li, grip); });
+    grip.addEventListener("keydown", function (ev) {
+      if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") { return; }
+      ev.preventDefault();
+      stepScript(li, ev.key === "ArrowUp" ? -1 : 1);
+      grip.focus();
+    });
+    li.scriptItem = item;
+    item.node = li;
+    li.appendChild(el("div", { className: "script-head" }, [
+      grip, el("span", { className: "num" }),
+      el("div", { className: "script-id" }, [
+        el("div", { className: "script-file", text: name }),
+        el("div", { className: "script-path", text: folderOf(item.path), title: item.path })]),
+      el("button", { type: "button", className: "icon-btn", title: "Remove this script", "aria-label": "Remove " + name,
+        onclick: function () { removeScript(item); } }, [icon("close")])]));
+    li.appendChild(argsBox(item));
+    return li;
+  }
+
+  // Numbers, labels and the wait field follow the number of scripts.
+  function scriptChrome() {
+    var list = $("j-scripts"), n = formScripts.length;
+    Array.prototype.forEach.call(list.children, function (li, i) { li.querySelector(".num").textContent = String(i + 1); });
+    list.classList.toggle("single", n < 2);
+    $("j-scripts-label").textContent = n > 1 ? "Scripts, run from top to bottom" : "Script";
+    $("j-pause-wrap").hidden = n < 2;
+    $("j-scripts-hint").textContent = n > 1
+      ? "A script starts only when the one before succeeded. The wait gives a network drive time to show the files the next script reads."
+      : (n === 1 ? "Add more scripts to run them one after another." : "Add the script this job runs.");
+  }
+
+  function renderScripts() {
+    var list = $("j-scripts");
+    clear(list);
+    formScripts.forEach(function (item) { list.appendChild(scriptCard(item)); });
+    scriptChrome();
+  }
+
+  // Move a card to before `before`, letting the cards it passes glide to
+  // their new place.
+  function moveScript(li, before) {
+    var list = $("j-scripts"), rows = Array.prototype.slice.call(list.children);
+    var tops = rows.map(function (r) { return r.getBoundingClientRect().top; });
+    list.insertBefore(li, before);
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { return; }
+    rows.forEach(function (r, i) {
+      var delta = tops[i] - r.getBoundingClientRect().top;
+      if (delta && r !== li && r.animate) {
+        r.animate([{ transform: "translateY(" + delta + "px)" }, { transform: "none" }], { duration: 140, easing: "ease-out" });
+      }
+    });
+  }
+
+  // The order on screen is the order the scripts run in.
+  function syncScripts(moved) {
+    var list = $("j-scripts");
+    formScripts = Array.prototype.map.call(list.children, function (li) { return li.scriptItem; });
+    scriptChrome();
+    if (moved) {
+      $("j-live").textContent = fileName(moved.path) + " is now script " + (formScripts.indexOf(moved) + 1) +
+        " of " + formScripts.length + ".";
+    }
+  }
+
+  function dragScript(ev, li, grip) {
+    if (ev.button !== 0 || formScripts.length < 2) { return; }
+    ev.preventDefault();
+    var list = $("j-scripts"), settleUntil = 0;
+    try { grip.setPointerCapture(ev.pointerId); } catch (e) { /* not an active pointer */ }
+    li.classList.add("dragging");
+    var onMove = function (e) {
+      if (performance.now() < settleUntil) { return; }  // the cards are still gliding
+      var rows = Array.prototype.slice.call(list.children), at = rows.indexOf(li), i, box;
+      for (i = 0; i < at; i++) {
+        box = rows[i].getBoundingClientRect();
+        if (e.clientY < box.top + box.height / 2) { moveScript(li, rows[i]); settleUntil = performance.now() + 150; return; }
+      }
+      for (i = rows.length - 1; i > at; i--) {
+        box = rows[i].getBoundingClientRect();
+        if (e.clientY > box.top + box.height / 2) {
+          moveScript(li, rows[i].nextSibling);
+          settleUntil = performance.now() + 150;
+          return;
+        }
+      }
+    };
+    var onUp = function () {
+      document.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("pointercancel", onUp);
+      li.classList.remove("dragging");
+      syncScripts(li.scriptItem);
+    };
+    document.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", onUp);
+  }
+
+  function stepScript(li, by) {
+    var rows = Array.prototype.slice.call($("j-scripts").children), to = rows.indexOf(li) + by;
+    if (to < 0 || to >= rows.length) { return; }
+    moveScript(li, by < 0 ? rows[to] : rows[to].nextSibling);
+    syncScripts(li.scriptItem);
+  }
+
+  function removeScript(item) {
+    formScripts.splice(formScripts.indexOf(item), 1);
+    if (item.node && item.node.parentNode) { item.node.parentNode.removeChild(item.node); }
+    scriptChrome();
+  }
+
+  async function addScripts() {
+    var paths = await pickFiles($("j-pick"), "j-result");
+    if (!paths.length) { return; }
+    var before = formScripts.length;
+    showResult("j-result", "");
+    paths.forEach(function (p) {
+      var item = newScript(p, "", true);
+      formScripts.push(item);
+      $("j-scripts").appendChild(scriptCard(item));
+    });
+    if (before < 2 && formScripts.length > 1) { $("j-pause").value = String(DEFAULT_PAUSE); }  // now a sequence
+    scriptChrome();
   }
 
   function openJobForm(jobId, values) {
     state.editing = jobId;
+    optionCache = {};  // the scripts may have changed since the form was last open
     $("j-title").textContent = jobId ? "Edit " + values.name : "Add Python job";
-    $("j-path").value = values.path;
     $("j-name").value = values.name;
-    $("j-args").value = values.args;
+    $("j-pause").value = String(values.pause);
+    formScripts = values.scripts.map(function (s) { return newScript(s.path, s.args, !jobId); });
+    renderScripts();
     placePicker("j-picker-slot");
     loadPicker(values.schedule);
     showResult("j-result", "");
@@ -5874,26 +6567,34 @@ kbd {
   }
 
   async function addJob() {
-    var path = await pickFile($("add-job"), null);
-    if (path) { openJobForm(null, { path: path, name: scriptStem(path), args: "", schedule: null }); }
+    var paths = await pickFiles($("add-job"), null);
+    if (!paths.length) { return; }
+    // one script: named after it; several: after the folder of the first
+    var name = paths.length === 1 ? scriptStem(paths[0]) : (fileName(folderOf(paths[0])) || scriptStem(paths[0]));
+    openJobForm(null, { name: name, pause: DEFAULT_PAUSE, schedule: null,
+                        scripts: paths.map(function (p) { return { path: p, args: "" }; }) });
   }
 
   function editJob() {
     var job = jobById(state.selected);
-    if (!job || !job.script) { return; }
-    openJobForm(job.job_id, { path: job.script, name: job.name, args: job.args || "",
-                              schedule: job.schedule_raw });
-  }
-
-  async function chooseAnotherFile() {
-    var path = await pickFile($("j-pick"), "j-result");
-    if (path) { $("j-path").value = path; showResult("j-result", ""); }
+    if (!job || !(job.scripts || []).length) { return; }
+    openJobForm(job.job_id, { name: job.name, pause: job.pause_seconds || 0, schedule: job.schedule_raw,
+                              scripts: job.scripts });
   }
 
   async function saveJob(ev) {
     ev.preventDefault();
-    var body = { path: $("j-path").value, name: $("j-name").value.trim(),
-                 args: $("j-args").value.trim(), schedule: readPicker() };
+    var scripts = formScripts.map(function (s) { return { path: s.path, args: s.args.trim() }; });
+    if (!scripts.length) { showResult("j-result", "Add at least one script."); return; }
+    var pause = 0, typed = $("j-pause").value.trim();
+    if (scripts.length > 1) {
+      if (!/^\d{1,4}$/.test(typed) || parseInt(typed, 10) > 3600) {
+        showResult("j-result", "Wait between scripts: whole seconds from 0 to 3600.");
+        return;
+      }
+      pause = parseInt(typed, 10);
+    }
+    var body = { name: $("j-name").value.trim(), scripts: scripts, pause_seconds: pause, schedule: readPicker() };
     var editing = state.editing;
     var res;
     $("j-save").disabled = true;
@@ -6072,7 +6773,7 @@ kbd {
   $("s-time-add").addEventListener("click", function () { addTimeRow(""); syncPicker(); });
   $("sched").addEventListener("submit", saveSchedule);
   $("add-job").addEventListener("click", addJob);
-  $("j-pick").addEventListener("click", chooseAnotherFile);
+  $("j-pick").addEventListener("click", addScripts);
   $("job-dialog").addEventListener("close", function () { state.editing = null; });
   $("jobform").addEventListener("submit", saveJob);
   $("c-ok").addEventListener("click", function () { $("confirm-dialog").close("ok"); });
@@ -6341,8 +7042,11 @@ class JobStatus:
     # Start of the newest no_new_data attempt, shown under `last` when newer.
     last_check: datetime | None = None
     source: str = "jobs.toml"
-    script: str = ""  # page jobs: the script path and its arguments
+    script: str = ""  # page jobs: the (first) script path and its arguments
     args: str = ""
+    # page jobs: every script in run order, as {"path", "args"}
+    scripts: list[dict] = field(default_factory=list)
+    pause_seconds: int = 0  # wait before each step after the first
     # The board: every kept run, newest first, and the attempts ahead.
     recent: list[RunRecord] = field(default_factory=list)
     upcoming: list[datetime] = field(default_factory=list)
@@ -6372,6 +7076,8 @@ class JobStatus:
             "source": self.source,
             "script": self.script,
             "args": self.args,
+            "scripts": self.scripts,
+            "pause_seconds": self.pause_seconds,
             "recent": [brief_run(r) for r in self.recent],
             "upcoming": [a.isoformat(timespec="seconds")
                          for a in self.upcoming],
@@ -6418,7 +7124,8 @@ def _page_fields(job: Job) -> dict:
         pj = page_job(job)
     except ConfigError:
         return {}
-    return {"script": pj.script, "args": pj.args}
+    return {"script": pj.script, "args": pj.args,
+            "scripts": [{"path": s.path, "args": s.args} for s in pj.scripts]}
 
 
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
@@ -6443,6 +7150,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             last_check=next((r.started for r in runs
                              if r.outcome == "no_new_data"), None),
             source=job.source,
+            pause_seconds=job.pause_seconds,
             recent=runs,
             upcoming=upcoming_runs(job, runs, now, cfg.settings.holidays),
             **_page_fields(job),
@@ -6451,7 +7159,8 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
     return out
 '''
 
-FILES['control_center/ui_jobs.py'] = r'''"""Jobs added on the page: one Python script each, kept in jobs.ui.toml.
+FILES['control_center/ui_jobs.py'] = r'''"""Jobs added on the page, kept in jobs.ui.toml: one Python script, or
+several that run one after another (each only when the one before succeeded).
 
 The page owns that file. Every write regenerates it from the page jobs in a
 fixed layout, validates the result by loading the whole configuration from
@@ -6467,12 +7176,13 @@ from datetime import datetime
 from pathlib import Path
 
 from control_center.config import (
-    UI_JOBS_FILE, Config, ConfigError, Job, Schedule, format_schedule,
-    load_config,
+    MAX_PAUSE_SECONDS, UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
+    format_schedule, load_config,
 )
 from control_center.state import _write_atomic
 
 KEEP_BACKUPS = 20
+MAX_SCRIPTS = 20  # scripts in one page job
 MONTHLY_KINDS = frozenset({"day", "business_day"})
 # Placeholder expansion at load time would change these (% { }); a quote
 # would end the quoted script path in the command.
@@ -6493,23 +7203,39 @@ class UiFileConflict(ConfigError):
 
 
 @dataclass(frozen=True)
+class Script:
+    path: str  # real absolute path, {projects} expanded
+    args: str = ""
+
+
+@dataclass(frozen=True)
 class PageJob:
     id: str
     name: str
-    script: str  # real absolute path, {projects} expanded
+    script: str  # the first (or only) script; real absolute path
     args: str
     schedule: Schedule
+    more: tuple[Script, ...] = ()  # further scripts, run in this order
+    pause_seconds: int = 0  # wait before each script after the first
+
+    @property
+    def scripts(self) -> tuple[Script, ...]:
+        return (Script(self.script, self.args),) + self.more
 
 
 def page_job(job: Job) -> PageJob:
-    """Split the one step of a page job back into script and arguments."""
-    m = CMD_RE.fullmatch(job.steps[0].cmd) if len(job.steps) == 1 else None
-    if m is None:
-        raise UiFileConflict(
-            f"job '{job.id}': not a page job (needs one step "
-            "'python \"<script>\" [arguments]')")
-    return PageJob(job.id, job.name, m.group("script"), m.group("args") or "",
-                   job.schedule)
+    """Split the steps of a page job back into scripts and arguments."""
+    scripts = []
+    for step in job.steps:
+        m = CMD_RE.fullmatch(step.cmd)
+        if m is None:
+            raise UiFileConflict(
+                f"job '{job.id}': not a page job (every step must be "
+                "'python \"<script>\" [arguments]')")
+        scripts.append(Script(m.group("script"), m.group("args") or ""))
+    first = scripts[0]
+    return PageJob(job.id, job.name, first.path, first.args, job.schedule,
+                   tuple(scripts[1:]), job.pause_seconds)
 
 
 def make_id(stem: str, taken: set[str]) -> str:
@@ -6525,7 +7251,28 @@ def make_id(stem: str, taken: set[str]) -> str:
 
 
 def validate(script: str, name: str, args: str) -> None:
-    """Raise ConfigError unless the page may save this job."""
+    """Raise ConfigError unless the page may save this one-script job."""
+    validate_name(name)
+    validate_script(script, args)
+
+
+def validate_name(name: str) -> None:
+    if not name.strip():
+        raise ConfigError("name must not be empty")
+    _no_control_chars("name", name)
+    if "\n" in name or "\r" in name:
+        raise ConfigError("name must be a single line")
+
+
+def _no_control_chars(label: str, text: str) -> None:
+    if any((ord(c) < 0x20 and c not in "\t\r\n") or ord(c) == 0x7F
+           for c in text):
+        raise ConfigError(f"{label} must not contain control characters")
+
+
+def validate_script(script: str, args: str) -> None:
+    """Raise ConfigError unless the page may save this script with these
+    arguments."""
     if not Path(script).is_absolute():
         raise ConfigError(f"script must be an absolute path: {script}")
     if not script.lower().endswith(".py"):
@@ -6536,14 +7283,7 @@ def validate(script: str, name: str, args: str) -> None:
             f"script path must not contain {' '.join(bad)}: {script}")
     if not Path(script).is_file():
         raise ConfigError(f"script not found: {script}")
-    if not name.strip():
-        raise ConfigError("name must not be empty")
-    for label, text in (("name", name), ("arguments", args)):
-        if any((ord(c) < 0x20 and c not in "\t\r\n") or ord(c) == 0x7F
-               for c in text):
-            raise ConfigError(f"{label} must not contain control characters")
-    if "\n" in name or "\r" in name:
-        raise ConfigError("name must be a single line")
+    _no_control_chars("arguments", args)
     if "\n" in args or "\r" in args:
         raise ConfigError("arguments must be a single line")
     bad = sorted({c for c in args if c in ARGS_BAD_CHARS})
@@ -6597,11 +7337,30 @@ def render(jobs: list[PageJob], projects: str) -> str:
     """The whole jobs.ui.toml for these jobs."""
     blocks = [HEADER]
     for j in jobs:
-        script = _with_placeholder(j.script, projects)
+        scripts = j.scripts
+        several = len(scripts) > 1
         cwd = _with_placeholder(os.path.dirname(j.script), projects)
         period = "month" if j.schedule.kind in MONTHLY_KINDS else "day"
-        cmd = f'python "{script}"' + (f" {j.args}" if j.args else "")
-        step_name = "Run " + os.path.basename(j.script)
+        steps, used = [], set()
+        for s in scripts:
+            script = _with_placeholder(s.path, projects)
+            cmd = f'python "{script}"' + (f" {s.args}" if s.args else "")
+            # Step names are the keys of the per-step durations: keep them
+            # apart when two scripts share a file name.
+            base = "Run " + os.path.basename(s.path)
+            step_name, n = base, 1
+            while step_name in used:
+                n += 1
+                step_name = f"{base} ({n})"
+            used.add(step_name)
+            # Each script runs in its own folder, as a one-script job does.
+            own = (f", cwd = "
+                   f"{_toml_str(_with_placeholder(os.path.dirname(s.path), projects))}"
+                   if several else "")
+            steps.append(f"  {{ name = {_toml_str(step_name)}, "
+                         f"cmd = {_toml_str(cmd)}{own} }},\n")
+        pause = (f"pause_seconds = {j.pause_seconds}\n"
+                 if several and j.pause_seconds else "")
         blocks.append(
             "\n[[job]]\n"
             f"id       = {_toml_str(j.id)}\n"
@@ -6609,9 +7368,8 @@ def render(jobs: list[PageJob], projects: str) -> str:
             f"cwd      = {_toml_str(cwd)}\n"
             f"period   = '{period}'\n"
             f"schedule = {format_schedule(j.schedule)}\n"
-            "steps = [\n"
-            f"  {{ name = {_toml_str(step_name)}, cmd = {_toml_str(cmd)} }},\n"
-            "]\n")
+            + pause +
+            "steps = [\n" + "".join(steps) + "]\n")
     return "".join(blocks)
 
 
@@ -6670,24 +7428,42 @@ def _save(cfg: Config, jobs: list[PageJob], backup_dir: Path) -> None:
     _write_atomic(ui_path, render(jobs, cfg.settings.projects), verify=verify)
 
 
+def _checked(job: PageJob) -> PageJob:
+    """`job` when the page may save it; raises ConfigError otherwise."""
+    validate_name(job.name)
+    if len(job.scripts) > MAX_SCRIPTS:
+        raise ConfigError(f"a job may run at most {MAX_SCRIPTS} scripts")
+    for s in job.scripts:
+        validate_script(s.path, s.args)
+    pause = job.pause_seconds
+    if (isinstance(pause, bool) or not isinstance(pause, int)
+            or not 0 <= pause <= MAX_PAUSE_SECONDS):
+        raise ConfigError("the wait between scripts must be a whole number "
+                          f"of seconds, 0..{MAX_PAUSE_SECONDS}")
+    return job
+
+
 def add_job(cfg: Config, script: str, name: str, args: str,
-            schedule: Schedule, backup_dir: Path) -> str:
-    """Add a page job; returns its new id."""
+            schedule: Schedule, backup_dir: Path, *,
+            more: tuple[Script, ...] = (), pause_seconds: int = 0) -> str:
+    """Add a page job; returns its new id. `more` are further scripts that
+    run after `script`, each only when the one before succeeded."""
     jobs = _page_jobs(cfg)
-    validate(script, name, args)
     job_id = make_id(Path(script).stem, {j.id for j in cfg.jobs})
-    _save(cfg, jobs + [PageJob(job_id, name, script, args, schedule)],
-          backup_dir)
+    job = _checked(PageJob(job_id, name, script, args, schedule,
+                           tuple(more), pause_seconds))
+    _save(cfg, jobs + [job], backup_dir)
     return job_id
 
 
 def update_job(cfg: Config, job_id: str, script: str, name: str, args: str,
-               schedule: Schedule, backup_dir: Path) -> None:
+               schedule: Schedule, backup_dir: Path, *,
+               more: tuple[Script, ...] = (), pause_seconds: int = 0) -> None:
     """Replace everything of a page job but its id."""
     jobs = _page_jobs(cfg)
     i = _index(cfg, jobs, job_id)
-    validate(script, name, args)
-    jobs[i] = PageJob(job_id, name, script, args, schedule)
+    jobs[i] = _checked(PageJob(job_id, name, script, args, schedule,
+                               tuple(more), pause_seconds))
     _save(cfg, jobs, backup_dir)
 
 
@@ -6715,6 +7491,10 @@ FILES['jobs.example.toml'] = r'''# Control Center job definitions. Copy to jobs.
 # - Output paths in the checks below are taken from each project's README and
 #   MUST be confirmed against the project before the first real run.
 # - No recursive globs ('**'): only '*' and '?' within one folder.
+# - Steps run in order; a step starts only when the one before succeeded.
+#   Optional per job: pause_seconds = 10 waits that long before each step
+#   after the first (a network drive may need a moment to show new files).
+#   Optional per step: cwd = '...' runs that step in another folder.
 
 [settings]
 # `projects` must be a drive-letter path (X:\...), not a UNC path (\\server\...):

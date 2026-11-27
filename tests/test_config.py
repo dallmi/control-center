@@ -490,3 +490,36 @@ def test_broken_main_file_stays_fatal_with_ui_file(tmp_path):
     _write_ui(tmp_path, UI_JOB_PAGE)
     with pytest.raises(ConfigError):
         load_config(write_config(tmp_path, "[[job]]\nid = 'a'\n"))
+
+
+# ------------------------------------------------ step folders, pause between steps
+
+def test_step_cwd_and_pause_seconds(tmp_path):
+    p = write_config(tmp_path, job_block(
+        steps="[ { name = 'S', cmd = 'a.py', cwd = '{projects}\\y' },"
+              " { name = 'T', cmd = 'b.py' } ]",
+        pause_seconds="15"))
+    job = load_config(p, env=ENV).job("j1")
+    assert str(job.steps[0].cwd) == f"{tmp_path}\\y"
+    assert job.steps[1].cwd is None  # runs in the job's folder
+    assert job.pause_seconds == 15
+
+
+def test_pause_seconds_defaults_to_none(tmp_path):
+    job = load_config(write_config(tmp_path, job_block()), env=ENV).job("j1")
+    assert job.pause_seconds == 0 and job.steps[0].cwd is None
+
+
+@pytest.mark.parametrize("value", ["-1", "3601", "1.5", "'10'", "true"])
+def test_pause_seconds_rejects(tmp_path, value):
+    p = write_config(tmp_path, job_block(pause_seconds=value))
+    with pytest.raises(ConfigError, match="pause_seconds"):
+        load_config(p, env=ENV)
+
+
+def test_step_cwd_must_be_text_and_expandable(tmp_path):
+    for steps in ("[ { name = 'S', cmd = 'a.py', cwd = 5 } ]",
+                  "[ { name = 'S', cmd = 'a.py', cwd = '{nope}' } ]"):
+        with pytest.raises(ConfigError, match="cwd"):
+            load_config(write_config(tmp_path, job_block(steps=steps)),
+                        env=ENV)

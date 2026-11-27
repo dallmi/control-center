@@ -107,7 +107,7 @@ class _Run:
         """Set the final outcome and save it; never raises OSError, so the
         caller still releases the locks and notifies the real outcome."""
         for s in self.rec.steps:
-            if s.status == "pending":
+            if s.status in ("pending", "waiting"):
                 s.status = "not_run"
         self.rec.outcome = outcome
         self.rec.reason = reason
@@ -160,6 +160,9 @@ class _Run:
                 if self.cancel_requested():
                     self.finish("cancelled", "cancelled by user")
                     return
+                if i and job.pause_seconds and self.pause(i, step, log):
+                    self.finish("cancelled", "cancelled by user")
+                    return
                 failure = self.run_step(i, step, log)
                 if failure is not None:
                     self.finish(*failure)
@@ -199,6 +202,28 @@ class _Run:
             self.store.write_seen(job.id, ids)
         self.finish("succeeded")
 
+    def pause(self, i: int, step: Step, log: BinaryIO) -> bool:
+        """Wait job.pause_seconds before step i: a network drive may need a
+        moment to show what the step before wrote. The step shows as
+        "waiting" meanwhile. Returns True when the run was cancelled."""
+        seconds = self.job.pause_seconds
+        log.write(f"--- waiting {seconds}s before {step.name} ---\n"
+                  .encode("utf-8"))
+        log.flush()
+        self.rec.steps[i].status = "waiting"
+        self.beat()
+        every = HEARTBEAT_EVERY.total_seconds()
+        end = self.monotonic() + seconds
+        while True:
+            left = end - self.monotonic()
+            if left <= 0:
+                return False
+            time.sleep(min(self.poll_seconds, left))
+            if self.monotonic() - self.last_beat >= every:
+                self.beat()
+            if self.cancel_requested():
+                return True
+
     def run_step(self, i: int, step: Step,
                  log: BinaryIO) -> tuple[str, str] | None:
         """Run one step; return (outcome, reason) when the run must end."""
@@ -213,7 +238,8 @@ class _Run:
 
         cmd = self.build(step, self.cfg.settings)
         self.proc = subprocess.Popen(
-            cmd, cwd=self.job.cwd, env=step_env(self.job, os.environ, self.cfg.settings),
+            cmd, cwd=step.cwd or self.job.cwd,
+            env=step_env(self.job, os.environ, self.cfg.settings),
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             **_popen_options())
         cancelled = False

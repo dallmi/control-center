@@ -93,3 +93,12 @@ def test_page_shows_typical_durations():
     assert 'id="durations"' in html
     assert "Typical duration" in html
     assert "data.durations" in html
+
+
+def test_page_has_script_sequences_and_argument_forms():
+    html = PAGE.read_text(encoding="ascii")
+    for marker in ['id="j-scripts"', 'id="j-pause"', "/api/pick-file?multiple=1",
+                   "/api/script-options", "job.scripts", "pause_seconds",
+                   "function dragScript(", "function readArgs(",
+                   "function writeArgs("]:
+        assert marker in html

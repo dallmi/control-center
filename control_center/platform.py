@@ -58,6 +58,8 @@ class Platform(Protocol):
 
     def pick_file(self, initial_dir: str) -> str | None: ...
 
+    def pick_files(self, initial_dir: str) -> list[str]: ...
+
 
 # ------------------------------------------------------------ script builders
 # Pure functions, so they can be tested on any OS. Output is ASCII only.
@@ -227,10 +229,11 @@ def http_status_script(url: str, timeout: float) -> str:
     ]) + "\n"
 
 
-def pick_file_script(initial_dir: str) -> str:
+def pick_file_script(initial_dir: str, multiple: bool = False) -> str:
     """PowerShell that shows a Python-file open dialog in front of every
     window and prints `PICKED:` plus the Base64 of the UTF-8 path (the
-    script itself stays ASCII; a cancelled dialog prints nothing)."""
+    script itself stays ASCII; a cancelled dialog prints nothing). With
+    `multiple` several files can be chosen: one line each."""
     return "\n".join([
         "$ErrorActionPreference = 'Stop'",
         "Add-Type -AssemblyName System.Windows.Forms",
@@ -251,15 +254,19 @@ def pick_file_script(initial_dir: str) -> str:
         "try {",
         "    $dlg = New-Object System.Windows.Forms.OpenFileDialog",
         "    $dlg.Filter = 'Python files (*.py)|*.py'",
-        "    $dlg.Title = 'Choose a Python script'",
+        "    $dlg.Title = 'Choose Python scripts'" if multiple
+        else "    $dlg.Title = 'Choose a Python script'",
+        "    $dlg.Multiselect = $true" if multiple
+        else "    $dlg.Multiselect = $false",
         "    if ($dir -and (Test-Path -LiteralPath $dir -PathType Container))"
         " { $dlg.InitialDirectory = $dir }",
         "    if ($dlg.ShowDialog($owner) -eq "
         "[System.Windows.Forms.DialogResult]::OK) {",
-        "        $bytes = [System.Text.Encoding]::UTF8.GetBytes("
-        "$dlg.FileName)",
-        "        Write-Output ('PICKED:' + "
+        "        foreach ($name in $dlg.FileNames) {",
+        "            $bytes = [System.Text.Encoding]::UTF8.GetBytes($name)",
+        "            Write-Output ('PICKED:' + "
         "[System.Convert]::ToBase64String($bytes))",
+        "        }",
         "    }",
         "} finally {",
         "    $owner.Dispose()",
@@ -270,15 +277,22 @@ def pick_file_script(initial_dir: str) -> str:
 _PICKED_RE = re.compile(r"^PICKED:([A-Za-z0-9+/=]+)\s*$", re.MULTILINE)
 
 
+def parse_pick_outputs(stdout: str | None) -> list[str]:
+    """Every path printed by pick_file_script, in its order."""
+    paths = []
+    for m in _PICKED_RE.finditer(stdout or ""):
+        try:
+            paths.append(base64.b64decode(m.group(1), validate=True)
+                         .decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+    return paths
+
+
 def parse_pick_output(stdout: str | None) -> str | None:
-    """The path printed by pick_file_script, else None."""
-    m = _PICKED_RE.search(stdout or "")
-    if m is None:
-        return None
-    try:
-        return base64.b64decode(m.group(1), validate=True).decode("utf-8")
-    except (ValueError, UnicodeDecodeError):
-        return None
+    """The (first) path printed by pick_file_script, else None."""
+    paths = parse_pick_outputs(stdout)
+    return paths[0] if paths else None
 
 
 _STATUS_RE = re.compile(r"^STATUS ([0-9]{3})\s*$", re.MULTILINE)
@@ -412,6 +426,16 @@ class WindowsPlatform:
         except Exception:  # timeout, PowerShell missing: no choice made
             return None
         return parse_pick_output(r.stdout)
+
+    def pick_files(self, initial_dir: str) -> list[str]:
+        """Like pick_file, but several files may be chosen; [] when
+        cancelled, timed out or failed."""
+        try:
+            r = self._run_ps(pick_file_script(initial_dir, multiple=True),
+                             timeout=600)
+        except Exception:
+            return []
+        return parse_pick_outputs(r.stdout)
 
     def notify(self, title: str, body: str) -> None:
         try:
@@ -561,7 +585,13 @@ class PosixPlatform:
         return default_http_get(url, timeout)
 
     def pick_file(self, initial_dir: str) -> str | None:
-        return os.environ.get("CONTROL_CENTER_PICK")
+        paths = self.pick_files(initial_dir)
+        return paths[0] if paths else None
+
+    def pick_files(self, initial_dir: str) -> list[str]:
+        """Development: the paths in CONTROL_CENTER_PICK (os.pathsep apart)."""
+        picked = os.environ.get("CONTROL_CENTER_PICK") or ""
+        return [p for p in picked.split(os.pathsep) if p]
 
     def create_startup_shortcut(self, name: str, target: str, arguments: str,
                                 workdir: str) -> None:

@@ -433,7 +433,7 @@ def test_pick_file_endpoint(env):
     client, plat, _, _ = env
     plat.picked = "D:\\Tools\\x.py"
     assert client.json("POST", "/api/pick-file") == (
-        200, {"path": "D:\\Tools\\x.py"})
+        200, {"path": "D:\\Tools\\x.py", "paths": ["D:\\Tools\\x.py"]})
     assert len(plat.pick_dirs) == 1
     plat.picked = None
     assert client.json("POST", "/api/pick-file") == (200, {"cancelled": True})
@@ -663,3 +663,91 @@ def test_schedule_preview_changes_nothing_and_needs_the_header(env):
     assert (tmp_path / "jobs.toml").read_bytes() == before
     assert plat.tasks == {}
     assert client.call("POST", "/api/schedule/preview", body, header=False)[0] == 403
+
+
+# ------------------------------------------------ script sequences, script options
+
+def test_pick_several_files_sorted_by_name(env):
+    client, plat, _, _ = env
+    plat.picked_many = ["D:\\b\\02_clean.py", "D:\\a\\10_publish.py",
+                        "D:\\c\\01_export.py"]
+    status, data = client.json("POST", "/api/pick-file?multiple=1")
+    assert status == 200
+    assert data["paths"] == ["D:\\c\\01_export.py", "D:\\b\\02_clean.py",
+                             "D:\\a\\10_publish.py"]
+    assert data["path"] == data["paths"][0]
+    plat.picked_many = []
+    assert client.json("POST", "/api/pick-file?multiple=1") == (
+        200, {"cancelled": True})
+
+
+def test_ui_job_with_several_scripts(env):
+    client, plat, _, tmp_path = env
+    a, b = _script(tmp_path, "a.py"), _script(tmp_path, "b.py")
+    body = {"name": "Seq", "pause_seconds": 10,
+            "scripts": [{"path": a, "args": "--full"}, {"path": b}],
+            "schedule": {"kind": "manual"}}
+    status, data = client.json("POST", "/api/ui-jobs", body)
+    assert (status, data) == (200, {"id": "a"})
+    _, listing = client.json("GET", "/api/jobs")
+    job = next(j for j in listing["jobs"] if j["job_id"] == "a")
+    assert job["scripts"] == [{"path": a, "args": "--full"},
+                              {"path": b, "args": ""}]
+    assert job["script"] == a and job["args"] == "--full"
+    assert job["pause_seconds"] == 10
+    alpha = next(j for j in listing["jobs"] if j["job_id"] == "alpha")
+    assert alpha["scripts"] == [] and alpha["pause_seconds"] == 0
+
+    body["scripts"].reverse()
+    body["pause_seconds"] = 0
+    assert client.json("PUT", "/api/ui-jobs/a", body)[0] == 200
+    _, listing = client.json("GET", "/api/jobs")
+    job = next(j for j in listing["jobs"] if j["job_id"] == "a")
+    assert [s["path"] for s in job["scripts"]] == [b, a]
+    assert job["pause_seconds"] == 0
+
+
+def test_ui_job_scripts_invalid_400(env):
+    client, _, _, tmp_path = env
+    a = _script(tmp_path, "a.py")
+    base = {"name": "Seq", "schedule": {"kind": "manual"}}
+    for scripts in ([], "a.py", [a], [{"path": 5}], [{"path": a, "args": 1}]):
+        status, data = client.json("POST", "/api/ui-jobs",
+                                   dict(base, scripts=scripts))
+        assert status == 400 and "error" in data, scripts
+    for pause in ("10", 1.5, True, -1, 4000):
+        status, data = client.json("POST", "/api/ui-jobs", dict(
+            base, scripts=[{"path": a}, {"path": a}], pause_seconds=pause))
+        assert status == 400 and "error" in data, pause
+    assert not (tmp_path / "jobs.ui.toml").exists()
+
+
+def test_script_options_endpoint(env):
+    client, _, _, tmp_path = env
+    script = tmp_path / "opts.py"
+    script.write_text(
+        "import argparse\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--full', action='store_true', help='all of it')\n"
+        "p.add_argument('--mode', choices=['a', 'b'])\n", encoding="utf-8")
+    status, data = client.json("POST", "/api/script-options",
+                               {"path": str(script)})
+    assert status == 200 and data["subcommands"] is False
+    assert [(o["name"], o["kind"]) for o in data["options"]] == [
+        ("--full", "flag"), ("--mode", "choice")]
+    assert data["options"][1]["choices"] == ["a", "b"]
+
+
+def test_script_options_rejects_bad_paths_and_survives_missing_files(env):
+    client, _, _, tmp_path = env
+    for path in (5, "", "relative.py", str(tmp_path / "notes.txt")):
+        status, data = client.json("POST", "/api/script-options",
+                                   {"path": path})
+        assert status == 400 and "error" in data, path
+    status, data = client.json("POST", "/api/script-options",
+                               {"path": str(tmp_path / "gone.py")})
+    assert status == 200 and data["options"] == []
+    assert data["error"].startswith("could not read the script")
+    assert client.call("POST", "/api/script-options",
+                       {"path": str(tmp_path / "gone.py")},
+                       header=False)[0] == 403

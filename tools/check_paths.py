@@ -123,7 +123,8 @@ def main():
             if script is None:
                 print("  (no file)  step", i, step.name, "-", step.cmd)
                 continue
-            p = Path(script) if os.path.isabs(script) else cwd / script
+            step_cwd = Path(step.cwd) if getattr(step, "cwd", None) else cwd
+            p = Path(script) if os.path.isabs(script) else step_cwd / script
             print(" ", mark(p.exists()), "step %d %-9s" % (i, step.name[:9]), p)
             if not p.exists():
                 name = script.replace("/", "\\").split("\\")[-1]

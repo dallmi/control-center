@@ -15,6 +15,7 @@ macOS/Linux only (development machine); needs `python` on PATH for the steps.
 from __future__ import annotations
 
 import argparse
+import os
 import random
 import shutil
 import sys
@@ -155,6 +156,45 @@ steps = [
 JOB_DIRS = ("cplan", "search", "geduld", "brightcove", "intranet", "video",
             "headcount", "newsletter")
 
+# Four scripts for a sequence, each with argparse options of every kind the
+# job form turns into controls. {body} is what the script "does".
+SEQ_HEAD = '''"""Demo script of a sequence: takes options, prints, waits, exits."""
+import argparse
+import time
+
+MODES = ["daily", "monthly", "yearly"]
+
+p = argparse.ArgumentParser()
+{options}
+a = p.parse_args()
+print("{label}: started with", vars(a), flush=True)
+for i in range(4):
+    print(f"{label}: part {{i + 1}} of 4", flush=True)
+    time.sleep(1)
+print("{label}: done")
+'''
+SEQ_SCRIPTS = {
+    "01_export_raw.py": (
+        'p.add_argument("--source", choices=["warehouse", "archive"], '
+        'default="warehouse", help="where to read from (default: %(default)s)")\n'
+        'p.add_argument("--month", metavar="YYYY-MM", '
+        'help="month to export; the last finished month when left out")\n'
+        'p.add_argument("--dry-run", action="store_true", help="read only, write nothing")'),
+    "02_clean_data.py": (
+        'p.add_argument("--strict", action="store_true", help="stop at the first bad row")\n'
+        'p.add_argument("--dedupe", action=argparse.BooleanOptionalAction, '
+        'help="remove duplicate rows")\n'
+        'p.add_argument("--limit", type=int, default=0, help="rows to keep, 0 for all")'),
+    "03_build_tables.py": (
+        'p.add_argument("--mode", choices=MODES, default="monthly", help="which tables to build")\n'
+        'p.add_argument("--full", action="store_true", help="rebuild everything, not only what changed")\n'
+        'p.add_argument("--year", type=int, default=2026)\n'
+        'p.add_argument("--only", nargs="+", metavar="TABLE", help="build only these tables")'),
+    "04_publish.py": (
+        'p.add_argument("target", choices=["test", "prod"], help="where to publish")\n'
+        'p.add_argument("--notify", action="store_true", help="send the summary mail")'),
+}
+
 
 def write_app(target: Path, port: int, today) -> None:
     """The package copy, the step script per job folder and jobs.toml."""
@@ -168,6 +208,11 @@ def write_app(target: Path, port: int, today) -> None:
     (projects / "geduld" / "inbox").mkdir(exist_ok=True)
     (projects / "newsletter" / "newsletter_stats.py").write_text(
         STEP_SCRIPT, encoding="utf-8")
+    (projects / "monthend").mkdir(exist_ok=True)
+    for name, options in SEQ_SCRIPTS.items():
+        (projects / "monthend" / name).write_text(
+            SEQ_HEAD.format(options=options, label=name[3:-3]),
+            encoding="utf-8")
     # one holiday inside the board's reach, so its shading shows
     holiday = today + timedelta(days=11)
     while holiday.weekday() >= 5:
@@ -326,6 +371,25 @@ def seed(target: Path, now: datetime) -> None:
     s.run(jid, s.at(today - timedelta(days=5), "14:22"), trigger="manual",
           seconds=50)
 
+    # A sequence: four scripts in order, each only after the one before
+    # succeeded, with a short wait in between.
+    folder = target / "projects" / "monthend"
+    first, *rest = sorted(SEQ_SCRIPTS)
+    seq = ui_jobs.add_job(
+        s.cfg, str(folder / first), "Month-end tables", "--source archive",
+        Schedule("business_day", None, 2, ("06:30",)),
+        target / "state" / "backup",
+        more=tuple(ui_jobs.Script(str(folder / name), args) for name, args in
+                   zip(rest, ("--strict", "--mode monthly --full", "test"))),
+        pause_seconds=5)
+    s.cfg = load_config(target / "jobs.toml")
+    for back in (61, 31):
+        s.run(seq, s.at(today - timedelta(days=back), "06:30"), seconds=900)
+    s.run(seq, s.at(today - timedelta(days=3), "06:30"), "failed",
+          seconds=420, fail_step=2)
+    s.run(seq, s.at(today - timedelta(days=3), "09:10"), trigger="manual",
+          seconds=880)
+
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -337,6 +401,11 @@ def main(argv: list[str]) -> int:
     target = (Path(args.folder).resolve() if args.folder
               else Path(tempfile.mkdtemp(prefix="control-center-demo-")))
     target.mkdir(parents=True, exist_ok=True)
+    # "Add Python job" has no file dialog here: it answers with the demo
+    # sequence scripts unless CONTROL_CENTER_PICK names others.
+    os.environ.setdefault("CONTROL_CENTER_PICK", os.pathsep.join(
+        str(target / "projects" / "monthend" / name)
+        for name in sorted(SEQ_SCRIPTS, reverse=True)))
     now = datetime.now()
     write_app(target, args.port, now.date())
     seed(target, now)
