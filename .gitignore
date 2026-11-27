@@ -21,3 +21,6 @@ Thumbs.db
 # Control Center local state and config
 jobs.toml
 state/
+
+# browser test output (screenshots carry local paths)
+.playwright-mcp/

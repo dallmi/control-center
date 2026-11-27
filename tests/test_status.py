@@ -4,7 +4,7 @@ from pathlib import Path
 from control_center.config import Check, Config, Job, Schedule, Settings, Step
 from control_center.state import RunRecord, StateStore
 from control_center.status import (
-    DueState, due_state, job_statuses, schedule_text,
+    DueState, due_state, job_statuses, next_run, schedule_text,
 )
 from tests.fakes import FakePlatform
 
@@ -304,3 +304,33 @@ def test_name_period_legacy_record_uses_start_rule():
     assert old.periods is None
     assert due_state(j, [old], at("2026-12-06", "10:00"), HOLS).state == "done"
     assert due_state(j, [old], at("2027-01-06", "10:00"), HOLS).state == "overdue"
+
+
+FRI = "2026-11-27"  # Friday
+
+
+def test_next_run_skips_the_rest_of_a_done_day():
+    j = job()  # workdays 07:30, 09:00, 11:00; period day
+    runs = [rec("succeeded", at(FRI, "07:30"))]
+    # done today: the 09:00 and 11:00 attempts skip, so Monday 07:30 is next
+    assert next_run(j, runs, at(FRI, "08:00"), HOLS) == at(MON, "07:30")
+    # not done (failed): the next attempt today
+    assert next_run(j, [rec("failed", at(FRI, "07:30"))], at(FRI, "08:00"),
+                    HOLS) == at(FRI, "09:00")
+
+
+def test_next_run_skips_the_rest_of_a_done_month():
+    j = job(period="month", schedule=GED_S)  # workdays 18:00, period month
+    runs = [rec("succeeded", at("2026-12-01", "18:00"))]
+    assert next_run(j, runs, at("2026-12-02", "10:00"), HOLS) == at("2027-01-01", "18:00")
+
+
+def test_next_run_input_driven_job_keeps_every_attempt():
+    j = job(period="month", schedule=GED_S,
+            pre=(Check("new_file", "*.xlsx", "input"),))
+    runs = [rec("succeeded", at("2026-12-01", "18:00"))]
+    assert next_run(j, runs, at("2026-12-02", "10:00"), HOLS) == at("2026-12-02", "18:00")
+
+
+def test_next_run_manual_is_none():
+    assert next_run(job(schedule=Schedule("manual")), [], at(FRI, "08:00"), HOLS) is None

@@ -42,3 +42,19 @@ def test_page_has_picker_and_job_form():
                    'id="d-delete-job"', "/api/pick-file", "/api/ui-jobs", "ui_error",
                    "addBlocked"]:
         assert marker in html
+
+
+def test_page_shows_next_run_column_with_weekday_date_and_time():
+    html = PAGE.read_text(encoding="ascii")
+    assert "<th>Next run</th>" in html
+    assert "job.next_attempt" in html
+    assert "function stamp(" in html  # "Mon 30.11. 07:30" for last and next run
+
+
+def test_page_declares_each_top_level_name_once():
+    # A second `var X` in the same scope silently replaces the first.
+    import re
+    html = PAGE.read_text(encoding="ascii")
+    names = re.findall(r"^  (?:var|function) ([A-Za-z_$][\w$]*)", html, re.M)
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    assert dupes == []

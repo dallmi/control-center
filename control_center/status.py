@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from control_center.checks import CheckResult, cached_hasher, evaluate_pre
 from control_center.config import (
@@ -64,6 +64,31 @@ def period_done(job: Job, runs: list[RunRecord], now: datetime) -> bool:
                and (month in r.periods if r.periods is not None
                     else r.started >= start)
                for r in runs)
+
+
+def input_driven(job: Job) -> bool:
+    """A job that runs whenever a new input file is there, even in a
+    period that is already done (a replaced export is processed promptly;
+    without new input the attempt ends as no_new_data)."""
+    return any(c.check == "new_file" and c.kind == "input" for c in job.pre)
+
+
+def _next_period_start(period: str, now: datetime) -> datetime:
+    start = period_start(period, now)
+    if period == "month":
+        return (start + timedelta(days=32)).replace(day=1)
+    return start + timedelta(days=1)
+
+
+def next_run(job: Job, runs: list[RunRecord], now: datetime,
+             holidays) -> datetime | None:
+    """The next scheduled attempt that will actually run the job: attempts
+    left in a period that is already done skip (unless the job is input
+    driven), so they are passed over."""
+    after = now
+    if not input_driven(job) and period_done(job, runs, now):
+        after = _next_period_start(job.period, now) - timedelta(seconds=1)
+    return next_attempt(job.schedule, after, holidays)
 
 
 def due_state(job: Job, runs: list[RunRecord], now: datetime,
@@ -237,7 +262,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             due=due_state(job, runs, now, cfg.settings.holidays),
             last=_last(runs),
             running=next((r for r in runs if r.outcome == "running"), None),
-            next_attempt=next_attempt(job.schedule, now, cfg.settings.holidays),
+            next_attempt=next_run(job, runs, now, cfg.settings.holidays),
             unmet=_unmet_now(job, store, platform, hasher),
             follow_up=job.follow_up,
             period=job.period,

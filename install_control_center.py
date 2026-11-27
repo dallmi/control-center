@@ -1937,7 +1937,7 @@ from control_center.config import Config, Job, Settings, Step
 from control_center.periods import is_attempt_day
 from control_center.platform import Platform
 from control_center.state import HEARTBEAT_EVERY, Lock, RunRecord, StateStore
-from control_center.status import month_from_names, period_done
+from control_center.status import input_driven, month_from_names, period_done
 
 FINISH_ATTEMPTS = 5
 FINISH_RETRY_DELAY = 1.0
@@ -1946,13 +1946,6 @@ KILL_RETRY_EVERY = 5.0
 
 def _iso(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
-
-
-def _input_driven(job: Job) -> bool:
-    """A job that runs whenever a new input file is there, even in a
-    period that is already done (a replaced export is processed promptly;
-    without new input the attempt ends as no_new_data)."""
-    return any(c.check == "new_file" and c.kind == "input" for c in job.pre)
 
 
 def _already_done(job: Job, store: StateStore, at: datetime) -> bool:
@@ -2211,7 +2204,7 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
         if not is_attempt_day(job.schedule, at.date(), cfg.settings.holidays):
             print(f"{job.id}: {at.date()} is not an attempt day; nothing to do")
             return None
-        if not _input_driven(job) and _already_done(job, store, at):
+        if not input_driven(job) and _already_done(job, store, at):
             print(f"{job.id}: already succeeded this {job.period}; "
                   "nothing to do")
             return None
@@ -3684,7 +3677,7 @@ section { margin-bottom: var(--sp-5); }
     <div class="ds-table-wrap">
       <table id="jobs" class="ds-table">
         <thead>
-          <tr><th>Job</th><th>Schedule</th><th>Last run</th><th>Outcome</th><th>State</th><th></th></tr>
+          <tr><th>Job</th><th>Schedule</th><th>Last run</th><th>Outcome</th><th>Next run</th><th>State</th><th></th></tr>
         </thead>
         <tbody id="job-rows"></tbody>
       </table>
@@ -3884,6 +3877,17 @@ section { margin-bottom: var(--sp-5); }
     return withClock ? date + " " + clock(d) : date;
   }
 
+  var DAY_ABBR = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+  // "Mon 30.11. 07:30" - weekday, date and time (year only when not this year)
+  function stamp(d) {
+    if (!d) { return DASH; }
+    var ref = state.now || new Date();
+    var date = pad(d.getDate()) + "." + pad(d.getMonth() + 1) + ".";
+    if (d.getFullYear() !== ref.getFullYear()) { date += d.getFullYear(); }
+    return DAY_ABBR[d.getDay()] + " " + date + " " + clock(d);
+  }
+
   function duration(seconds) {
     if (seconds === null || seconds === undefined || isNaN(seconds)) { return ""; }
     var s = Math.max(0, Math.round(seconds));
@@ -4043,13 +4047,16 @@ section { margin-bottom: var(--sp-5); }
       lastCell = when(started) + " " + stepPosition(job.running);
     } else if (job.last) {
       var d = span(job.last.started, job.last.ended);
-      lastCell = when(parseTime(job.last.started)) + (job.last.ended ? " (" + duration(d) + ")" : "");
+      lastCell = stamp(parseTime(job.last.started)) + (job.last.ended ? " (" + duration(d) + ")" : "");
     } else {
       lastCell = "never";
     }
 
     var outcome = job.running ? el("span", { className: "ds-muted", text: DASH })
       : (job.last ? outcomeNode(job.last.outcome) : el("span", { className: "ds-muted", text: DASH }));
+
+    var nextCell = job.next_attempt ? stamp(parseTime(job.next_attempt))
+      : el("span", { className: "ds-muted", text: job.schedule === "manual" ? "manual" : DASH });
 
     var title = null;
     if (job.running) { title = "running"; }
@@ -4069,6 +4076,7 @@ section { margin-bottom: var(--sp-5); }
       el("td", { className: "nowrap", text: job.schedule }),
       el("td", { className: "nowrap" }, [lastCell, lastCheckLine(job)]),
       el("td", {}, [outcome]),
+      el("td", { className: "nowrap" }, [nextCell]),
       el("td", {}, [stateNode(job)]),
       el("td", { className: "action" }, [runBtn])
     ]);
@@ -4078,7 +4086,7 @@ section { margin-bottom: var(--sp-5); }
       var lines = unmet.map(function (u) { return u.detail || (u.check + " " + u.target); });
       body.appendChild(el("tr", {
         className: "sub", onclick: function () { selectJob(job.job_id); }
-      }, [el("td", { colspan: "6", text: lines.join("; ") })]));
+      }, [el("td", { colspan: "7", text: lines.join("; ") })]));
     }
   }
 
@@ -4554,7 +4562,7 @@ FILES['control_center/status.py'] = r'''"""Due state and per-job status (what th
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from control_center.checks import CheckResult, cached_hasher, evaluate_pre
 from control_center.config import (
@@ -4616,6 +4624,31 @@ def period_done(job: Job, runs: list[RunRecord], now: datetime) -> bool:
                and (month in r.periods if r.periods is not None
                     else r.started >= start)
                for r in runs)
+
+
+def input_driven(job: Job) -> bool:
+    """A job that runs whenever a new input file is there, even in a
+    period that is already done (a replaced export is processed promptly;
+    without new input the attempt ends as no_new_data)."""
+    return any(c.check == "new_file" and c.kind == "input" for c in job.pre)
+
+
+def _next_period_start(period: str, now: datetime) -> datetime:
+    start = period_start(period, now)
+    if period == "month":
+        return (start + timedelta(days=32)).replace(day=1)
+    return start + timedelta(days=1)
+
+
+def next_run(job: Job, runs: list[RunRecord], now: datetime,
+             holidays) -> datetime | None:
+    """The next scheduled attempt that will actually run the job: attempts
+    left in a period that is already done skip (unless the job is input
+    driven), so they are passed over."""
+    after = now
+    if not input_driven(job) and period_done(job, runs, now):
+        after = _next_period_start(job.period, now) - timedelta(seconds=1)
+    return next_attempt(job.schedule, after, holidays)
 
 
 def due_state(job: Job, runs: list[RunRecord], now: datetime,
@@ -4789,7 +4822,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             due=due_state(job, runs, now, cfg.settings.holidays),
             last=_last(runs),
             running=next((r for r in runs if r.outcome == "running"), None),
-            next_attempt=next_attempt(job.schedule, now, cfg.settings.holidays),
+            next_attempt=next_run(job, runs, now, cfg.settings.holidays),
             unmet=_unmet_now(job, store, platform, hasher),
             follow_up=job.follow_up,
             period=job.period,

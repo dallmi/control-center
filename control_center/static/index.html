@@ -110,7 +110,7 @@ section { margin-bottom: var(--sp-5); }
     <div class="ds-table-wrap">
       <table id="jobs" class="ds-table">
         <thead>
-          <tr><th>Job</th><th>Schedule</th><th>Last run</th><th>Outcome</th><th>State</th><th></th></tr>
+          <tr><th>Job</th><th>Schedule</th><th>Last run</th><th>Outcome</th><th>Next run</th><th>State</th><th></th></tr>
         </thead>
         <tbody id="job-rows"></tbody>
       </table>
@@ -310,6 +310,17 @@ section { margin-bottom: var(--sp-5); }
     return withClock ? date + " " + clock(d) : date;
   }
 
+  var DAY_ABBR = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+  // "Mon 30.11. 07:30" - weekday, date and time (year only when not this year)
+  function stamp(d) {
+    if (!d) { return DASH; }
+    var ref = state.now || new Date();
+    var date = pad(d.getDate()) + "." + pad(d.getMonth() + 1) + ".";
+    if (d.getFullYear() !== ref.getFullYear()) { date += d.getFullYear(); }
+    return DAY_ABBR[d.getDay()] + " " + date + " " + clock(d);
+  }
+
   function duration(seconds) {
     if (seconds === null || seconds === undefined || isNaN(seconds)) { return ""; }
     var s = Math.max(0, Math.round(seconds));
@@ -469,13 +480,16 @@ section { margin-bottom: var(--sp-5); }
       lastCell = when(started) + " " + stepPosition(job.running);
     } else if (job.last) {
       var d = span(job.last.started, job.last.ended);
-      lastCell = when(parseTime(job.last.started)) + (job.last.ended ? " (" + duration(d) + ")" : "");
+      lastCell = stamp(parseTime(job.last.started)) + (job.last.ended ? " (" + duration(d) + ")" : "");
     } else {
       lastCell = "never";
     }
 
     var outcome = job.running ? el("span", { className: "ds-muted", text: DASH })
       : (job.last ? outcomeNode(job.last.outcome) : el("span", { className: "ds-muted", text: DASH }));
+
+    var nextCell = job.next_attempt ? stamp(parseTime(job.next_attempt))
+      : el("span", { className: "ds-muted", text: job.schedule === "manual" ? "manual" : DASH });
 
     var title = null;
     if (job.running) { title = "running"; }
@@ -495,6 +509,7 @@ section { margin-bottom: var(--sp-5); }
       el("td", { className: "nowrap", text: job.schedule }),
       el("td", { className: "nowrap" }, [lastCell, lastCheckLine(job)]),
       el("td", {}, [outcome]),
+      el("td", { className: "nowrap" }, [nextCell]),
       el("td", {}, [stateNode(job)]),
       el("td", { className: "action" }, [runBtn])
     ]);
@@ -504,7 +519,7 @@ section { margin-bottom: var(--sp-5); }
       var lines = unmet.map(function (u) { return u.detail || (u.check + " " + u.target); });
       body.appendChild(el("tr", {
         className: "sub", onclick: function () { selectJob(job.job_id); }
-      }, [el("td", { colspan: "6", text: lines.join("; ") })]));
+      }, [el("td", { colspan: "7", text: lines.join("; ") })]));
     }
   }
 

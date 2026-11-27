@@ -20,7 +20,7 @@ from control_center.config import Config, Job, Settings, Step
 from control_center.periods import is_attempt_day
 from control_center.platform import Platform
 from control_center.state import HEARTBEAT_EVERY, Lock, RunRecord, StateStore
-from control_center.status import month_from_names, period_done
+from control_center.status import input_driven, month_from_names, period_done
 
 FINISH_ATTEMPTS = 5
 FINISH_RETRY_DELAY = 1.0
@@ -29,13 +29,6 @@ KILL_RETRY_EVERY = 5.0
 
 def _iso(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
-
-
-def _input_driven(job: Job) -> bool:
-    """A job that runs whenever a new input file is there, even in a
-    period that is already done (a replaced export is processed promptly;
-    without new input the attempt ends as no_new_data)."""
-    return any(c.check == "new_file" and c.kind == "input" for c in job.pre)
 
 
 def _already_done(job: Job, store: StateStore, at: datetime) -> bool:
@@ -294,7 +287,7 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
         if not is_attempt_day(job.schedule, at.date(), cfg.settings.holidays):
             print(f"{job.id}: {at.date()} is not an attempt day; nothing to do")
             return None
-        if not _input_driven(job) and _already_done(job, store, at):
+        if not input_driven(job) and _already_done(job, store, at):
             print(f"{job.id}: already succeeded this {job.period}; "
                   "nothing to do")
             return None
