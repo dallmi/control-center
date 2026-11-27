@@ -309,6 +309,12 @@ def test_pick_file_script_is_ascii_and_safe():
     assert "OpenFileDialog" in s and "TopMost" in s
     assert "ToBase64String" in s
     assert "Python files (*.py)|*.py" in s
+    # hidden but not parked off-screen (the dialog centres on its owner)
+    for part in ("$owner.Opacity = 0", "$owner.ShowInTaskbar = $false",
+                 "$owner.StartPosition = 'CenterScreen'",
+                 "$owner.TopMost = $true"):
+        assert part in s
+    assert "-32000" not in s and "Location" not in s
 
 
 def test_parse_pick_output():
