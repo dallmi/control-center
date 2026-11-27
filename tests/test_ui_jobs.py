@@ -48,6 +48,10 @@ def _backups(backup_dir):
         if backup_dir.exists() else []
 
 
+def test_make_id_ignores_case_of_taken():
+    assert make_id("report", {"Report"}) == "report_2"
+
+
 def test_make_id():
     assert make_id("Export Report", set()) == "export_report"
     assert make_id("export-report", {"export-report"}) == "export-report_2"

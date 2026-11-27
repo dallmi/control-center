@@ -15,6 +15,8 @@ def reminder_lines(cfg: Config, store: StateStore, now: datetime,
     """Lines for the reminder; `since` None means all retained history."""
     hols = cfg.settings.holidays
     lines: list[str] = []
+    if cfg.ui_error:
+        lines.append(f"Jobs added in the page are not loaded: {cfg.ui_error}")
     for job in cfg.jobs:
         runs = store.runs(job.id, now)
         due = due_state(job, runs, now, hols)

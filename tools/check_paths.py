@@ -92,6 +92,8 @@ def main():
     except ConfigError as e:
         print("CONFIG ERROR:", e)
         return 1
+    if cfg.ui_error:
+        print("JOBS.UI.TOML ERROR:", cfg.ui_error)
     s = cfg.settings
     try:
         from control_center.commands import activation_script

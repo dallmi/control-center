@@ -103,7 +103,11 @@ Mon..Sun), monthly on day N and monthly on the Nth business day, each with one
 or more times (add or remove a row per time). A selected-weekdays schedule is
 stored as, for example,
 `schedule = { weekdays = ['tue', 'thu'], times = ['07:30'] }` and registered as
-one weekly trigger per time on those days.
+one weekly trigger per time on those days. Holidays do not apply to
+selected-weekdays schedules: they run on every ticked weekday.
+
+A page job runs in the script's folder, in the Analytics conda environment;
+it counts as succeeded when the script exits with code 0.
 
 ### In jobs.toml
 

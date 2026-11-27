@@ -120,3 +120,12 @@ def test_corrected_november_run_keeps_december_reminder(tmp_path):
     lines = reminder_lines(cfg, store, at("2026-12-06", "10:00"), None)
     assert len(lines) == 1
     assert lines[0].startswith("GEDULD not run this month")
+
+
+def test_ui_error_adds_reminder_line(tmp_path):
+    from dataclasses import replace
+    cfg, store = make(tmp_path, [])
+    cfg = replace(cfg, ui_error="jobs.ui.toml: invalid TOML")
+    lines = reminder_lines(cfg, store, NOW, None)
+    assert lines == ["Jobs added in the page are not loaded: "
+                     "jobs.ui.toml: invalid TOML"]

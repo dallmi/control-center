@@ -365,7 +365,7 @@ def _decode(path: Path, data: bytes) -> str:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError as e:
         raise ConfigError(f"{path.name}: not UTF-8 (byte {e.start}) - "
-                          "save jobs.toml as UTF-8") from e
+                          f"save {path.name} as UTF-8") from e
 
 
 def _load_ui_jobs(ui_path: Path, ctx, env, taken: set[str]) -> list[Job]:
@@ -420,7 +420,9 @@ def load_config(path: Path, env: Mapping[str, str] | None = None,
     try:
         jobs += _load_ui_jobs(ui_path, ctx, env, seen)
     except (ConfigError, OSError, tomllib.TOMLDecodeError) as e:
-        ui_error = f"{UI_JOBS_FILE}: {e}"
+        msg = str(e)
+        ui_error = (msg if msg.startswith(f"{UI_JOBS_FILE}: ")
+                    else f"{UI_JOBS_FILE}: {msg}")
     return Config(path, settings, tuple(jobs), ui_error)
 
 

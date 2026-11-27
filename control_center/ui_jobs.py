@@ -62,10 +62,11 @@ def page_job(job: Job) -> PageJob:
 def make_id(stem: str, taken: set[str]) -> str:
     """A job id from a file stem, unique among `taken`."""
     base = re.sub(r"[^a-z0-9_-]", "_", stem.lower()).strip("_") or "job"
-    if base not in taken:
+    low = {t.lower() for t in taken}  # Task Scheduler/NTFS ignore case
+    if base not in low:
         return base
     n = 2
-    while f"{base}_{n}" in taken:
+    while f"{base}_{n}" in low:
         n += 1
     return f"{base}_{n}"
 

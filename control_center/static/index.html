@@ -422,6 +422,8 @@ section { margin-bottom: var(--sp-5); }
 
   // ------------------------------------------------------------ job table
 
+  var addBlocked = false;  // jobs.toml/jobs.ui.toml unusable: no new page jobs
+
   function renderJobs(data) {
     var banner = $("banner");
     clear(banner);
@@ -433,6 +435,10 @@ section { margin-bottom: var(--sp-5); }
       banner.appendChild(document.createTextNode(data.ui_error));
     }
     banner.hidden = !(data.config_error || data.ui_error);
+    var addBtn = $("add-job"), blocked = data.config_error || data.ui_error;
+    addBlocked = !!blocked;
+    addBtn.disabled = addBlocked;
+    addBtn.title = blocked ? "Fix the error shown above first." : "";
 
     var body = $("job-rows");
     clear(body);
@@ -819,7 +825,7 @@ section { margin-bottom: var(--sp-5); }
     var res = null, problem = "";
     try { res = await api("POST", "/api/pick-file"); }
     catch (e) { problem = "Could not reach the server: " + e.message; }
-    PICK_BUTTONS.forEach(function (id) { $(id).disabled = false; });
+    PICK_BUTTONS.forEach(function (id) { $(id).disabled = id === "add-job" && addBlocked; });
     button.textContent = label;
     if (res && !res.ok) { problem = "File dialog: " + errorText(res); }
     if (problem) {

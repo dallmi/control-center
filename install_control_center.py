@@ -189,6 +189,8 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
             return 1
         print("registered: " + (", ".join(result.registered) or "-"))
         print("removed: " + (", ".join(result.removed) or "-"))
+        if cfg.ui_error:
+            print(f"warning: {cfg.ui_error}")
         return 0
     except ConfigError as err:
         print(f"configuration error: {err}")
@@ -1059,7 +1061,7 @@ def _decode(path: Path, data: bytes) -> str:
         return data.decode("utf-8-sig")
     except UnicodeDecodeError as e:
         raise ConfigError(f"{path.name}: not UTF-8 (byte {e.start}) - "
-                          "save jobs.toml as UTF-8") from e
+                          f"save {path.name} as UTF-8") from e
 
 
 def _load_ui_jobs(ui_path: Path, ctx, env, taken: set[str]) -> list[Job]:
@@ -1114,7 +1116,9 @@ def load_config(path: Path, env: Mapping[str, str] | None = None,
     try:
         jobs += _load_ui_jobs(ui_path, ctx, env, seen)
     except (ConfigError, OSError, tomllib.TOMLDecodeError) as e:
-        ui_error = f"{UI_JOBS_FILE}: {e}"
+        msg = str(e)
+        ui_error = (msg if msg.startswith(f"{UI_JOBS_FILE}: ")
+                    else f"{UI_JOBS_FILE}: {msg}")
     return Config(path, settings, tuple(jobs), ui_error)
 
 
@@ -1861,6 +1865,8 @@ def reminder_lines(cfg: Config, store: StateStore, now: datetime,
     """Lines for the reminder; `since` None means all retained history."""
     hols = cfg.settings.holidays
     lines: list[str] = []
+    if cfg.ui_error:
+        lines.append(f"Jobs added in the page are not loaded: {cfg.ui_error}")
     for job in cfg.jobs:
         runs = store.runs(job.id, now)
         due = due_state(job, runs, now, hols)
@@ -3990,6 +3996,8 @@ section { margin-bottom: var(--sp-5); }
 
   // ------------------------------------------------------------ job table
 
+  var addBlocked = false;  // jobs.toml/jobs.ui.toml unusable: no new page jobs
+
   function renderJobs(data) {
     var banner = $("banner");
     clear(banner);
@@ -4001,6 +4009,10 @@ section { margin-bottom: var(--sp-5); }
       banner.appendChild(document.createTextNode(data.ui_error));
     }
     banner.hidden = !(data.config_error || data.ui_error);
+    var addBtn = $("add-job"), blocked = data.config_error || data.ui_error;
+    addBlocked = !!blocked;
+    addBtn.disabled = addBlocked;
+    addBtn.title = blocked ? "Fix the error shown above first." : "";
 
     var body = $("job-rows");
     clear(body);
@@ -4387,7 +4399,7 @@ section { margin-bottom: var(--sp-5); }
     var res = null, problem = "";
     try { res = await api("POST", "/api/pick-file"); }
     catch (e) { problem = "Could not reach the server: " + e.message; }
-    PICK_BUTTONS.forEach(function (id) { $(id).disabled = false; });
+    PICK_BUTTONS.forEach(function (id) { $(id).disabled = id === "add-job" && addBlocked; });
     button.textContent = label;
     if (res && !res.ok) { problem = "File dialog: " + errorText(res); }
     if (problem) {
@@ -4855,10 +4867,11 @@ def page_job(job: Job) -> PageJob:
 def make_id(stem: str, taken: set[str]) -> str:
     """A job id from a file stem, unique among `taken`."""
     base = re.sub(r"[^a-z0-9_-]", "_", stem.lower()).strip("_") or "job"
-    if base not in taken:
+    low = {t.lower() for t in taken}  # Task Scheduler/NTFS ignore case
+    if base not in low:
         return base
     n = 2
-    while f"{base}_{n}" in taken:
+    while f"{base}_{n}" in low:
         n += 1
     return f"{base}_{n}"
 

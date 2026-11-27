@@ -115,6 +115,16 @@ def test_sync_schedules_prints_result(tmp_path, capsys):
     assert "removed: -" in out
 
 
+def test_sync_schedules_prints_ui_error(tmp_path, capsys):
+    write_config(tmp_path, job_toml("ok", "print('x')"))
+    (tmp_path / "jobs.ui.toml").write_text("[[job]]\nid = ",
+                                           encoding="utf-8")
+    plat = FakePlatform()
+    assert cli.main(["sync-schedules"], platform=plat, app_dir=tmp_path) == 0
+    out = capsys.readouterr().out
+    assert "warning: jobs.ui.toml: " in out
+
+
 def test_sync_schedules_runtime_error_exits_1(tmp_path, capsys):
     write_config(tmp_path, job_toml("ok", "print('x')"))
     plat = FakePlatform()

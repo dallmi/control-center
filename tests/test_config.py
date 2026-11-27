@@ -470,6 +470,15 @@ def test_broken_ui_file_degrades(tmp_path, ui_text):
     assert cfg.ui_error.startswith("jobs.ui.toml: ")
 
 
+def test_non_utf8_ui_file_error_names_ui_file_once(tmp_path):
+    (tmp_path / "jobs.ui.toml").write_bytes(b"a\xff\xfe = 1\n")
+    cfg = load_config(write_config(tmp_path, UI_JOB_A))
+    assert [j.id for j in cfg.jobs] == ["a"]
+    assert cfg.ui_error == ("jobs.ui.toml: not UTF-8 (byte 1) - "
+                            "save jobs.ui.toml as UTF-8")
+    assert cfg.ui_error.count("jobs.ui.toml: ") == 1
+
+
 def test_unknown_job_names_ui_error(tmp_path):
     _write_ui(tmp_path, "[[job]]\nid = ")
     cfg = load_config(write_config(tmp_path, UI_JOB_A))

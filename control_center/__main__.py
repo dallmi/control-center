@@ -171,6 +171,8 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
             return 1
         print("registered: " + (", ".join(result.registered) or "-"))
         print("removed: " + (", ".join(result.removed) or "-"))
+        if cfg.ui_error:
+            print(f"warning: {cfg.ui_error}")
         return 0
     except ConfigError as err:
         print(f"configuration error: {err}")
