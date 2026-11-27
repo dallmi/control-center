@@ -6,7 +6,7 @@ import os
 import re
 import sys
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -16,10 +16,11 @@ from control_center.config import (
     UI_JOBS_FILE, Config, ConfigError, Schedule, load_config, parse_schedule,
     save_schedule,
 )
+from control_center.periods import next_attempt
 from control_center.platform import Platform
 from control_center.scheduler import sync_schedules
 from control_center.state import StateStore, machine_id
-from control_center.status import job_statuses, schedule_text
+from control_center.status import UPCOMING_DAYS, job_statuses, schedule_text
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
@@ -33,6 +34,7 @@ MAX_TAIL = 5000
 MAX_BODY = 64 * 1024
 MAX_DRAIN = 1024 * 1024
 TAIL_WINDOW = 256 * 1024
+PREVIEW_RUNS = 5  # next attempts a schedule preview lists
 
 
 class _Reply(Exception):
@@ -232,6 +234,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._pick_file()
             if segs == ["api", "ui-jobs"]:
                 return self._ui_job_write(None)
+            if segs == ["api", "schedule", "preview"]:
+                return self._schedule_preview()
         elif method == "PUT":
             if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
                 return self._ui_job_write(segs[2])
@@ -246,15 +250,38 @@ class _Handler(BaseHTTPRequestHandler):
     def _jobs(self) -> dict:
         srv = self.server
         now = srv.now()
+        # last day the listing plans attempts for (JobStatus.upcoming)
+        horizon = (now.date() + timedelta(days=UPCOMING_DAYS)).isoformat()
         try:
             cfg = self._config()
         except ConfigError as e:
             return {"jobs": [], "now": now.isoformat(timespec="seconds"),
-                    "config_error": str(e), "ui_error": None}
+                    "config_error": str(e), "ui_error": None, "holidays": [],
+                    "horizon": horizon}
         jobs = job_statuses(cfg, srv.store, srv.platform, now)
         return {"jobs": [j.to_dict() for j in jobs],
                 "now": now.isoformat(timespec="seconds"),
-                "config_error": None, "ui_error": cfg.ui_error}
+                "config_error": None, "ui_error": cfg.ui_error,
+                "holidays": sorted(d.isoformat()
+                                   for d in cfg.settings.holidays),
+                "horizon": horizon}
+
+    def _schedule_preview(self) -> dict:
+        """What a schedule would do, without saving it: its text and the
+        next attempts from now."""
+        sched = _schedule_from_body(self._body_json())
+        try:
+            holidays = self._config().settings.holidays
+        except ConfigError:
+            holidays = frozenset()
+        upcoming = []
+        after = self.server.now()
+        for _ in range(PREVIEW_RUNS):
+            after = next_attempt(sched, after, holidays)
+            if after is None:
+                break
+            upcoming.append(after.isoformat(timespec="seconds"))
+        return {"schedule": schedule_text(sched), "next": upcoming}
 
     def _job_runs(self, job_id: str) -> dict:
         self._require_job(job_id)

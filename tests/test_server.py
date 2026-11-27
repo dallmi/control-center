@@ -603,3 +603,57 @@ def test_delete_bad_host_rejected(env):
     status, _, _ = client.call("DELETE", f"/api/ui-jobs/{jid}",
                                host="evil.example:80")
     assert status == 403
+
+
+# ------------------------------------------------ board data, schedule preview
+
+def test_jobs_listing_carries_board_data(env):
+    client, _, store, _ = env
+    r = store.new_run("alpha", "manual", ["Go"], 1, datetime(2026, 11, 30, 9, 0))
+    r.outcome = "succeeded"
+    r.ended = datetime(2026, 11, 30, 9, 2)
+    store.save(r)
+    _, data = client.json("GET", "/api/jobs")
+    assert data["holidays"] == []
+    assert data["horizon"] == "2027-01-31"  # 62 days after NOW
+    (job,) = data["jobs"]
+    assert job["upcoming"] == []  # manual schedule
+    assert [(x["run_id"], x["outcome"]) for x in job["recent"]] == [
+        (r.run_id, "succeeded")]
+
+
+def test_jobs_listing_lists_holidays(env):
+    client, _, _, tmp_path = env
+    write_config(tmp_path, JOB, "holidays = ['2026-12-25', '2026-12-24']")
+    _, data = client.json("GET", "/api/jobs")
+    assert data["holidays"] == ["2026-12-24", "2026-12-25"]
+
+
+def test_schedule_preview_lists_the_next_runs(env):
+    client, _, _, _ = env  # NOW is Monday 30 Nov 2026, 10:00
+    status, data = client.json("POST", "/api/schedule/preview", {
+        "kind": "weekdays", "weekdays": ["tue", "thu"], "times": ["07:30"]})
+    assert status == 200
+    assert data["schedule"] == "Tue, Thu 07:30"
+    assert data["next"] == ["2026-12-01T07:30:00", "2026-12-03T07:30:00",
+                            "2026-12-08T07:30:00", "2026-12-10T07:30:00",
+                            "2026-12-15T07:30:00"]
+
+
+def test_schedule_preview_manual_and_invalid(env):
+    client, _, _, _ = env
+    assert client.json("POST", "/api/schedule/preview", {"kind": "manual"}) == (
+        200, {"schedule": "manual", "next": []})
+    status, data = client.json("POST", "/api/schedule/preview", {
+        "kind": "days", "days": "business", "times": ["7.30"]})
+    assert status == 400 and "error" in data
+
+
+def test_schedule_preview_changes_nothing_and_needs_the_header(env):
+    client, plat, _, tmp_path = env
+    before = (tmp_path / "jobs.toml").read_bytes()
+    body = {"kind": "days", "days": "daily", "times": ["06:00"]}
+    assert client.json("POST", "/api/schedule/preview", body)[0] == 200
+    assert (tmp_path / "jobs.toml").read_bytes() == before
+    assert plat.tasks == {}
+    assert client.call("POST", "/api/schedule/preview", body, header=False)[0] == 403

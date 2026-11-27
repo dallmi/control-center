@@ -5,6 +5,7 @@ from control_center.config import Check, Config, Job, Schedule, Settings, Step
 from control_center.state import RunRecord, StateStore
 from control_center.status import (
     DueState, due_state, job_statuses, next_run, schedule_text,
+    upcoming_runs,
 )
 from tests.fakes import FakePlatform
 
@@ -334,3 +335,71 @@ def test_next_run_input_driven_job_keeps_every_attempt():
 
 def test_next_run_manual_is_none():
     assert next_run(job(schedule=Schedule("manual")), [], at(FRI, "08:00"), HOLS) is None
+
+
+# ------------------------------------------------ board data: upcoming, recent
+
+def test_upcoming_runs_starts_with_the_next_run_and_skips_a_done_day():
+    j = job()  # workdays 07:30, 09:00, 11:00; period day
+    runs = [rec("succeeded", at(FRI, "07:30"))]
+    up = upcoming_runs(j, runs, at(FRI, "08:00"), HOLS, days=4)
+    assert up[0] == next_run(j, runs, at(FRI, "08:00"), HOLS) == at(MON, "07:30")
+    assert up[:4] == [at(MON, "07:30"), at(MON, "09:00"), at(MON, "11:00"),
+                      at("2026-12-01", "07:30")]
+    # not done: the rest of today is still ahead
+    failed = [rec("failed", at(FRI, "07:30"))]
+    assert upcoming_runs(j, failed, at(FRI, "08:00"), HOLS, days=0) == [
+        at(FRI, "09:00"), at(FRI, "11:00")]
+
+
+def test_upcoming_runs_done_month_resumes_next_month():
+    j = job(period="month", schedule=GED_S)
+    runs = [rec("succeeded", at("2026-12-01", "18:00"))]
+    up = upcoming_runs(j, runs, at("2026-12-30", "10:00"), HOLS, days=5)
+    assert up == [at("2027-01-01", "18:00"), at("2027-01-04", "18:00")]
+
+
+def test_upcoming_runs_input_driven_keeps_every_attempt_and_manual_has_none():
+    j = job(period="month", schedule=GED_S,
+            pre=(Check("new_file", "*.xlsx", "input"),))
+    runs = [rec("succeeded", at("2026-12-01", "18:00"))]
+    assert upcoming_runs(j, runs, at("2026-12-02", "10:00"), HOLS, days=1) == [
+        at("2026-12-02", "18:00"), at("2026-12-03", "18:00")]
+    assert upcoming_runs(job(schedule=Schedule("manual")), [],
+                         at(FRI, "08:00"), HOLS) == []
+
+
+def test_upcoming_runs_is_capped():
+    assert len(upcoming_runs(job(), [], at(FRI, "08:00"), HOLS,
+                             days=30, limit=5)) == 5
+
+
+def test_listing_carries_recent_runs_and_upcoming(tmp_path):
+    store = StateStore(tmp_path / "state", "m", lambda pid: True)
+    cfg = Config(tmp_path / "jobs.toml",
+                 Settings("", Path("."), "e", Path("."), "08:30", 8790, HOLS, ""),
+                 (job(id="a"),))
+    now = at(MON, "08:00")
+    ok = store.new_run("a", "scheduled", ["one", "two"], 1,
+                       now - timedelta(days=3))
+    ok.outcome = "succeeded"
+    ok.ended = ok.started + timedelta(minutes=4)
+    store.save(ok)
+    bad = store.new_run("a", "manual", ["one", "two"], 1,
+                        now - timedelta(minutes=30))
+    bad.outcome = "failed"
+    bad.ended = bad.started + timedelta(minutes=1)
+    bad.reason = "x" * 500
+    bad.steps[0].status = "ok"
+    bad.steps[1].status = "failed"
+    store.save(bad)
+    (st,) = job_statuses(cfg, store, FakePlatform(), now)
+    d = st.to_dict()
+    assert [r["outcome"] for r in d["recent"]] == ["failed", "succeeded"]
+    newest = d["recent"][0]
+    assert newest["run_id"] == bad.run_id and newest["trigger"] == "manual"
+    assert newest["started"] == "2026-11-30T07:30:00"
+    assert newest["ended"] == "2026-11-30T07:31:00"
+    assert newest["failed_step"] == "two" and len(newest["reason"]) == 200
+    assert d["recent"][1]["failed_step"] == ""
+    assert d["upcoming"][:2] == ["2026-11-30T09:00:00", "2026-11-30T11:00:00"]

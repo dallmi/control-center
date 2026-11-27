@@ -46,9 +46,37 @@ def test_page_has_picker_and_job_form():
 
 def test_page_shows_next_run_column_with_weekday_date_and_time():
     html = PAGE.read_text(encoding="ascii")
-    assert "<th>Next run</th>" in html
+    assert '<div class="head-next">Next run</div>' in html
     assert "job.next_attempt" in html
     assert "function stamp(" in html  # "Mon 30.11. 07:30" for last and next run
+
+
+def test_page_draws_the_board_from_the_listing():
+    html = PAGE.read_text(encoding="ascii")
+    # lanes: past runs and the attempts ahead, per job, in three ranges
+    for marker in ["job.recent", "job.upcoming", "res.data.holidays",
+                   'data-mode="day"', 'data-mode="week"', 'data-mode="month"',
+                   'id="axis"', 'id="job-rows"', 'id="activity-rows"']:
+        assert marker in html
+
+
+def test_page_has_dialogs_preview_and_queue():
+    html = PAGE.read_text(encoding="ascii")
+    for marker in ['<dialog id="sched-dialog"', '<dialog id="job-dialog"',
+                   '<dialog id="confirm-dialog"', '<dialog id="help-dialog"',
+                   "/api/schedule/preview", 'id="s-preview"',
+                   'id="run-waiting"', 'id="queue"', 'id="toasts"']:
+        assert marker in html
+    # the browser's own confirm box is gone
+    assert "window.confirm" not in html
+
+
+def test_page_builds_no_markup_from_data():
+    # Job names, log lines and reasons reach the page as text nodes only;
+    # innerHTML is used once, for the built-in icons.
+    html = PAGE.read_text(encoding="ascii")
+    assert html.count("innerHTML") == 1
+    assert "insertAdjacentHTML" not in html and "document.write" not in html
 
 
 def test_page_declares_each_top_level_name_once():

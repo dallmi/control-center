@@ -91,6 +91,47 @@ def next_run(job: Job, runs: list[RunRecord], now: datetime,
     return next_attempt(job.schedule, after, holidays)
 
 
+UPCOMING_DAYS = 62   # how far ahead the board looks: always the whole next month
+UPCOMING_MAX = 400   # attempts listed per job
+REASON_MAX = 200     # characters of a run's reason carried in the listing
+
+
+def upcoming_runs(job: Job, runs: list[RunRecord], now: datetime, holidays,
+                  days: int = UPCOMING_DAYS,
+                  limit: int = UPCOMING_MAX) -> list[datetime]:
+    """Scheduled attempts after `now`, through `days` days ahead, that will
+    actually run the job as things stand: like next_run, attempts in a
+    period that is already done are passed over (unless input driven)."""
+    if job.schedule.kind == "manual":
+        return []
+    always = input_driven(job)
+    out: list[datetime] = []
+    for offset in range(days + 1):
+        day = now.date() + timedelta(days=offset)
+        for attempt in attempts_on(job.schedule, day, holidays):
+            if attempt <= now:
+                continue
+            if always or not period_done(job, runs, attempt):
+                out.append(attempt)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def brief_run(rec: RunRecord) -> dict:
+    """The few fields of a run the board and the activity list show."""
+    return {
+        "run_id": rec.run_id,
+        "started": rec.started.isoformat(timespec="seconds"),
+        "ended": rec.ended.isoformat(timespec="seconds") if rec.ended else None,
+        "outcome": rec.outcome,
+        "trigger": rec.trigger,
+        "reason": rec.reason[:REASON_MAX],
+        "failed_step": next((s.name for s in rec.steps
+                             if s.status == "failed"), ""),
+    }
+
+
 def due_state(job: Job, runs: list[RunRecord], now: datetime,
               holidays) -> DueState:
     """Decide the due state. `runs` are newest first (StateStore.runs)."""
@@ -176,6 +217,9 @@ class JobStatus:
     source: str = "jobs.toml"
     script: str = ""  # page jobs: the script path and its arguments
     args: str = ""
+    # The board: every kept run, newest first, and the attempts ahead.
+    recent: list[RunRecord] = field(default_factory=list)
+    upcoming: list[datetime] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -202,6 +246,9 @@ class JobStatus:
             "source": self.source,
             "script": self.script,
             "args": self.args,
+            "recent": [brief_run(r) for r in self.recent],
+            "upcoming": [a.isoformat(timespec="seconds")
+                         for a in self.upcoming],
         }
 
 
@@ -270,6 +317,8 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             last_check=next((r.started for r in runs
                              if r.outcome == "no_new_data"), None),
             source=job.source,
+            recent=runs,
+            upcoming=upcoming_runs(job, runs, now, cfg.settings.holidays),
             **_page_fields(job),
         ))
     cache.flush()

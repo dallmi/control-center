@@ -1,0 +1,350 @@
+"""Serve the Control Center against made-up jobs and run history.
+
+For working on the page and for screenshots: nothing here touches a real
+jobs.toml or state/. The demo app folder gets its own copy of the package (so
+Run on the page starts real, short demo runs), a jobs.toml, one page job and
+about four weeks of invented runs in every outcome. The page itself is served
+from this checkout, so an edit to static/index.html shows on reload.
+
+    python scripts/demo.py                 # temp folder, port 8791
+    python scripts/demo.py <folder>        # reuse/refresh that folder
+    python scripts/demo.py --no-serve      # only write the demo folder
+
+macOS/Linux only (development machine); needs `python` on PATH for the steps.
+"""
+from __future__ import annotations
+
+import argparse
+import random
+import shutil
+import sys
+import tempfile
+from datetime import datetime, time, timedelta
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from control_center import ui_jobs  # noqa: E402
+from control_center.__main__ import main as cc_main  # noqa: E402
+from control_center.config import Schedule, load_config  # noqa: E402
+from control_center.periods import is_business_day, nth_business_day  # noqa: E402
+from control_center.platform import current_platform  # noqa: E402
+from control_center.state import StateStore, machine_id  # noqa: E402
+
+STEP_SCRIPT = '''"""Demo step: prints a few lines over some seconds, then exits."""
+import argparse
+import sys
+import time
+
+p = argparse.ArgumentParser()
+p.add_argument("--seconds", type=float, default=4)
+p.add_argument("--lines", type=int, default=6)
+p.add_argument("--label", default="step")
+p.add_argument("--fail", action="store_true")
+a = p.parse_args()
+for i in range(a.lines):
+    print(f"{a.label}: part {i + 1} of {a.lines}", flush=True)
+    time.sleep(a.seconds / a.lines)
+if a.fail:
+    print("Traceback (most recent call last):", file=sys.stderr)
+    print('  File "step.py", line 12, in <module>', file=sys.stderr)
+    print("ConnectionError: source system did not answer", file=sys.stderr)
+    sys.exit(1)
+print(f"{a.label}: done")
+'''
+
+JOBS_TOML = """# Demo configuration written by scripts/demo.py - safe to delete.
+[settings]
+projects   = '{projects}'
+conda_root = '{projects}'
+conda_env  = 'Analytics'
+remind_at  = '08:30'
+port       = {port}
+holidays   = [{holidays}]
+
+[[job]]
+id       = 'cplan'
+name     = 'CPLAN daily'
+group    = 'cplan'
+cwd      = '{{projects}}/cplan'
+period   = 'day'
+schedule = {{ days = 'business', times = ['07:30', '09:00', '11:00'] }}
+steps = [
+  {{ name = 'Check files', cmd = 'step.py --seconds 3 --label check' }},
+  {{ name = 'Refresh',     cmd = 'step.py --seconds 9 --lines 12 --label refresh' }},
+  {{ name = 'Agent pack',  cmd = 'step.py --seconds 4 --label pack' }},
+]
+follow_up = 'Re-paste into Agent Builder only if instructions.md changed.'
+
+[[job]]
+id       = 'search'
+name     = 'Search analytics daily'
+cwd      = '{{projects}}/search'
+period   = 'day'
+schedule = {{ days = 'daily', times = ['06:15'] }}
+steps = [
+  {{ name = 'Pull export',  cmd = 'step.py --seconds 4 --label pull' }},
+  {{ name = 'Load history', cmd = 'step.py --seconds 5 --label load --fail' }},
+  {{ name = 'Build dashboard', cmd = 'step.py --seconds 3 --label build' }},
+]
+
+[[job]]
+id       = 'geduld'
+name     = 'GEDULD monthly'
+cwd      = '{{projects}}/geduld'
+period   = 'month'
+schedule = {{ days = 'business', times = ['18:00'] }}
+remind_from_day = 5
+steps = [
+  {{ name = 'Profile export',  cmd = 'step.py --seconds 3 --label profile' }},
+  {{ name = 'Process history', cmd = 'step.py --seconds 6 --label history' }},
+  {{ name = 'Build dashboard', cmd = 'step.py --seconds 3 --label build' }},
+]
+pre = [
+  {{ check = 'new_file', glob = 'inbox/*.xlsx', kind = 'input' }},
+]
+
+[[job]]
+id       = 'brightcove'
+name     = 'Brightcove monthly'
+cwd      = '{{projects}}/brightcove'
+period   = 'month'
+schedule = {{ business_day = 3, times = ['06:00'] }}
+steps = [
+  {{ name = 'Fetch video metrics', cmd = 'step.py --seconds 8 --lines 10 --label fetch' }},
+  {{ name = 'Build report',        cmd = 'step.py --seconds 3 --label report' }},
+]
+
+[[job]]
+id       = 'intranet'
+name     = 'Intranet pages refresh'
+cwd      = '{{projects}}/intranet'
+period   = 'day'
+schedule = {{ weekdays = ['tue', 'thu'], times = ['07:00'] }}
+steps = [
+  {{ name = 'Crawl',   cmd = 'step.py --seconds 5 --label crawl' }},
+  {{ name = 'Publish', cmd = 'step.py --seconds 2 --label publish' }},
+]
+
+[[job]]
+id       = 'video'
+name     = 'Video metrics load'
+cwd      = '{{projects}}/video'
+period   = 'day'
+schedule = {{ days = 'daily', times = ['06:00', '12:00', '20:00'] }}
+steps = [
+  {{ name = 'Load', cmd = 'step.py --seconds 4 --label load' }},
+]
+pre = [
+  {{ check = 'exists', path = 'token.json' }},
+]
+
+[[job]]
+id       = 'headcount'
+name     = 'HR headcount snapshot'
+cwd      = '{{projects}}/headcount'
+period   = 'day'
+schedule = {{ days = 'business', times = ['16:30'] }}
+steps = [
+  {{ name = 'Snapshot', cmd = 'step.py --seconds 6 --lines 8 --label snapshot' }},
+  {{ name = 'Publish',  cmd = 'step.py --seconds 2 --label publish' }},
+]
+"""
+
+JOB_DIRS = ("cplan", "search", "geduld", "brightcove", "intranet", "video",
+            "headcount", "newsletter")
+
+
+def write_app(target: Path, port: int, today) -> None:
+    """The package copy, the step script per job folder and jobs.toml."""
+    shutil.copytree(ROOT / "control_center", target / "control_center",
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    projects = target / "projects"
+    for name in JOB_DIRS:
+        (projects / name).mkdir(parents=True, exist_ok=True)
+        (projects / name / "step.py").write_text(STEP_SCRIPT, encoding="utf-8")
+    (projects / "geduld" / "inbox").mkdir(exist_ok=True)
+    (projects / "newsletter" / "newsletter_stats.py").write_text(
+        STEP_SCRIPT, encoding="utf-8")
+    # one holiday inside the board's reach, so its shading shows
+    holiday = today + timedelta(days=11)
+    while holiday.weekday() >= 5:
+        holiday += timedelta(days=1)
+    (target / "jobs.toml").write_text(
+        JOBS_TOML.format(projects=projects.as_posix(), port=port,
+                         holidays=f"'{holiday.isoformat()}'"),
+        encoding="utf-8", newline="\n")
+    for stale in ("jobs.ui.toml", "state"):
+        path = target / stale
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+
+
+class Seeder:
+    def __init__(self, store: StateStore, cfg, now: datetime):
+        self.store = store
+        self.cfg = cfg
+        self.now = now
+        self.rng = random.Random(7)
+
+    def run(self, job_id: str, started: datetime, outcome: str = "succeeded",
+            trigger: str = "scheduled", seconds: float = 120,
+            fail_step: int | None = None, reason: str = "",
+            checks: list[dict] | None = None) -> None:
+        """One finished run with a plausible log; skipped when it would lie
+        in the future."""
+        if started >= self.now:
+            return
+        job = self.cfg.job(job_id)
+        names = [s.name for s in job.steps]
+        rec = self.store.new_run(job_id, trigger, names, 1, started)
+        log = []
+        if outcome in ("no_new_data", "skipped"):
+            ended = started + timedelta(seconds=2)
+        else:
+            share = seconds / len(names)
+            at = started
+            for i, step in enumerate(rec.steps):
+                step.started = at.isoformat(timespec="seconds")
+                at += timedelta(seconds=share * self.rng.uniform(0.6, 1.4))
+                step.ended = at.isoformat(timespec="seconds")
+                log.append(f"=== {step.name} ===")
+                log += [f"{step.name.lower()}: part {n} of 4" for n in (1, 2, 3, 4)]
+                if fail_step == i:
+                    step.status, step.exit_code = "failed", 1
+                    log += ["Traceback (most recent call last):",
+                            '  File "step.py", line 12, in <module>',
+                            "ConnectionError: source system did not answer"]
+                    reason = (f"step {i + 1}/{len(names)} '{step.name}' "
+                              "exited with 1")
+                    break
+                if outcome == "cancelled" and i == len(names) - 1:
+                    step.status, step.exit_code = "failed", -9
+                    break
+                step.status, step.exit_code = "ok", 0
+                log.append(f"{step.name.lower()}: done")
+            for step in rec.steps:
+                if step.status == "pending":
+                    step.status = "not_run"
+            ended = at
+        rec.outcome = outcome
+        rec.ended = rec.heartbeat = ended
+        rec.reason = reason
+        rec.checks = checks or []
+        self.store.save(rec)
+        path = self.store.log_path(job_id, rec.run_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(log) + ("\n" if log else ""),
+                        encoding="utf-8")
+
+    def at(self, day, hm: str, jitter: int = 40) -> datetime:
+        h, m = hm.split(":")
+        return (datetime.combine(day, time(int(h), int(m)))
+                + timedelta(seconds=self.rng.randint(1, jitter)))
+
+
+def seed(target: Path, now: datetime) -> None:
+    cfg = load_config(target / "jobs.toml")
+    hol = cfg.settings.holidays
+    platform = current_platform(target / "state")
+    store = StateStore(target / "state", machine_id(platform.computer_name()),
+                       platform.pid_alive)
+    s = Seeder(store, cfg, now)
+    today = now.date()
+    days = [today - timedelta(days=n) for n in range(27, -1, -1)]
+
+    for d in days:
+        business = is_business_day(d, hol)
+        age = (today - d).days
+        # CPLAN: every business morning; one bad morning that the 09:00
+        # attempt repaired.
+        if business:
+            if age == 9:
+                s.run("cplan", s.at(d, "07:30"), "failed", seconds=95,
+                      fail_step=1)
+                s.run("cplan", s.at(d, "09:00"), seconds=260)
+            else:
+                s.run("cplan", s.at(d, "07:30"),
+                      seconds=s.rng.uniform(200, 300))
+        # Search: daily; failed this morning (and once two weeks ago).
+        if age in (0, 14):
+            s.run("search", s.at(d, "06:15"), "failed", seconds=70,
+                  fail_step=1)
+            if age == 14:
+                s.run("search", s.at(d, "08:40"), trigger="manual",
+                      seconds=150)
+        else:
+            s.run("search", s.at(d, "06:15"), seconds=s.rng.uniform(110, 190))
+        # GEDULD: looks for a new export every business evening; one came
+        # on the 3rd business day of this month.
+        if business and d.month == today.month:
+            arrived = nth_business_day(d.year, d.month, 3, hol)
+            if d == arrived:
+                s.run("geduld", s.at(d, "18:00"), seconds=540)
+            else:
+                s.run("geduld", s.at(d, "18:00"), "no_new_data",
+                      reason="no new file matches inbox/*.xlsx",
+                      checks=[{"check": "new_file", "target": "inbox/*.xlsx",
+                               "kind": "input", "ok": False,
+                               "detail": "no new file matches inbox/*.xlsx"}])
+        # Brightcove: the 3rd business day of each month.
+        if d == nth_business_day(d.year, d.month, 3, hol):
+            s.run("brightcove", s.at(d, "06:00"), seconds=760)
+        # Intranet: Tuesdays and Thursdays.
+        if d.weekday() in (1, 3):
+            s.run("intranet", s.at(d, "07:00"),
+                  seconds=s.rng.uniform(150, 420))
+        # Video: its token file is missing since yesterday, so attempts skip.
+        if age >= 2:
+            s.run("video", s.at(d, "06:00"), seconds=s.rng.uniform(50, 80))
+        else:
+            for hm in ("06:00", "12:00", "20:00"):
+                s.run("video", s.at(d, hm), "skipped",
+                      reason="token.json does not exist",
+                      checks=[{"check": "exists", "target": "token.json",
+                               "kind": "blocking", "ok": False,
+                               "detail": "token.json does not exist"}])
+        # Headcount: business afternoons.
+        if business:
+            s.run("headcount", s.at(d, "16:30"),
+                  seconds=s.rng.uniform(300, 380))
+
+    # One job added on the page, run by hand now and then.
+    script = target / "projects" / "newsletter" / "newsletter_stats.py"
+    jid = ui_jobs.add_job(cfg, str(script), "Newsletter stats",
+                          "--seconds 6 --label stats", Schedule("manual"),
+                          target / "state" / "backup")
+    s.cfg = load_config(target / "jobs.toml")
+    s.run(jid, s.at(today - timedelta(days=12), "10:05"), trigger="manual",
+          seconds=45)
+    s.run(jid, s.at(today - timedelta(days=5), "14:20"), "cancelled",
+          trigger="manual", seconds=20, reason="cancelled by user")
+    s.run(jid, s.at(today - timedelta(days=5), "14:22"), trigger="manual",
+          seconds=50)
+
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("folder", nargs="?", help="demo app folder (default: a "
+                                             "new temp folder)")
+    p.add_argument("--port", type=int, default=8791)
+    p.add_argument("--no-serve", action="store_true")
+    args = p.parse_args(argv)
+    target = (Path(args.folder).resolve() if args.folder
+              else Path(tempfile.mkdtemp(prefix="control-center-demo-")))
+    target.mkdir(parents=True, exist_ok=True)
+    now = datetime.now()
+    write_app(target, args.port, now.date())
+    seed(target, now)
+    print(f"demo app folder: {target}")
+    if args.no_serve:
+        return 0
+    return cc_main(["serve", "--no-browser"], app_dir=target)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

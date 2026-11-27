@@ -2352,7 +2352,7 @@ import os
 import re
 import sys
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -2362,10 +2362,11 @@ from control_center.config import (
     UI_JOBS_FILE, Config, ConfigError, Schedule, load_config, parse_schedule,
     save_schedule,
 )
+from control_center.periods import next_attempt
 from control_center.platform import Platform
 from control_center.scheduler import sync_schedules
 from control_center.state import StateStore, machine_id
-from control_center.status import job_statuses, schedule_text
+from control_center.status import UPCOMING_DAYS, job_statuses, schedule_text
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
@@ -2379,6 +2380,7 @@ MAX_TAIL = 5000
 MAX_BODY = 64 * 1024
 MAX_DRAIN = 1024 * 1024
 TAIL_WINDOW = 256 * 1024
+PREVIEW_RUNS = 5  # next attempts a schedule preview lists
 
 
 class _Reply(Exception):
@@ -2578,6 +2580,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._pick_file()
             if segs == ["api", "ui-jobs"]:
                 return self._ui_job_write(None)
+            if segs == ["api", "schedule", "preview"]:
+                return self._schedule_preview()
         elif method == "PUT":
             if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
                 return self._ui_job_write(segs[2])
@@ -2592,15 +2596,38 @@ class _Handler(BaseHTTPRequestHandler):
     def _jobs(self) -> dict:
         srv = self.server
         now = srv.now()
+        # last day the listing plans attempts for (JobStatus.upcoming)
+        horizon = (now.date() + timedelta(days=UPCOMING_DAYS)).isoformat()
         try:
             cfg = self._config()
         except ConfigError as e:
             return {"jobs": [], "now": now.isoformat(timespec="seconds"),
-                    "config_error": str(e), "ui_error": None}
+                    "config_error": str(e), "ui_error": None, "holidays": [],
+                    "horizon": horizon}
         jobs = job_statuses(cfg, srv.store, srv.platform, now)
         return {"jobs": [j.to_dict() for j in jobs],
                 "now": now.isoformat(timespec="seconds"),
-                "config_error": None, "ui_error": cfg.ui_error}
+                "config_error": None, "ui_error": cfg.ui_error,
+                "holidays": sorted(d.isoformat()
+                                   for d in cfg.settings.holidays),
+                "horizon": horizon}
+
+    def _schedule_preview(self) -> dict:
+        """What a schedule would do, without saving it: its text and the
+        next attempts from now."""
+        sched = _schedule_from_body(self._body_json())
+        try:
+            holidays = self._config().settings.holidays
+        except ConfigError:
+            holidays = frozenset()
+        upcoming = []
+        after = self.server.now()
+        for _ in range(PREVIEW_RUNS):
+            after = next_attempt(sched, after, holidays)
+            if after is None:
+                break
+            upcoming.append(after.isoformat(timespec="seconds"))
+        return {"schedule": schedule_text(sched), "next": upcoming}
 
     def _job_runs(self, job_id: str) -> dict:
         self._require_job(job_id)
@@ -3571,159 +3598,475 @@ FILES['control_center/static/index.html'] = r'''<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Control Center</title>
-<link rel="icon" href="data:,">
+<link id="favicon" rel="icon" href="data:,">
 <style>/*__DS_CSS__*/
 
-/* ---- page styles: layout only, colours from the design-system tokens ---- */
+/* ---- page styles: layout only, colours from the design-system tokens ----
+   One visual vocabulary: a square is a run or a status. Dark = fine,
+   red = needs you, bronze = waiting, hollow = nothing to do. Red is never
+   used for anything else on this page. */
 body { background: var(--white); color: var(--grey-6); font-size: 0.875rem; }
-main { padding: var(--sp-5) 2rem var(--sp-6); max-width: 78rem; }
-.ds-header .ds-page-title { font-size: 1.25rem; }
-section { margin-bottom: var(--sp-5); }
+main { padding: var(--sp-5) 2rem 5rem; max-width: 112rem; }
 [hidden] { display: none !important; }
+button { font-family: var(--font-sans); }
+:focus-visible { outline: 2px solid var(--black); outline-offset: 2px; }
+.ds-header .ds-page-title { font-size: 1.25rem; }
+.ds-header-controls { gap: var(--sp-3); }
 
-.banner {
-  border-left: 3px solid var(--danger); background: var(--surface);
-  padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-4); white-space: pre-wrap;
-}
-.banner b { font-weight: 600; }
-.message { color: var(--grey-6); margin-bottom: var(--sp-4); white-space: pre-line; }
-
-/* job table: no striping (sub-rows belong to their job row) */
-#jobs tbody tr td { background: var(--white); vertical-align: top; }
-#jobs tbody tr.job { cursor: pointer; }
-#jobs tbody tr.job:hover td, #jobs tbody tr.job:hover + tr.sub td { background: var(--surface); }
-#jobs tbody tr.selected td, #jobs tbody tr.selected + tr.sub td { background: var(--surface-alt); }
-#jobs tbody tr.has-sub td { border-bottom: none; }
-#jobs .last-check { font-size: 0.75rem; }
-#jobs tbody tr.sub td { padding-top: 0; color: var(--grey-5); font-size: 0.75rem; padding-left: 1.75rem; }
-#jobs td.action { text-align: right; width: 1%; white-space: nowrap; }
-.job-name { color: var(--black); }
-.nowrap { white-space: nowrap; }
-
-.mark { display: inline-block; width: 1em; }
-.mark.failed, .mark.overdue { color: var(--primary); }
-.mark.due { color: var(--bronze-1); }
-.ds-spinner.small {
-  display: inline-block; width: 0.75rem; height: 0.75rem; border-width: 2px;
-  vertical-align: -0.1rem; margin-right: 0.25rem;
-  border-top-color: var(--grey-5); /* red stays reserved for failed/overdue */
-}
-
+.ico { display: inline-flex; width: 1rem; height: 1rem; flex: none; }
+.ico svg { width: 100%; height: 100%; display: block; }
+.ds-btn { display: inline-flex; align-items: center; gap: 0.4rem; white-space: nowrap; }
 .ds-btn:disabled, .ds-btn:disabled:hover {
   background: var(--white); border-color: var(--grey-1); color: var(--grey-3); cursor: default;
 }
-
-/* job detail: run view, history, schedule editor */
-.ds-card-title .tools { display: flex; gap: var(--sp-2); }
-.part { margin-top: var(--sp-5); }
-.part > .ds-h3 { margin-bottom: var(--sp-2); }
-.run-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); align-items: center; margin-bottom: var(--sp-3); }
-.run-head .grow { flex: 1; }
-.reason { margin-bottom: var(--sp-3); }
-.note { background: var(--surface); padding: var(--sp-3) var(--sp-4); margin: var(--sp-3) 0; }
-.note b { font-weight: 600; }
-.log {
-  font-family: Consolas, "Courier New", monospace; font-size: 0.75rem; line-height: 1.4;
-  background: var(--white); color: var(--black); border: 1px solid var(--grey-1);
-  padding: var(--sp-2) var(--sp-3); margin-top: var(--sp-3);
-  max-height: 22rem; overflow: auto; white-space: pre-wrap; word-break: break-all;
+.btn-solid { background: var(--grey-6); border-color: var(--grey-6); color: var(--white); }
+.btn-solid:hover { background: var(--black); border-color: var(--black); }
+.icon-btn {
+  display: inline-flex; align-items: center; justify-content: center; width: 2rem; height: 2rem;
+  background: var(--white); border: 1px solid transparent; border-radius: var(--radius);
+  color: var(--grey-5); cursor: pointer;
 }
-#history tbody tr { cursor: pointer; }
-#history tbody tr.selected td { background: var(--surface-alt); }
+.icon-btn:hover { background: var(--surface); color: var(--black); }
+#help-open { font-size: 0.95rem; font-weight: 600; }
+.icon-btn:disabled { color: var(--grey-1); cursor: default; background: var(--white); }
+.link-btn { background: none; border: 0; padding: 0; font-size: inherit; color: var(--info); cursor: pointer; }
+.link-btn:hover { text-decoration: underline; }
 
-.sched { background: var(--surface); padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-4); }
-.sched .row { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: flex-end; }
-.sched label { display: flex; flex-direction: column; gap: var(--sp-1); font-size: 0.75rem; color: var(--grey-5); }
-.sched select, .sched input {
+.sq { display: inline-block; width: 0.5rem; height: 0.5rem; flex: none; background: var(--grey-6); }
+.sq.attention { background: var(--primary); }
+.sq.due { background: var(--bronze-1); }
+.sq.idle { background: var(--white); box-shadow: inset 0 0 0 1px var(--grey-3); }
+.ds-spinner.small {
+  display: inline-block; width: 0.75rem; height: 0.75rem; border-width: 2px; flex: none;
+  border-top-color: var(--grey-5); /* red stays reserved for failed/overdue */
+}
+.nowrap { white-space: nowrap; }
+.out { display: inline-flex; align-items: center; gap: 0.3rem; white-space: nowrap; }
+.out.failed .ico { color: var(--primary); }
+.out.skipped .ico { color: var(--bronze-2); }
+
+/* live indicator, queue */
+.live { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--grey-4); font-size: 0.8rem; }
+.live.off { color: var(--black); }
+.live.off .sq { background: var(--primary); }
+.queue { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; background: var(--surface); padding: 0.25rem 0.6rem; }
+
+/* notices above the content */
+.notice {
+  border-left: 3px solid var(--danger); background: var(--surface);
+  padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-4); white-space: pre-wrap;
+}
+.notice b { font-weight: 600; color: var(--black); }
+
+/* the one-sentence status */
+.summary { display: flex; flex-wrap: wrap; gap: var(--sp-4) var(--sp-6); align-items: flex-end; justify-content: space-between; margin-bottom: var(--sp-5); }
+.headline { min-height: 2.5rem; font-size: 2.25rem; font-weight: 300; color: var(--black); line-height: 1.1; letter-spacing: -0.015em; display: flex; align-items: baseline; gap: 0.9rem; }
+.headline .sq { width: 0.95rem; height: 0.95rem; transform: translateY(-0.08rem); }
+.headline-sub { margin-top: 0.5rem; color: var(--grey-5); max-width: 62rem; min-height: 1.3rem; }
+.headline-sub .link-btn { color: var(--black); font-weight: 600; }
+.summary-actions { display: flex; gap: var(--sp-2); flex-wrap: wrap; }
+
+/* ---- the board: one lane of time per job ---- */
+.workspace { --col-job: 21rem; --col-next: 10.5rem; --col-act: 4.75rem; --gap: 1.25rem; }
+.board-tools { display: flex; flex-wrap: wrap; gap: var(--sp-3) var(--sp-4); align-items: center; margin-bottom: var(--sp-3); }
+.filters { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.chip {
+  display: inline-flex; align-items: center; gap: 0.45rem; padding: 0.3rem 0.65rem; cursor: pointer;
+  background: var(--white); border: 1px solid var(--grey-1); border-radius: var(--radius);
+  font-size: 0.8rem; color: var(--grey-6);
+}
+.chip:hover { border-color: var(--grey-3); background: var(--surface); }
+.chip .count { color: var(--grey-4); font-variant-numeric: tabular-nums; }
+.chip[aria-pressed="true"] { background: var(--grey-6); border-color: var(--grey-6); color: var(--white); }
+.chip[aria-pressed="true"] .count { color: var(--grey-1); }
+.find {
   font-family: var(--font-sans); font-size: 0.8rem; color: var(--black); background: var(--white);
-  border: 1px solid var(--grey-3); border-radius: var(--radius); padding: 0.35rem 0.5rem;
+  border: 1px solid var(--grey-1); border-radius: var(--radius); padding: 0.32rem 0.55rem; width: 11rem;
 }
-.sched input.n { width: 4.5rem; }
-.sched select:focus, .sched input:focus { outline: 1px solid var(--grey-6); outline-offset: 0; }
-.sched .result { margin-top: var(--sp-2); white-space: pre-wrap; }
-.sched > * + * { margin-top: var(--sp-3); }
-.sched .ds-h3 { margin: 0; }
-.sched input.path { width: 32rem; max-width: 100%; color: var(--grey-6); background: var(--surface); }
-.sched input.wide { width: 18rem; }
+.find:focus { border-color: var(--grey-6); outline: none; }
+.grow { flex: 1; }
+.range { display: flex; align-items: center; gap: var(--sp-2); margin-left: auto; }
+.range-label { min-width: 9.5rem; text-align: right; color: var(--black); font-weight: 600; font-variant-numeric: tabular-nums; }
+.seg { display: inline-flex; }
+.seg button {
+  padding: 0.3rem 0.7rem; font-size: 0.8rem; background: var(--white); color: var(--grey-6); cursor: pointer;
+  border: 1px solid var(--grey-1); margin-left: -1px;
+}
+.seg button:first-child { margin-left: 0; }
+.seg button:hover { background: var(--surface); }
+.seg button[aria-pressed="true"] { background: var(--grey-6); border-color: var(--grey-6); color: var(--white); position: relative; }
 
-/* schedule picker: one instance, moved into whichever form is open */
-.picker .row { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: flex-end; }
-.picker .row + .row { margin-top: var(--sp-3); }
-.picker .group { display: flex; flex-direction: column; gap: var(--sp-1); }
-.picker .group-label { font-size: 0.75rem; color: var(--grey-5); }
-.picker .options { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); align-items: center; }
-.sched label.check { flex-direction: row; align-items: center; gap: var(--sp-1); font-size: 0.8rem; color: var(--black); }
-.sched input[type="checkbox"] { padding: 0; margin: 0; accent-color: var(--grey-6); }
-.time-row { display: inline-flex; gap: var(--sp-1); align-items: center; }
+.row-grid {
+  display: grid; column-gap: var(--gap); padding-left: 0.85rem;
+  grid-template-columns: var(--col-job) minmax(10rem, 1fr) var(--col-next) var(--col-act);
+}
+.board-head { border-bottom: 1px solid var(--black); font-size: 0.75rem; font-weight: 600; color: var(--grey-6); align-items: end; }
+.board-head > div { padding-bottom: 0.4rem; }
+.axis { position: relative; height: 2.5rem; font-weight: 400; overflow: hidden; }
+.axis .tick-label { position: absolute; bottom: 0.4rem; font-size: 0.6875rem; color: var(--grey-4); white-space: nowrap; padding-left: 0.25rem; font-variant-numeric: tabular-nums; }
+.axis .tick-label.mid { padding-left: 0; text-align: center; }
+.axis .tick-label.today { color: var(--black); font-weight: 600; }
+.axis .now-flag {
+  position: absolute; top: 0; transform: translateX(-50%); background: var(--black); color: var(--white);
+  font-size: 0.6875rem; line-height: 1; padding: 0.2rem 0.35rem; font-variant-numeric: tabular-nums; z-index: 1;
+}
 
-.list-tools { display: flex; justify-content: flex-end; margin-bottom: var(--sp-2); }
-.ds-badge.neutral.origin { margin-left: var(--sp-2); font-weight: 400; vertical-align: 0.05rem; }
+.row { position: relative; border-bottom: 1px solid var(--surface); cursor: pointer; }
+.row:last-child { border-bottom-color: var(--black); }
+.row::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; }
+.row.attention::before { background: var(--primary); }
+.row.due::before { background: var(--bronze-1); }
+.row.running::before { background: var(--grey-6); }
+.row:hover { background: var(--row-alt); }
+.row.selected { background: var(--surface-alt); }
+.row:focus-visible { outline: 2px solid var(--grey-6); outline-offset: -2px; }
+.cell { padding: 0.7rem 0; min-width: 0; }
+.job-line { display: flex; align-items: center; gap: var(--sp-2); }
+.job-name { color: var(--black); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ds-badge.neutral.origin { font-weight: 400; flex: none; }
+.status-line { display: flex; align-items: baseline; gap: 0.45rem; margin-top: 0.15rem; font-size: 0.8rem; }
+.status-line .sq, .status-line .ds-spinner { align-self: center; }
+.status-label { color: var(--black); white-space: nowrap; }
+.status-line .ds-muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.needs, .last-check { font-size: 0.75rem; color: var(--grey-4); margin-top: 0.15rem; padding-left: 0.95rem; }
+.needs.blocked { color: var(--bronze-3); }
+.progress { height: 3px; background: var(--surface); margin-top: 0.4rem; max-width: 16rem; }
+.progress span { display: block; height: 100%; background: var(--grey-6); }
+.progress.unknown span { animation: cc-pulse 1.6s ease-in-out infinite; }
+.progress.late span { background: var(--bronze-1); }
+
+.lane { position: relative; min-height: 3.6rem; }
+.lane .shade { position: absolute; top: 0; bottom: -1px; background: var(--row-alt); }
+.row:hover .lane .shade { background: var(--surface); }
+.lane .grid-line { position: absolute; top: 0; bottom: -1px; width: 1px; background: var(--surface); }
+.lane .now-line { position: absolute; top: 0; bottom: -1px; width: 1px; background: var(--black); }
+.mark {
+  position: absolute; top: 50%; height: 0.9rem; margin-top: -0.45rem; min-width: 4px; padding: 0; border: 0;
+  background: var(--grey-6); cursor: pointer;
+}
+.mark.failed, .mark.interrupted { background: var(--primary); }
+.mark.skipped { background: var(--bronze-1); }
+.mark.cancelled { background: var(--grey-3); }
+.mark.no_new_data { height: 6px; width: 6px; min-width: 0; margin-top: -3px; background: var(--white); box-shadow: inset 0 0 0 1px var(--grey-3); }
+.mark.running { animation: cc-pulse 1.6s ease-in-out infinite; }
+.mark:hover, .tape button:hover { outline: 2px solid var(--black); outline-offset: 1px; z-index: 2; }
+.tick { position: absolute; top: 50%; width: 2px; height: 0.6rem; margin-top: -0.3rem; background: var(--grey-3); }
+.tick::after { content: ""; position: absolute; left: -4px; right: -4px; top: -6px; bottom: -6px; } /* easier to hover */
+@keyframes cc-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+.next-cell { font-variant-numeric: tabular-nums; }
+.next-cell .when { color: var(--black); white-space: nowrap; }
+.next-cell .sched-text { font-size: 0.75rem; color: var(--grey-4); margin-top: 0.15rem; }
+.act-cell { text-align: right; padding-right: 0.25rem; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 0.4rem 1.25rem; margin-top: var(--sp-3); font-size: 0.75rem; color: var(--grey-4); padding-left: 0.85rem; }
+.legend span { display: inline-flex; align-items: center; gap: 0.4rem; }
+.legend i { display: inline-block; width: 0.6rem; height: 0.6rem; background: var(--grey-6); }
+.legend i.failed { background: var(--primary); }
+.legend i.skipped { background: var(--bronze-1); }
+.legend i.cancelled { background: var(--grey-3); }
+.legend i.no_new_data { width: 6px; height: 6px; background: var(--white); box-shadow: inset 0 0 0 1px var(--grey-3); }
+.legend i.tick-key { width: 2px; background: var(--grey-3); }
+.legend i.now-key { width: 1px; height: 0.8rem; background: var(--black); }
+.empty { padding: 2.5rem 0.85rem; color: var(--grey-4); border-bottom: 1px solid var(--black); }
+.board.bare .board-head, .board.bare .legend, .board.bare .range { display: none; }
+.board.bare .empty { border-top: 1px solid var(--black); }
+.empty b { display: block; color: var(--black); font-weight: 600; margin-bottom: 0.2rem; }
+
+/* ---- a job is open: the list narrows, its detail sits beside it ---- */
+@media (min-width: 1181px) {
+  .workspace.split { display: grid; grid-template-columns: minmax(19rem, 23rem) minmax(0, 1fr); column-gap: 2.5rem; align-items: start; }
+  .workspace.split .board { position: sticky; top: var(--sp-4); max-height: calc(100vh - 2rem); overflow-y: auto; }
+  .workspace.split .row-grid { grid-template-columns: minmax(0, 1fr); padding-right: 0.75rem; }
+  .workspace.split .lane, .workspace.split .next-cell, .workspace.split .act-cell,
+  .workspace.split .board-head, .workspace.split .range, .workspace.split .legend,
+  .workspace.split .last-check { display: none; }
+  .workspace.split .rows { border-top: 1px solid var(--black); }
+  .workspace.split .find { width: 100%; }
+  .workspace.split .detail { border-left: 1px solid var(--grey-1); padding-left: 2.5rem; margin-top: 0; }
+}
+@media (max-width: 1180px) {
+  .detail { margin-top: var(--sp-6); border-top: 1px solid var(--black); padding-top: var(--sp-5); }
+}
+@media (max-width: 900px) {
+  main { padding-left: 1rem; padding-right: 1rem; }
+  .workspace { --col-job: minmax(0, 1fr); }
+  .row-grid { grid-template-columns: minmax(0, 1fr) var(--col-act); }
+  .lane, .next-cell, .axis, .head-next, .range, .legend { display: none; }
+  .headline { font-size: 1.6rem; }
+}
+
+.detail { min-width: 0; }
+.detail-head { display: flex; flex-wrap: wrap; gap: var(--sp-3) var(--sp-4); justify-content: space-between; align-items: flex-start; }
+.detail-head > div:first-child { flex: 1 1 18rem; min-width: 0; }
+.detail-head .tools { flex: none; }
+.detail-title { font-size: 1.6rem; font-weight: 300; color: var(--black); line-height: 1.15; letter-spacing: -0.01em; }
+.detail-sub { margin-top: 0.3rem; color: var(--grey-4); }
+.detail-sub code { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.8rem; color: var(--grey-6); overflow-wrap: anywhere; }
+.tools { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
+.facts {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); gap: var(--sp-4) var(--sp-5);
+  margin-top: var(--sp-5); padding: var(--sp-4) 0; border-top: 1px solid var(--grey-1); border-bottom: 1px solid var(--grey-1);
+}
+.fact dt { font-size: 0.75rem; color: var(--grey-4); }
+.fact dd { font-size: 1.0625rem; color: var(--black); margin-top: 0.15rem; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 0.45rem; }
+.fact .sub { font-size: 0.75rem; color: var(--grey-4); margin-top: 0.1rem; }
+.note { background: var(--surface); padding: var(--sp-3) var(--sp-4); margin: var(--sp-3) 0; }
+.note b { font-weight: 600; color: var(--black); }
+.note.blocked { border-left: 3px solid var(--bronze-1); }
+.note.failed { border-left: 3px solid var(--primary); }
+.part { margin-top: var(--sp-6); }
+.part-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); align-items: center; margin-bottom: var(--sp-3); }
+.run-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); align-items: center; margin-bottom: var(--sp-3); }
+.run-head .when { color: var(--black); }
+
+/* steps: a rail that fills as the run moves on */
+.steps { list-style: none; display: flex; flex-wrap: wrap; gap: 0.6rem 3px; margin: var(--sp-4) 0 var(--sp-3); }
+.step { flex: 1 1 9rem; border-top: 3px solid var(--grey-1); padding: 0.5rem 0.75rem 0 0; min-width: 0; }
+.step.ok { border-top-color: var(--grey-6); }
+.step.failed { border-top-color: var(--primary); }
+.step.running { border-top-color: var(--grey-6); animation: cc-pulse 1.6s ease-in-out infinite; }
+.step .n { font-size: 0.75rem; color: var(--grey-4); }
+.step .name { color: var(--black); font-weight: 600; overflow-wrap: anywhere; }
+.step .meta { font-size: 0.75rem; color: var(--grey-4); display: flex; align-items: center; gap: 0.3rem; margin-top: 0.1rem; }
+.step.failed .meta { color: var(--black); }
+.step.failed .meta .ico { color: var(--primary); }
+
+.checks { margin: var(--sp-3) 0; }
+.checks summary { cursor: pointer; color: var(--grey-6); }
+.checks ul { list-style: none; margin-top: var(--sp-2); }
+.checks li { display: flex; gap: 0.5rem; align-items: baseline; padding: 0.2rem 0; font-size: 0.8rem; }
+.checks li .ico { align-self: center; }
+.checks li.unmet .ico { color: var(--bronze-2); }
+.checks .kind { color: var(--grey-4); white-space: nowrap; }
+
+.log-tools { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); align-items: center; margin-top: var(--sp-4); font-size: 0.8rem; }
+.log-tools label { display: inline-flex; align-items: center; gap: 0.3rem; cursor: pointer; }
+.log-tools input { accent-color: var(--grey-6); margin: 0; }
+.log {
+  font-family: Consolas, "Cascadia Mono", Menlo, "Courier New", monospace; font-size: 0.75rem; line-height: 1.5;
+  background: var(--white); color: var(--black); border: 1px solid var(--grey-1);
+  padding: var(--sp-2) 0; margin-top: var(--sp-2); max-height: 26rem; overflow: auto;
+}
+.log .ln { display: block; padding: 0 var(--sp-3); white-space: pre; border-left: 3px solid transparent; min-height: 1.5em; }
+.log.wrap .ln { white-space: pre-wrap; word-break: break-all; }
+.log .ln.head { font-weight: 700; background: var(--surface); margin-top: 0.3rem; }
+.log .ln.head:first-child { margin-top: 0; }
+.log .ln.err { border-left-color: var(--primary); background: var(--surface-alt); }
+
+.tape { display: flex; align-items: flex-end; gap: 2px; height: 2.6rem; margin-bottom: var(--sp-3); border-bottom: 1px solid var(--grey-1); }
+.tape button { width: 7px; min-height: 3px; padding: 0; border: 0; background: var(--grey-6); cursor: pointer; flex: none; }
+.tape button.failed, .tape button.interrupted { background: var(--primary); }
+.tape button.skipped { background: var(--bronze-1); }
+.tape button.cancelled { background: var(--grey-3); }
+.tape button.no_new_data { background: var(--grey-1); }
+.tape button.shown { outline: 2px solid var(--black); outline-offset: 1px; }
+#history tbody tr, #activity-rows tr { cursor: pointer; }
+#history tbody tr td, #activity-rows tr td { background: var(--white); }
+#history tbody tr:hover td, #activity-rows tr:hover td { background: var(--row-alt); }
+#history tbody tr.selected td { background: var(--surface-alt); }
+.dur { display: inline-flex; align-items: center; gap: 0.5rem; justify-content: flex-end; }
+.dur i { display: inline-block; height: 0.4rem; background: var(--grey-1); }
+.more { margin-top: var(--sp-3); }
+
+/* recent activity across all jobs */
+.activity { margin-top: 3rem; max-width: 76rem; }
+#activity-rows tr.day td { background: var(--white); color: var(--black); font-weight: 600; padding-top: 0.9rem; cursor: default; border-bottom: 1px solid var(--grey-1); }
+#activity-rows td.what { color: var(--grey-4); max-width: 28rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#activity-rows .job { color: var(--black); }
+
+/* dialogs */
+dialog {
+  border: 1px solid var(--grey-3); border-radius: var(--radius); padding: 0; color: var(--grey-6);
+  width: min(40rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); margin: auto;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.22); font-size: 0.875rem;
+}
+dialog.narrow { width: min(28rem, calc(100vw - 2rem)); }
+dialog::backdrop { background: rgba(64, 64, 64, 0.4); }
+dialog[open] { animation: cc-rise 0.14s ease-out; }
+@keyframes cc-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.dlg-head { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-4); padding: var(--sp-4) var(--sp-5) var(--sp-3); border-bottom: 1px solid var(--grey-1); }
+.dlg-head .ds-h2 { font-weight: 300; font-size: 1.35rem; }
+.dlg-body { padding: var(--sp-4) var(--sp-5); display: flex; flex-direction: column; gap: var(--sp-4); }
+.dlg-body p { white-space: pre-line; }
+.dlg-foot { display: flex; gap: var(--sp-2); padding: 0 var(--sp-5) var(--sp-5); }
+.form .row-f { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: flex-end; }
+.form label, .form .group { display: flex; flex-direction: column; gap: var(--sp-1); font-size: 0.75rem; color: var(--grey-5); }
+.form select, .form input[type="text"], .form input[type="time"] {
+  font-family: var(--font-sans); font-size: 0.875rem; color: var(--black); background: var(--white);
+  border: 1px solid var(--grey-3); border-radius: var(--radius); padding: 0.4rem 0.55rem;
+}
+.form select:focus, .form input:focus { border-color: var(--black); outline: 1px solid var(--black); outline-offset: 0; }
+.form input.n { width: 4.5rem; }
+.form input.path { width: 100%; color: var(--grey-6); background: var(--surface); border-color: var(--grey-1); }
+.form .fill { flex: 1 1 14rem; }
+.form .fill input { width: 100%; }
+.picker { display: flex; flex-direction: column; gap: var(--sp-4); }
+.options { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
+.wd { position: relative; cursor: pointer; }
+.wd input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
+.wd span { display: block; min-width: 2.9rem; text-align: center; padding: 0.35rem 0.5rem; border: 1px solid var(--grey-3); color: var(--black); font-size: 0.8rem; }
+.wd input:checked + span { background: var(--grey-6); border-color: var(--grey-6); color: var(--white); }
+.wd input:focus-visible + span { outline: 2px solid var(--black); outline-offset: 2px; }
+.time-row { display: inline-flex; align-items: center; }
+.preview { background: var(--surface); padding: var(--sp-3) var(--sp-4); font-size: 0.8rem; min-height: 3.6rem; }
+.preview b { font-weight: 600; color: var(--black); }
+.preview.bad { border-left: 3px solid var(--bronze-1); }
+.preview .nexts { color: var(--grey-5); margin-top: 0.2rem; font-variant-numeric: tabular-nums; }
+.result { white-space: pre-wrap; border-left: 3px solid var(--primary); background: var(--surface); padding: var(--sp-2) var(--sp-3); }
+.keys { display: grid; grid-template-columns: auto 1fr; gap: 0.5rem 1.25rem; align-items: baseline; }
+kbd {
+  font-family: var(--font-sans); font-size: 0.75rem; color: var(--black); background: var(--surface);
+  border: 1px solid var(--grey-1); padding: 0.1rem 0.4rem; min-width: 1.5rem; display: inline-block; text-align: center;
+}
+
+/* toasts and the board tooltip */
+#toasts { position: fixed; left: 2rem; bottom: 1.5rem; z-index: 40; display: flex; flex-direction: column; gap: var(--sp-2); max-width: min(34rem, calc(100vw - 4rem)); }
+.toast {
+  display: flex; gap: var(--sp-3); align-items: flex-start; background: var(--grey-6); color: var(--white);
+  padding: 0.65rem 0.6rem 0.65rem 0.9rem; border-left: 3px solid var(--grey-3); white-space: pre-line;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2); animation: cc-rise 0.14s ease-out;
+}
+.toast.error { border-left-color: var(--primary); }
+.toast span { flex: 1; }
+.toast .icon-btn { background: none; color: var(--grey-1); width: 1.4rem; height: 1.4rem; }
+.toast .icon-btn:hover { background: var(--black); color: var(--white); }
+.tip {
+  position: fixed; z-index: 60; pointer-events: none; background: var(--black); color: var(--white);
+  font-size: 0.75rem; line-height: 1.45; padding: 0.4rem 0.6rem; white-space: pre; max-width: 30rem;
+}
+.tip b { font-weight: 600; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
 </style>
 </head>
 <body>
 <header class="ds-header">
   <h1 class="ds-page-title">Control Center</h1>
-  <div class="ds-header-controls"><span id="updated" class="ds-muted">updated --:--</span></div>
+  <div class="ds-header-controls">
+    <span id="queue" class="queue" hidden>
+      <span id="queue-text"></span>
+      <button type="button" id="queue-clear" class="link-btn">Clear</button>
+    </span>
+    <span id="live" class="live" title="The page refreshes by itself">
+      <span class="sq" aria-hidden="true"></span><span id="updated">updated --:--</span>
+    </span>
+    <button type="button" id="refresh-now" class="icon-btn" title="Refresh now" aria-label="Refresh now"></button>
+    <button type="button" id="help-open" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+  </div>
 </header>
 
 <main>
-  <div id="banner" class="banner" hidden></div>
-  <div id="message" class="message" hidden></div>
+  <div id="offline" class="notice" role="status" hidden></div>
+  <div id="banner" class="notice" hidden></div>
 
-  <section>
-    <div class="list-tools">
-      <button type="button" id="add-job" class="ds-btn">Add Python job</button>
+  <section class="summary" aria-live="polite">
+    <div>
+      <h2 id="headline" class="headline"></h2>
+      <p id="headline-sub" class="headline-sub"></p>
     </div>
-    <div class="ds-table-wrap">
-      <table id="jobs" class="ds-table">
-        <thead>
-          <tr><th>Job</th><th>Schedule</th><th>Last run</th><th>Outcome</th><th>Next run</th><th>State</th><th></th></tr>
-        </thead>
-        <tbody id="job-rows"></tbody>
-      </table>
+    <div class="summary-actions">
+      <button type="button" id="run-waiting" class="ds-btn btn-solid" hidden></button>
+      <button type="button" id="add-job" class="ds-btn"><span class="lbl">Add Python job</span></button>
     </div>
-    <div id="jobs-empty" class="ds-empty" hidden>No jobs to show.</div>
   </section>
 
-  <form id="jobform" class="sched" hidden>
-    <div id="j-title" class="ds-h3">Add Python job</div>
-    <div class="row">
-      <label>Script
-        <input id="j-path" class="path" type="text" readonly tabindex="-1">
-      </label>
-      <button type="button" id="j-pick" class="ds-btn">Choose another file</button>
-    </div>
-    <div class="row">
-      <label>Name
-        <input id="j-name" class="wide" type="text" autocomplete="off">
-      </label>
-      <label>Arguments (optional)
-        <input id="j-args" class="wide" type="text" autocomplete="off">
-      </label>
-    </div>
-    <div id="j-picker-slot"></div>
-    <div class="row">
-      <button type="submit" id="j-save" class="ds-btn ds-btn-primary">Save job</button>
-      <button type="button" id="j-cancel" class="ds-btn">Cancel</button>
-    </div>
-    <div id="j-result" class="result" hidden></div>
-  </form>
+  <div id="workspace" class="workspace">
+    <section id="board" class="board" aria-label="Jobs">
+      <div class="board-tools">
+        <div id="filters" class="filters" role="group" aria-label="Show jobs"></div>
+        <input id="find" class="find" type="search" placeholder="Find a job" aria-label="Find a job" autocomplete="off">
+        <div class="range">
+          <button type="button" id="range-today" class="link-btn" hidden>Back to today</button>
+          <span id="range-label" class="range-label"></span>
+          <button type="button" id="range-prev" class="icon-btn" title="Earlier" aria-label="Earlier"></button>
+          <button type="button" id="range-next" class="icon-btn" title="Later" aria-label="Later"></button>
+          <span class="seg" role="group" aria-label="Time range">
+            <button type="button" data-mode="day">Day</button>
+            <button type="button" data-mode="week">Week</button>
+            <button type="button" data-mode="month">Month</button>
+          </span>
+        </div>
+      </div>
+      <div class="board-head row-grid">
+        <div>Job</div>
+        <div id="axis" class="axis"></div>
+        <div class="head-next">Next run</div>
+        <div></div>
+      </div>
+      <div id="job-rows" class="rows"></div>
+      <div id="jobs-empty" class="empty" hidden></div>
+      <div class="legend" aria-hidden="true">
+        <span><i></i>succeeded</span>
+        <span><i class="failed"></i>failed</span>
+        <span><i class="skipped"></i>skipped, a precondition was not met</span>
+        <span><i class="cancelled"></i>cancelled</span>
+        <span><i class="no_new_data"></i>checked, no new data</span>
+        <span><i class="tick-key"></i>scheduled</span>
+        <span><i class="now-key"></i>now</span>
+      </div>
+    </section>
 
-  <section id="detail" class="ds-card" hidden>
-    <div class="ds-card-title">
-      <span id="d-title"></span>
-      <span class="tools">
-        <button type="button" id="d-edit" class="ds-btn">Edit schedule</button>
-        <button type="button" id="d-edit-job" class="ds-btn" hidden>Edit job</button>
-        <button type="button" id="d-delete-job" class="ds-btn" hidden>Delete job</button>
-        <button type="button" id="d-close" class="ds-btn">Close</button>
-      </span>
-    </div>
+    <section id="detail" class="detail" aria-label="Job details" hidden>
+      <div class="detail-head">
+        <div>
+          <h2 id="d-title" class="detail-title"></h2>
+          <p id="d-sub" class="detail-sub"></p>
+        </div>
+        <div class="tools">
+          <button type="button" id="d-run" class="ds-btn btn-solid"><span class="lbl">Run</span></button>
+          <button type="button" id="d-edit" class="ds-btn">Edit schedule</button>
+          <button type="button" id="d-edit-job" class="ds-btn" hidden>Edit job</button>
+          <button type="button" id="d-delete-job" class="ds-btn" hidden>Delete job</button>
+          <button type="button" id="d-close" class="icon-btn" title="Close (Esc)" aria-label="Close"></button>
+        </div>
+      </div>
+      <dl id="d-facts" class="facts"></dl>
+      <div id="d-needs"></div>
 
-    <form id="sched" class="sched" hidden>
+      <div class="part">
+        <div class="part-head"><h3 id="run-title" class="ds-h3">Latest run</h3></div>
+        <div id="run-view"></div>
+      </div>
+
+      <div class="part">
+        <div class="part-head"><h3 class="ds-h3">History</h3><span id="history-note" class="ds-muted"></span></div>
+        <div id="tape" class="tape" hidden></div>
+        <div class="ds-table-wrap">
+          <table id="history" class="ds-table">
+            <thead>
+              <tr><th>Start</th><th class="num">Duration</th><th>Trigger</th><th>Outcome</th></tr>
+            </thead>
+            <tbody id="history-rows"></tbody>
+          </table>
+        </div>
+        <div id="history-empty" class="empty" hidden>No runs yet.</div>
+        <div class="more"><button type="button" id="history-more" class="link-btn" hidden></button></div>
+      </div>
+    </section>
+  </div>
+
+  <section id="activity" class="activity" aria-label="Recent activity" hidden>
+    <div class="part-head"><h3 class="ds-h3">Recent activity</h3></div>
+    <div class="ds-table-wrap">
+      <table class="ds-table"><tbody id="activity-rows"></tbody></table>
+    </div>
+    <div class="more"><button type="button" id="activity-more" class="link-btn" hidden></button></div>
+  </section>
+</main>
+
+<dialog id="sched-dialog" aria-labelledby="s-title">
+  <form id="sched" class="form" method="dialog">
+    <div class="dlg-head">
+      <h2 id="s-title" class="ds-h2">Edit schedule</h2>
+      <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
+    </div>
+    <div class="dlg-body">
       <div id="s-picker-slot">
         <div id="picker" class="picker">
-          <div class="row">
+          <div class="row-f">
             <label>Schedule
               <select id="s-mode">
                 <option value="manual">Manual</option>
@@ -3738,89 +4081,173 @@ section { margin-bottom: var(--sp-5); }
               <input id="s-n" class="n" type="text" inputmode="numeric" autocomplete="off">
             </label>
           </div>
-          <div id="s-wd-wrap" class="row">
-            <div class="group">
-              <span class="group-label">Weekdays</span>
-              <span class="options">
-                <label class="check"><input type="checkbox" id="s-wd-mon" value="mon">Mon</label>
-                <label class="check"><input type="checkbox" id="s-wd-tue" value="tue">Tue</label>
-                <label class="check"><input type="checkbox" id="s-wd-wed" value="wed">Wed</label>
-                <label class="check"><input type="checkbox" id="s-wd-thu" value="thu">Thu</label>
-                <label class="check"><input type="checkbox" id="s-wd-fri" value="fri">Fri</label>
-                <label class="check"><input type="checkbox" id="s-wd-sat" value="sat">Sat</label>
-                <label class="check"><input type="checkbox" id="s-wd-sun" value="sun">Sun</label>
-              </span>
-            </div>
+          <div id="s-wd-wrap" class="group">
+            <span>Weekdays</span>
+            <span class="options">
+              <label class="wd"><input type="checkbox" id="s-wd-mon" value="mon"><span>Mon</span></label>
+              <label class="wd"><input type="checkbox" id="s-wd-tue" value="tue"><span>Tue</span></label>
+              <label class="wd"><input type="checkbox" id="s-wd-wed" value="wed"><span>Wed</span></label>
+              <label class="wd"><input type="checkbox" id="s-wd-thu" value="thu"><span>Thu</span></label>
+              <label class="wd"><input type="checkbox" id="s-wd-fri" value="fri"><span>Fri</span></label>
+              <label class="wd"><input type="checkbox" id="s-wd-sat" value="sat"><span>Sat</span></label>
+              <label class="wd"><input type="checkbox" id="s-wd-sun" value="sun"><span>Sun</span></label>
+            </span>
           </div>
-          <div id="s-times-wrap" class="row">
-            <div class="group">
-              <span class="group-label">Times</span>
-              <span class="options">
-                <span id="s-times" class="options"></span>
-                <button type="button" id="s-time-add" class="ds-btn">Add time</button>
-              </span>
-            </div>
+          <div id="s-times-wrap" class="group">
+            <span>Times</span>
+            <span class="options">
+              <span id="s-times" class="options"></span>
+              <button type="button" id="s-time-add" class="ds-btn">Add time</button>
+            </span>
           </div>
           <template id="s-time-row">
             <span class="time-row">
               <input type="time" aria-label="Time">
-              <button type="button" class="ds-btn s-time-remove" title="Remove this time">Remove</button>
+              <button type="button" class="icon-btn s-time-remove" title="Remove this time" aria-label="Remove this time"></button>
             </span>
           </template>
+          <div id="s-preview" class="preview" aria-live="polite"></div>
         </div>
       </div>
-      <div class="row">
-        <button type="submit" class="ds-btn ds-btn-primary">Save</button>
-        <button type="button" id="s-cancel" class="ds-btn">Cancel</button>
-      </div>
       <div id="s-result" class="result" hidden></div>
-    </form>
-
-    <div class="part">
-      <div class="ds-h3">Run</div>
-      <div id="run-view"></div>
     </div>
+    <div class="dlg-foot">
+      <button type="submit" id="s-save" class="ds-btn ds-btn-primary">Save schedule</button>
+      <button type="button" class="ds-btn dlg-close">Cancel</button>
+    </div>
+  </form>
+</dialog>
 
-    <div class="part">
-      <div class="ds-h3">History</div>
-      <div class="ds-table-wrap">
-        <table id="history" class="ds-table">
-          <thead>
-            <tr><th>Start</th><th class="num">Duration</th><th>Trigger</th><th>Outcome</th><th></th></tr>
-          </thead>
-          <tbody id="history-rows"></tbody>
-        </table>
+<dialog id="job-dialog" aria-labelledby="j-title">
+  <form id="jobform" class="form" method="dialog">
+    <div class="dlg-head">
+      <h2 id="j-title" class="ds-h2">Add Python job</h2>
+      <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
+    </div>
+    <div class="dlg-body">
+      <div class="row-f">
+        <label class="fill">Script
+          <input id="j-path" class="path" type="text" readonly tabindex="-1">
+        </label>
+        <button type="button" id="j-pick" class="ds-btn"><span class="lbl">Choose another file</span></button>
       </div>
-      <div id="history-empty" class="ds-empty" hidden>No runs yet.</div>
+      <div class="row-f">
+        <label class="fill">Name
+          <input id="j-name" type="text" autocomplete="off">
+        </label>
+        <label class="fill">Arguments (optional)
+          <input id="j-args" type="text" autocomplete="off">
+        </label>
+      </div>
+      <div id="j-picker-slot"></div>
+      <div id="j-result" class="result" hidden></div>
     </div>
-  </section>
-</main>
+    <div class="dlg-foot">
+      <button type="submit" id="j-save" class="ds-btn ds-btn-primary">Save job</button>
+      <button type="button" class="ds-btn dlg-close">Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="confirm-dialog" class="narrow" aria-labelledby="c-title">
+  <div class="dlg-head"><h2 id="c-title" class="ds-h2"></h2></div>
+  <div class="dlg-body"><p id="c-text"></p></div>
+  <div class="dlg-foot">
+    <button type="button" id="c-ok" class="ds-btn"></button>
+    <button type="button" id="c-cancel" class="ds-btn">Cancel</button>
+  </div>
+</dialog>
+
+<dialog id="help-dialog" class="narrow" aria-labelledby="h-title">
+  <div class="dlg-head">
+    <h2 id="h-title" class="ds-h2">Keyboard shortcuts</h2>
+    <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
+  </div>
+  <div class="dlg-body">
+    <div class="keys">
+      <span><kbd>J</kbd> <kbd>K</kbd></span><span>Open the next or the previous job</span>
+      <span><kbd>R</kbd></span><span>Run the open job</span>
+      <span><kbd>E</kbd></span><span>Edit the schedule of the open job</span>
+      <span><kbd>Esc</kbd></span><span>Close the open job</span>
+      <span><kbd>/</kbd></span><span>Find a job</span>
+      <span><kbd>D</kbd> <kbd>W</kbd> <kbd>M</kbd></span><span>Show a day, a week or a month</span>
+      <span><kbd>T</kbd></span><span>Back to today</span>
+      <span><kbd>?</kbd></span><span>Show this list</span>
+    </div>
+  </div>
+</dialog>
+
+<div id="toasts" role="status" aria-live="polite"></div>
+<div id="tip" class="tip" hidden></div>
 
 <script>
 (function () {
   "use strict";
 
-  var FAST_MS = 2000;      // poll while a run is active
-  var SLOW_MS = 30000;     // poll otherwise
+  var FAST_MS = 2000;          // poll while a run is active
+  var SLOW_MS = 30000;         // poll otherwise
+  var RETRY_MS = 5000;         // poll while the server does not answer
   var START_GRACE_MS = 15000;  // poll fast after Run until the record appears
   var LOG_LINES = 500;
+  var HISTORY_ROWS = 12;       // history rows before "Show all"
+  var ACTIVITY_ROWS = 10;      // activity rows before "Show more"
+  var TAPE_RUNS = 50;
+  var TOAST_MS = 7000;
+  var PREVIEW_WAIT_MS = 250;
 
-  var CHECK = "\u2713", CROSS = "\u2717", DOT = "\u25CF", DASH = "\u2014";
+  var DASH = "\u2014";
+  var DAY_ABBR = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  var MONTHS = ["January", "February", "March", "April", "May", "June", "July",
+                "August", "September", "October", "November", "December"];
+  var OUTCOMES = {
+    succeeded: "succeeded", failed: "failed", skipped: "skipped",
+    no_new_data: "no new data", cancelled: "cancelled",
+    interrupted: "interrupted", running: "running"
+  };
+  var ERROR_LINE = /(Traceback \(most recent call last\)|\b[A-Za-z_.]*(Error|Exception)\b|\b(ERROR|FATAL|CRITICAL)\b|\berror\s*:)/;
+  var STEP_LINE = /^=== .* ===$/;
+
+  var ICONS = {
+    play: '<path d="M4.5 3v10l8.5-5z" fill="currentColor" stroke="none"/>',
+    stop: '<path d="M4 4h8v8H4z" fill="currentColor" stroke="none"/>',
+    close: '<path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/>',
+    plus: '<path d="M8 3v10M3 8h10"/>',
+    check: '<path d="M3 8.5l3.2 3.2L13 4.5"/>',
+    cross: '<path d="M4 4l8 8M12 4l-8 8"/>',
+    minus: '<path d="M4 8h8"/>',
+    refresh: '<path d="M13 8a5 5 0 1 1-1.6-3.7"/><path d="M13 2.5V5h-2.5"/>',
+    copy: '<path d="M5.5 5.5h7v7h-7z"/><path d="M3.5 10.5v-7h7"/>',
+    left: '<path d="M10 3L5 8l5 5"/>',
+    right: '<path d="M6 3l5 5-5 5"/>',
+    down: '<path d="M8 2.5v8M4.5 7L8 10.5 11.5 7M4 13.5h8"/>',
+    out: '<path d="M9 3h4v4M13 3L7.5 8.5M11 9.5V13H3V5h3.5"/>'
+  };
 
   var state = {
     jobs: [],
     now: null,            // server time of the last listing (Date)
+    holidays: {},         // "YYYY-MM-DD" -> true
+    horizon: null,        // ms: the listing plans attempts up to here
+    loaded: false,        // a listing has arrived
+    configError: false,
     selected: null,       // job_id shown in the detail panel
-    pinnedRun: null,      // run_id chosen from the history, or null = latest
+    pinnedRun: null,      // run_id chosen from the board or history, or null = latest
     run: null,            // last loaded run record for the detail panel
     runLog: "",
     runSig: "",           // what the run view last showed
     historyKey: "",       // what the history was last loaded for
     history: [],
+    historyAll: false,
     fastUntil: 0,
-    messages: { action: "", offline: "" },
     pollFailed: false,    // a poll step failed during the current refresh
     editing: null,        // job_id the job form edits, or null = adding a job
+    view: { mode: "week", offset: 0 },
+    filter: { bucket: "all", text: "" },
+    activityRows: ACTIVITY_ROWS,
+    logWrap: true,
+    logFollow: true,
+    queue: [],            // job ids waiting to be started one after another
+    queueWait: null,      // { jobId, since, lastRunId, seen } for the started one
     timer: null,
     busy: false,
     again: false
@@ -3851,6 +4278,24 @@ section { margin-bottom: var(--sp-5); }
 
   function clear(node) { while (node.firstChild) { node.removeChild(node.firstChild); } }
 
+  // Rebuild `node` only when `sig` differs from what it last showed, so an
+  // unchanged poll leaves focus, hover and text selection alone.
+  function paint(node, sig, build) {
+    if (node.paintedSig === sig) { return; }
+    node.paintedSig = sig;
+    clear(node);
+    build(node);
+  }
+
+  function icon(name) {
+    var holder = el("span", { className: "ico", "aria-hidden": "true" });
+    holder.innerHTML = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">' +
+      ICONS[name] + "</svg>";
+    return holder;
+  }
+
+  function setLabel(button, text) { button.querySelector(".lbl").textContent = text; }
+
   function pad(n) { return (n < 10 ? "0" : "") + n; }
 
   // ISO timestamps from the server are local times without an offset.
@@ -3861,37 +4306,52 @@ section { margin-bottom: var(--sp-5); }
     return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
   }
 
+  function nowRef() { return state.now || new Date(); }
+
   function clock(d) { return pad(d.getHours()) + ":" + pad(d.getMinutes()); }
 
   function dayNumber(d) { return Math.floor(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400000); }
 
-  // "today 07:30", "yesterday 18:02", or "03.11." (withClock adds the time)
-  function when(d, withClock) {
-    if (!d) { return DASH; }
-    var ref = state.now || new Date();
-    var diff = dayNumber(ref) - dayNumber(d);
-    if (diff === 0) { return "today " + clock(d); }
-    if (diff === 1) { return "yesterday " + clock(d); }
-    var date = pad(d.getDate()) + "." + pad(d.getMonth() + 1) + ".";
-    if (d.getFullYear() !== ref.getFullYear()) { date += d.getFullYear(); }
-    return withClock ? date + " " + clock(d) : date;
+  function isoDay(d) { return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
+
+  // "27.11." (the year only when it is not this year)
+  function dateText(d) {
+    var text = pad(d.getDate()) + "." + pad(d.getMonth() + 1) + ".";
+    return d.getFullYear() !== nowRef().getFullYear() ? text + d.getFullYear() : text;
   }
 
-  var DAY_ABBR = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-  // "Mon 30.11. 07:30" - weekday, date and time (year only when not this year)
+  // "Mon 30.11. 07:30" - weekday, date and time
   function stamp(d) {
     if (!d) { return DASH; }
-    var ref = state.now || new Date();
-    var date = pad(d.getDate()) + "." + pad(d.getMonth() + 1) + ".";
-    if (d.getFullYear() !== ref.getFullYear()) { date += d.getFullYear(); }
-    return DAY_ABBR[d.getDay()] + " " + date + " " + clock(d);
+    return DAY_ABBR[d.getDay()] + " " + dateText(d) + " " + clock(d);
+  }
+
+  function dayLabel(d) {
+    var diff = dayNumber(nowRef()) - dayNumber(d);
+    if (diff === 0) { return "Today"; }
+    if (diff === 1) { return "Yesterday"; }
+    return DAY_ABBR[d.getDay()] + " " + dateText(d);
+  }
+
+  // "in 3h 12m", "2d 4h ago"
+  function rel(d) {
+    var ms = d.getTime() - nowRef().getTime();
+    var m = Math.round(Math.abs(ms) / 60000), text;
+    if (m < 1) { return ms < 0 ? "just now" : "in under a minute"; }
+    if (m < 60) { text = m + "m"; }
+    else if (m < 1440) { text = Math.floor(m / 60) + "h" + (m % 60 ? " " + (m % 60) + "m" : ""); }
+    else {
+      var h = Math.floor((m % 1440) / 60);
+      text = Math.floor(m / 1440) + "d" + (h ? " " + h + "h" : "");
+    }
+    return ms < 0 ? text + " ago" : "in " + text;
   }
 
   function duration(seconds) {
     if (seconds === null || seconds === undefined || isNaN(seconds)) { return ""; }
     var s = Math.max(0, Math.round(seconds));
     if (s < 60) { return s + "s"; }
+    if (s < 600) { return Math.floor(s / 60) + "m" + (s % 60 ? " " + pad(s % 60) + "s" : ""); }
     var m = Math.round(s / 60);
     if (m < 60) { return m + "m"; }
     return Math.floor(m / 60) + "h " + pad(m % 60) + "m";
@@ -3918,41 +4378,16 @@ section { margin-bottom: var(--sp-5); }
 
   function spinner() { return el("span", { className: "ds-spinner small", "aria-hidden": "true" }); }
 
-  function mark(cls, glyph) { return el("span", { className: "mark " + cls, "aria-hidden": "true", text: glyph }); }
-
-  // Outcome cell content; red only for failed.
+  // A run's outcome as icon and word; red only for failed.
   function outcomeNode(outcome) {
-    var label = {
-      succeeded: "succeeded", failed: "failed", skipped: "skipped",
-      no_new_data: "no new data", cancelled: "cancelled",
-      interrupted: "interrupted", running: "running"
-    }[outcome] || outcome;
-    if (outcome === "running") { return el("span", { className: "nowrap" }, [spinner(), label]); }
-    if (outcome === "succeeded") { return el("span", { className: "nowrap" }, [mark("ok", CHECK), label]); }
-    if (outcome === "failed") { return el("span", { className: "nowrap" }, [mark("failed", CROSS), label]); }
-    return el("span", { className: "nowrap ds-muted", text: label });
-  }
-
-  // State cell content; red for overdue, bronze for due.
-  function stateNode(job) {
-    if (job.running) { return el("span", { className: "nowrap" }, [spinner(), "running"]); }
-    var due = job.due || {};
-    var detail = due.detail || "";
-    switch (due.state) {
-      case "done":
-        return el("span", { className: "nowrap", text: job.period === "month" ? "done this month" : "done today" });
-      case "due":
-        return el("span", { className: "nowrap", title: detail || null }, [mark("due", DOT), "due"]);
-      case "overdue":
-        return el("span", { className: "nowrap", title: detail || null }, [mark("overdue", DOT), "overdue"]);
-      case "no_new_data":
-        return el("span", { className: "nowrap ds-muted", text: detail || "no export today" });
-      case "manual":
-        return el("span", { className: "ds-muted", text: "manual" });
-      default:
-        var next = parseTime(job.next_attempt);
-        return el("span", { className: "ds-muted", title: next ? "next attempt " + when(next, true) : null, text: DASH });
+    var label = OUTCOMES[outcome] || outcome;
+    if (outcome === "running") { return el("span", { className: "out" }, [spinner(), label]); }
+    if (outcome === "succeeded") { return el("span", { className: "out" }, [icon("check"), label]); }
+    if (outcome === "failed" || outcome === "interrupted") {
+      return el("span", { className: "out failed" }, [icon("cross"), label]);
     }
+    if (outcome === "skipped") { return el("span", { className: "out skipped" }, [icon("minus"), label]); }
+    return el("span", { className: "out ds-muted" }, [icon(outcome === "cancelled" ? "stop" : "minus"), label]);
   }
 
   function api(method, path, body) {
@@ -3976,17 +4411,6 @@ section { margin-bottom: var(--sp-5); }
     return "HTTP " + res.status + (res.text ? ": " + res.text : "");
   }
 
-  // Two independent message slots, so clearing one never hides the other:
-  // "action" - the result of something the user did (kept until the next action);
-  // "offline" - a polling problem (cleared by the next poll that fully succeeds).
-  function setMessage(text, kind) {
-    state.messages[kind] = text || "";
-    var lines = [state.messages.action, state.messages.offline].filter(function (t) { return t; });
-    var m = $("message");
-    m.textContent = lines.join("\n");
-    m.hidden = lines.length === 0;
-  }
-
   function jobById(id) {
     for (var i = 0; i < state.jobs.length; i++) {
       if (state.jobs[i].job_id === id) { return state.jobs[i]; }
@@ -3998,32 +4422,481 @@ section { margin-bottom: var(--sp-5); }
 
   function isPageJob(job) { return job.source === "jobs.ui.toml"; }
 
-  // ------------------------------------------------------------ job table
+  function remember(key, value) {
+    try { window.localStorage.setItem("cc." + key, JSON.stringify(value)); } catch (e) { /* private mode */ }
+  }
+
+  function recall(key, fallback) {
+    try {
+      var raw = window.localStorage.getItem("cc." + key);
+      return raw === null ? fallback : JSON.parse(raw);
+    } catch (e) { return fallback; }
+  }
+
+  // ------------------------------------------------------------ feedback
+
+  // The result of something the user did. Errors stay until closed.
+  function toast(text, kind) {
+    var box = el("div", { className: "toast" + (kind === "error" ? " error" : "") });
+    var close = el("button", { type: "button", className: "icon-btn", title: "Dismiss", "aria-label": "Dismiss",
+      onclick: function () { if (box.parentNode) { box.parentNode.removeChild(box); } } }, [icon("close")]);
+    box.appendChild(el("span", { text: text }));
+    box.appendChild(close);
+    $("toasts").appendChild(box);
+    if (kind !== "error") { setTimeout(function () { close.click(); }, TOAST_MS); }
+  }
+
+  // A polling problem; cleared by the next poll that fully succeeds.
+  function setOffline(text) {
+    $("offline").textContent = text || "";
+    $("offline").hidden = !text;
+    $("live").className = "live" + (text ? " off" : "");
+  }
+
+  var askDone = null;  // resolves the open confirmation
+
+  function ask(opts) {
+    $("c-title").textContent = opts.title;
+    $("c-text").textContent = opts.text;
+    $("c-ok").textContent = opts.confirm;
+    $("c-ok").className = "ds-btn " + (opts.danger ? "ds-btn-primary" : "btn-solid");
+    return new Promise(function (resolve) {
+      askDone = resolve;
+      $("confirm-dialog").returnValue = "";
+      $("confirm-dialog").showModal();
+    });
+  }
+
+  var tipFor = null;  // the element the tooltip belongs to
+
+  function showTip(anchor, lines) {
+    var tip = $("tip");
+    tipFor = anchor;
+    clear(tip);
+    lines.forEach(function (line, i) {
+      tip.appendChild(el(i === 0 ? "b" : "span", { text: line }));
+      if (i < lines.length - 1) { tip.appendChild(document.createTextNode("\n")); }
+    });
+    tip.hidden = false;
+    var box = anchor.getBoundingClientRect(), size = tip.getBoundingClientRect();
+    var left = Math.min(Math.max(8, box.left + box.width / 2 - size.width / 2), window.innerWidth - size.width - 8);
+    var top = box.top - size.height - 8;
+    tip.style.left = left + "px";
+    tip.style.top = (top < 8 ? box.bottom + 8 : top) + "px";
+  }
+
+  function hideTip() { tipFor = null; $("tip").hidden = true; }
+
+  function withTip(node, lines) {
+    node.addEventListener("mouseenter", function () { showTip(node, lines); });
+    node.addEventListener("mouseleave", hideTip);
+    return node;
+  }
+
+  // ------------------------------------------------------------ what a job needs
+
+  function blockingUnmet(job) {
+    return (job.unmet || []).filter(function (u) { return u.kind !== "input"; });
+  }
+
+  function lastFailed(job) {
+    return !!job.last && (job.last.outcome === "failed" || job.last.outcome === "interrupted");
+  }
+
+  // running | attention | due | done | idle - drives the row edge, the
+  // filters and the headline.
+  function bucket(job) {
+    var st = (job.due || {}).state;
+    if (job.running) { return "running"; }
+    if (st === "overdue") { return "attention"; }
+    if (lastFailed(job) && st !== "done") { return "attention"; }
+    if (st === "due") { return blockingUnmet(job).length ? "attention" : "due"; }
+    if (st === "done") { return "done"; }
+    return "idle";
+  }
+
+  function statusLabel(job) {
+    var st = (job.due || {}).state;
+    if (job.running) { return "Running"; }
+    if (st === "overdue") { return "Overdue"; }
+    if (lastFailed(job) && st !== "done") { return job.last.outcome === "failed" ? "Failed" : "Interrupted"; }
+    if (st === "due") {
+      if (blockingUnmet(job).length) { return "Blocked"; }
+      return job.period === "month" ? "Due this month" : "Due today";
+    }
+    if (st === "done") { return job.period === "month" ? "Done this month" : "Done today"; }
+    if (st === "no_new_data") { return "No export today"; }
+    if (st === "manual") { return "Manual"; }
+    return "Scheduled";
+  }
+
+  function failedStep(run) {
+    var steps = run.steps || [];
+    for (var i = 0; i < steps.length; i++) {
+      if (steps[i].status === "failed") { return steps[i].name; }
+    }
+    return run.failed_step || "";
+  }
+
+  // Median duration in seconds of the succeeded runs on record, or null.
+  function typical(job) {
+    var secs = (job.recent || []).filter(function (r) { return r.outcome === "succeeded" && r.ended; })
+      .map(function (r) { return span(r.started, r.ended); })
+      .filter(function (s) { return s !== null; })
+      .sort(function (a, b) { return a - b; });
+    if (!secs.length) { return null; }
+    var mid = Math.floor(secs.length / 2);
+    return secs.length % 2 ? secs[mid] : (secs[mid - 1] + secs[mid]) / 2;
+  }
+
+  // The grey text after the status: what the last run did, or how far a
+  // running one is.
+  function statusNote(job) {
+    if (job.running) {
+      var usual = typical(job);
+      var bits = [stepPosition(job.running), duration(span(job.running.started, null))];
+      return bits.filter(function (b) { return b; }).join(", ") + (usual ? " of about " + duration(usual) : "");
+    }
+    var last = job.last;
+    if (!last) { return "never run"; }
+    var at = stamp(parseTime(last.started));
+    var took = last.ended ? ", " + duration(span(last.started, last.ended)) : "";
+    var label = statusLabel(job);
+    if (label === "Failed" || label === "Interrupted") {
+      var step = failedStep(last);
+      return at + took + (step ? ", at step " + step : "");
+    }
+    if (last.outcome === "succeeded") { return "ran " + at + took; }
+    return "last run " + (OUTCOMES[last.outcome] || last.outcome) + " " + at + took;
+  }
+
+  // What stands in the way: unmet preconditions, or the due detail.
+  function needsText(job) {
+    var unmet = job.unmet || [], due = job.due || {};
+    // An input-driven job that is done simply waits for the next file.
+    if (due.state === "done" && !blockingUnmet(job).length) { return null; }
+    var lines = unmet.map(function (u) { return u.detail || (u.check + " " + u.target); });
+    if (lines.length) {
+      return { blocked: blockingUnmet(job).length > 0,
+               text: (blockingUnmet(job).length ? "Blocked: " : "Waiting for input: ") + lines.join("; ") };
+    }
+    if (due.detail && due.detail !== "running" && (due.state === "due" || due.state === "overdue")) {
+      return { blocked: false, text: due.detail };
+    }
+    return null;
+  }
+
+  function canRun(job) { return !job.running && !blockingUnmet(job).length; }
+
+  // Waiting in the queue, or the one the queue has just started.
+  function isQueued(jobId) {
+    return state.queue.indexOf(jobId) >= 0 || (!!state.queueWait && state.queueWait.jobId === jobId);
+  }
+
+  function runBlockReason(job) {
+    if (job.running) { return "Already running"; }
+    var blocking = blockingUnmet(job);
+    return blocking.length ? blocking.map(function (u) { return u.detail; }).join("\n") : null;
+  }
+
+  // ------------------------------------------------------------ summary
 
   var addBlocked = false;  // jobs.toml/jobs.ui.toml unusable: no new page jobs
 
-  function renderJobs(data) {
-    var banner = $("banner");
-    clear(banner);
-    if (data.config_error) {
-      banner.appendChild(el("b", { text: "Configuration error. " }));
-      banner.appendChild(document.createTextNode(data.config_error));
-    } else if (data.ui_error) {
-      banner.appendChild(el("b", { text: "Jobs added in the page are not shown. " }));
-      banner.appendChild(document.createTextNode(data.ui_error));
-    }
-    banner.hidden = !(data.config_error || data.ui_error);
-    var addBtn = $("add-job"), blocked = data.config_error || data.ui_error;
-    addBlocked = !!blocked;
-    addBtn.disabled = addBlocked;
-    addBtn.title = blocked ? "Fix the error shown above first." : "";
+  function jobLink(job) {
+    return el("button", { type: "button", className: "link-btn", text: job.name,
+      onclick: function () { selectJob(job.job_id); } });
+  }
 
-    var body = $("job-rows");
-    clear(body);
-    state.jobs.forEach(function (job) { renderJobRow(body, job); });
-    $("jobs-empty").hidden = state.jobs.length > 0;
-    $("jobs-empty").textContent = data.config_error
-      ? "No jobs to show until jobs.toml is fixed." : "No jobs yet. Use Add Python job or jobs.toml.";
+  function attentionPhrase(job) {
+    var label = statusLabel(job), needs = needsText(job);
+    if (label === "Failed" || label === "Interrupted") {
+      return " " + label.toLowerCase() + " " + dayLabel(parseTime(job.last.started)).toLowerCase() + " at " +
+        clock(parseTime(job.last.started));
+    }
+    if (label === "Blocked") { return " is blocked: " + needs.text.replace(/^Blocked: /, ""); }
+    if (lastFailed(job)) { return " is overdue, its last run failed"; }
+    return " is overdue";
+  }
+
+  function waitingJobs() {
+    return state.jobs.filter(function (j) {
+      return bucket(j) === "attention" && canRun(j) && !isQueued(j.job_id);
+    });
+  }
+
+  function renderNotices(data) {
+    var banner = $("banner");
+    paint(banner, JSON.stringify([data.config_error, data.ui_error]), function () {
+      if (data.config_error) {
+        banner.appendChild(el("b", { text: "Configuration error. " }));
+        banner.appendChild(document.createTextNode(data.config_error));
+      } else if (data.ui_error) {
+        banner.appendChild(el("b", { text: "Jobs added in the page are not shown. " }));
+        banner.appendChild(document.createTextNode(data.ui_error));
+      }
+    });
+    banner.hidden = !(data.config_error || data.ui_error);
+    addBlocked = !!(data.config_error || data.ui_error);
+    $("add-job").disabled = addBlocked || picking;
+    $("add-job").title = addBlocked ? "Fix the error shown above first." : "";
+  }
+
+  function renderSummary() {
+    var jobs = state.jobs;
+    var attention = jobs.filter(function (j) { return bucket(j) === "attention"; });
+    var running = jobs.filter(function (j) { return !!j.running; });
+    var next = null;
+    jobs.forEach(function (j) {
+      var at = parseTime(j.next_attempt);
+      if (at && (!next || at < next.at)) { next = { at: at, job: j }; }
+    });
+
+    var tone = "", title;
+    if (state.configError) { tone = "attention"; title = "The configuration needs fixing"; }
+    else if (attention.length) {
+      tone = "attention";
+      title = attention.length === 1 ? "1 job needs attention" : attention.length + " jobs need attention";
+    }
+    else if (running.length) { title = running.length === 1 ? "1 job is running" : running.length + " jobs are running"; }
+    else if (!jobs.length) { tone = "idle"; title = "No jobs yet"; }
+    else { title = jobs.length === 1 ? "The job is on track" : "All " + jobs.length + " jobs are on track"; }
+
+    paint($("headline"), tone + "|" + title, function (h) {
+      h.appendChild(el("span", { className: "sq " + tone, "aria-hidden": "true" }));
+      h.appendChild(document.createTextNode(title));
+    });
+
+    var sig = JSON.stringify([state.configError, attention.map(function (j) { return [j.job_id, j.name, attentionPhrase(j)]; }),
+      running.map(function (j) { return [j.job_id, j.name]; }),
+      next ? [next.job.job_id, next.job.name, stamp(next.at), rel(next.at)] : null,
+      jobs.length]);
+    paint($("headline-sub"), sig, function (p) {
+      if (state.configError) { p.textContent = "No jobs are shown or run until jobs.toml is fixed."; return; }
+      if (attention.length) {
+        attention.slice(0, 3).forEach(function (j, i) {
+          if (i) { p.appendChild(document.createTextNode(" ")); }
+          p.appendChild(jobLink(j));
+          p.appendChild(document.createTextNode(attentionPhrase(j) + "."));
+        });
+        if (attention.length > 3) { p.appendChild(document.createTextNode(" And " + (attention.length - 3) + " more.")); }
+        return;
+      }
+      if (running.length) {
+        p.appendChild(jobLink(running[0]));
+        p.appendChild(document.createTextNode(running.length > 1 ? " and " + (running.length - 1) + " more. " : ". "));
+      }
+      if (next) {
+        p.appendChild(document.createTextNode("Next up is "));
+        p.appendChild(jobLink(next.job));
+        p.appendChild(document.createTextNode(", " + stamp(next.at) + " (" + rel(next.at) + ")."));
+      } else if (!jobs.length) {
+        p.textContent = "Use Add Python job, or define jobs in jobs.toml.";
+      } else if (!running.length) {
+        p.textContent = "Nothing is scheduled.";
+      }
+    });
+
+    var waiting = waitingJobs(), btn = $("run-waiting");
+    btn.hidden = waiting.length === 0;
+    paint(btn, JSON.stringify(waiting.map(function (j) { return j.name; })), function () {
+      btn.appendChild(icon("play"));
+      btn.appendChild(document.createTextNode(waiting.length === 1 ? "Run " + waiting[0].name
+        : "Run " + waiting.length + " waiting jobs"));
+    });
+
+    updateTab(attention.length, running.length, state.configError ? "config" : "");
+  }
+
+  // The browser tab tells the state when the page is in the background.
+  function updateTab(attention, running, special) {
+    var badge = special === "offline" ? "?" : (special === "config" ? "!" : (attention > 9 ? "9+" : String(attention)));
+    if (special) { attention = 1; }
+    document.title = (special === "offline" ? "(no connection) "
+      : (attention ? "(" + badge + ") " : (running ? "\u25B6 " : ""))) + "Control Center";
+    var key = special || (attention ? "a" + attention : (running ? "r" : "ok"));
+    var link = $("favicon");
+    if (link.getAttribute("data-key") === key) { return; }
+    link.setAttribute("data-key", key);
+    var canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 32;
+    var ctx = canvas.getContext("2d");
+    if (!ctx) { return; }
+    ctx.fillStyle = special === "offline" ? "#8E8D83" : (attention ? "#E60000" : "#404040");
+    ctx.fillRect(2, 2, 28, 28);
+    ctx.fillStyle = "#FFFFFF";
+    if (attention) {
+      ctx.font = "bold 20px Arial, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(badge, 16, 17);
+    } else if (running) {
+      ctx.beginPath(); ctx.moveTo(11, 8); ctx.lineTo(24, 16); ctx.lineTo(11, 24); ctx.closePath(); ctx.fill();
+    } else {
+      ctx.fillRect(9, 9, 14, 14);
+    }
+    link.href = canvas.toDataURL("image/png");
+  }
+
+  // ------------------------------------------------------------ filters
+
+  var CHIPS = [["all", "All"], ["attention", "Needs attention"], ["running", "Running"],
+               ["due", "Due"], ["done", "Done"], ["idle", "Not due"]];
+
+  function visibleJobs() {
+    var want = state.filter.bucket, text = state.filter.text.trim().toLowerCase();
+    return state.jobs.filter(function (j) {
+      if (want !== "all" && bucket(j) !== want) { return false; }
+      return !text || j.name.toLowerCase().indexOf(text) >= 0 || j.job_id.toLowerCase().indexOf(text) >= 0;
+    });
+  }
+
+  function renderFilters() {
+    var counts = { all: state.jobs.length };
+    state.jobs.forEach(function (j) { var b = bucket(j); counts[b] = (counts[b] || 0) + 1; });
+    if (state.filter.bucket !== "all" && !counts[state.filter.bucket]) { state.filter.bucket = "all"; }
+    paint($("filters"), JSON.stringify([counts, state.filter.bucket]), function (box) {
+      CHIPS.forEach(function (chip) {
+        var key = chip[0];
+        if (key !== "all" && !counts[key]) { return; }
+        box.appendChild(el("button", { type: "button", className: "chip",
+          "aria-pressed": state.filter.bucket === key ? "true" : "false",
+          onclick: function () { state.filter.bucket = key; renderBoard(); } }, [
+          key === "attention" || key === "due" ? el("span", { className: "sq " + key, "aria-hidden": "true" }) : null,
+          chip[1], el("span", { className: "count", text: String(counts[key] || 0) })
+        ]));
+      });
+    });
+    $("filters").hidden = state.jobs.length < 2;
+    $("find").hidden = state.jobs.length < 6 && !state.filter.text && document.activeElement !== $("find");
+  }
+
+  // ------------------------------------------------------------ the time axis
+
+  function isBusinessDay(d) {
+    return d.getDay() !== 0 && d.getDay() !== 6 && !state.holidays[isoDay(d)];
+  }
+
+  // The stretch of time the lanes show, as { from, to, start, end, segs }.
+  function viewRange(shift) {
+    var n = nowRef(), v = state.view, off = v.offset + (shift || 0), from, to, segs = [], d;
+    if (v.mode === "month") {
+      from = new Date(n.getFullYear(), n.getMonth() + off, 1);
+      to = new Date(from.getFullYear(), from.getMonth() + 1, 1);
+    } else if (v.mode === "week") {
+      from = new Date(n.getFullYear(), n.getMonth(), n.getDate() - ((n.getDay() + 6) % 7) + 7 * off);
+      to = new Date(from.getFullYear(), from.getMonth(), from.getDate() + 7);
+    } else {
+      from = new Date(n.getFullYear(), n.getMonth(), n.getDate() + off);
+      to = new Date(from.getFullYear(), from.getMonth(), from.getDate() + 1);
+    }
+    if (v.mode === "day") {
+      for (var h = 0; h < 24; h += 3) {
+        segs.push({ a: new Date(from.getFullYear(), from.getMonth(), from.getDate(), h).getTime(),
+                    b: new Date(from.getFullYear(), from.getMonth(), from.getDate(), h + 3).getTime(),
+                    label: pad(h), line: h > 0 });
+      }
+    } else {
+      for (d = from; d < to; d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1)) {
+        segs.push({ a: d.getTime(), b: new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime(),
+                    label: v.mode === "week" ? DAY_ABBR[d.getDay()] + " " + dateText(d) : String(d.getDate()),
+                    off: !isBusinessDay(d), today: dayNumber(d) === dayNumber(n),
+                    line: v.mode === "week" && d > from, mid: v.mode === "month" });
+      }
+    }
+    return { from: from, to: to, start: from.getTime(), end: to.getTime(), segs: segs };
+  }
+
+  function at(range, ms) { return (ms - range.start) / (range.end - range.start) * 100; }
+
+  function rangeLabel(range) {
+    var v = state.view;
+    if (v.mode === "month") { return MONTHS[range.from.getMonth()] + " " + range.from.getFullYear(); }
+    if (v.mode === "week") {
+      var last = new Date(range.to.getFullYear(), range.to.getMonth(), range.to.getDate() - 1);
+      return dateText(range.from) + " \u2013 " + dateText(last);
+    }
+    return (v.offset === 0 ? "Today, " : "") + DAY_ABBR[range.from.getDay()] + " " + dateText(range.from);
+  }
+
+  function renderAxis(range) {
+    var n = nowRef().getTime(), inside = n >= range.start && n < range.end;
+    $("range-label").textContent = rangeLabel(range);
+    $("range-today").hidden = state.view.offset === 0;
+    // Later ranges are offered only as far as attempts are planned, so an empty lane never lies.
+    $("range-next").disabled = state.horizon !== null && viewRange(1).end > state.horizon;
+    $("range-next").title = $("range-next").disabled ? "Attempts are not planned further ahead" : "Later";
+    Array.prototype.forEach.call(document.querySelectorAll(".seg button"), function (b) {
+      b.setAttribute("aria-pressed", b.getAttribute("data-mode") === state.view.mode ? "true" : "false");
+    });
+    var roomy = $("axis").clientWidth / range.segs.length >= 19;  // every day number fits
+    paint($("axis"), JSON.stringify([state.view, range.start, roomy, inside ? clock(nowRef()) : ""]), function (axis) {
+      range.segs.forEach(function (s, i) {
+        var left = at(range, s.a), width = at(range, s.b) - left;
+        if (s.mid && !roomy && !s.today && i !== 0 && (i + 1) % 5 !== 0) { return; }
+        axis.appendChild(el("span", { className: "tick-label" + (s.mid ? " mid" : "") + (s.today ? " today" : ""),
+          style: "left:" + left.toFixed(3) + "%;" + (s.mid ? "width:" + width.toFixed(3) + "%" : ""), text: s.label }));
+      });
+      if (inside) {
+        axis.appendChild(el("span", { className: "now-flag", style: "left:" + at(range, n).toFixed(3) + "%",
+          text: clock(nowRef()) }));
+      }
+    });
+  }
+
+  // ------------------------------------------------------------ job rows
+
+  function runTip(job, run) {
+    var took = run.ended ? "took " + duration(span(run.started, run.ended))
+      : (run.outcome === "running" ? "running for " + duration(span(run.started, null)) : "");
+    var lines = [job.name + ": " + (OUTCOMES[run.outcome] || run.outcome),
+                 stamp(parseTime(run.started)) + (took ? ", " + took : "") + ", " + run.trigger];
+    if (run.reason) { lines.push(run.reason.length > 90 ? run.reason.slice(0, 90) + "..." : run.reason); }
+    return lines;
+  }
+
+  function laneCell(job, range) {
+    var lane = el("div", { className: "lane" });
+    var nowMs = nowRef().getTime();
+    range.segs.forEach(function (s) {
+      var left = at(range, s.a);
+      if (s.off) {
+        lane.appendChild(el("span", { className: "shade",
+          style: "left:" + left.toFixed(3) + "%;width:" + (at(range, s.b) - left).toFixed(3) + "%" }));
+      }
+      if (s.line) { lane.appendChild(el("span", { className: "grid-line", style: "left:" + left.toFixed(3) + "%" })); }
+    });
+
+    var seenDay = {};
+    (job.upcoming || []).forEach(function (iso) {
+      var t = parseTime(iso);
+      if (!t || t.getTime() < range.start || t.getTime() >= range.end) { return; }
+      if (state.view.mode === "month") {  // one tick per day is enough at this scale
+        if (seenDay[isoDay(t)]) { return; }
+        seenDay[isoDay(t)] = true;
+      }
+      lane.appendChild(withTip(el("span", { className: "tick", style: "left:" + at(range, t.getTime()).toFixed(3) + "%" }),
+        [job.name, "Scheduled for " + stamp(t), rel(t)]));
+    });
+
+    (job.recent || []).slice().reverse().forEach(function (run) {
+      var a = parseTime(run.started);
+      if (!a) { return; }
+      var b = run.ended ? parseTime(run.ended) : (run.outcome === "running" ? nowRef() : a);
+      if (b.getTime() < range.start || a.getTime() >= range.end) { return; }
+      var left = Math.max(0, at(range, a.getTime()));
+      var width = Math.max(0, at(range, Math.min(b.getTime(), range.end)) - left);
+      var mark = el("button", { type: "button", tabindex: "-1", className: "mark " + run.outcome,
+        style: "left:" + left.toFixed(3) + "%;" + (run.outcome === "no_new_data" ? "" : "width:max(4px," + width.toFixed(3) + "%)"),
+        "aria-label": runTip(job, run).join(", "),
+        onclick: function (ev) { ev.stopPropagation(); hideTip(); selectJob(job.job_id, run.run_id); } });
+      lane.appendChild(withTip(mark, runTip(job, run)));
+    });
+
+    if (nowMs >= range.start && nowMs < range.end) {
+      lane.appendChild(el("span", { className: "now-line", style: "left:" + at(range, nowMs).toFixed(3) + "%" }));
+    }
+    return lane;
   }
 
   // "checked 11:00 - no new data" when an empty attempt came after `last`.
@@ -4032,97 +4905,222 @@ section { margin-bottom: var(--sp-5); }
     if (!checked || job.running) { return null; }
     var last = job.last ? parseTime(job.last.started) : null;
     if (last && checked <= last) { return null; }
-    var ref = state.now || new Date();
-    var at = dayNumber(checked) === dayNumber(ref) ? clock(checked) : when(checked, true);
-    return el("div", { className: "ds-muted last-check", text: "checked " + at + " - no new data" });
+    var when = dayNumber(checked) === dayNumber(nowRef()) ? clock(checked) : stamp(checked);
+    return el("div", { className: "last-check", text: "checked " + when + " - no new data" });
   }
 
-  function renderJobRow(body, job) {
-    var unmet = job.unmet || [];
-    var blocking = unmet.filter(function (u) { return u.kind !== "input"; });
+  function progressBar(job) {
+    if (!job.running) { return null; }
+    var usual = typical(job), elapsed = span(job.running.started, null) || 0;
+    var share = usual ? Math.min(100, elapsed / usual * 100) : 100;
+    return el("div", { className: "progress" + (usual ? "" : " unknown") + (usual && elapsed > usual * 1.5 ? " late" : "") },
+      [el("span", { style: "width:" + share.toFixed(1) + "%" })]);
+  }
 
-    var lastCell;
-    if (job.running) {
-      var started = parseTime(job.running.started);
-      lastCell = when(started) + " " + stepPosition(job.running);
-    } else if (job.last) {
-      var d = span(job.last.started, job.last.ended);
-      lastCell = stamp(parseTime(job.last.started)) + (job.last.ended ? " (" + duration(d) + ")" : "");
-    } else {
-      lastCell = "never";
-    }
+  function runButton(job) {
+    var queued = isQueued(job.job_id);
+    return el("button", { type: "button", className: "ds-btn", title: queued ? "Waiting in the queue" : runBlockReason(job),
+      disabled: !canRun(job) || queued,
+      onclick: function (ev) { ev.stopPropagation(); startRun(job.job_id); } }, [icon("play"), queued ? "Queued" : "Run"]);
+  }
 
-    var outcome = job.running ? el("span", { className: "ds-muted", text: DASH })
-      : (job.last ? outcomeNode(job.last.outcome) : el("span", { className: "ds-muted", text: DASH }));
+  function buildRow(job, range) {
+    var b = bucket(job), needs = needsText(job);
+    var next = parseTime(job.next_attempt);
+    var row = el("div", { className: "row row-grid " + b + (state.selected === job.job_id ? " selected" : ""),
+      tabindex: "0", "data-job": job.job_id,
+      onclick: function () { selectJob(job.job_id); },
+      onkeydown: function (ev) {
+        if (ev.target === row && (ev.key === "Enter" || ev.key === " ")) { ev.preventDefault(); selectJob(job.job_id); }
+      } }, [
+      el("div", { className: "cell job-cell" }, [
+        el("div", { className: "job-line" }, [
+          el("span", { className: "job-name", text: job.name }),
+          isPageJob(job) ? el("span", { className: "ds-badge neutral origin", text: "added in page" }) : null]),
+        el("div", { className: "status-line" }, [
+          job.running ? spinner() : el("span", { className: "sq " + b, "aria-hidden": "true" }),
+          el("span", { className: "status-label", text: statusLabel(job) }),
+          el("span", { className: "ds-muted", text: statusNote(job) })]),
+        progressBar(job),
+        needs ? el("div", { className: "needs" + (needs.blocked ? " blocked" : ""), text: needs.text }) : null,
+        lastCheckLine(job)]),
+      laneCell(job, range),
+      el("div", { className: "cell next-cell" }, [
+        el("div", { className: "when", text: next ? stamp(next) : (job.schedule === "manual" ? "When you run it" : DASH),
+          title: next ? rel(next) : null }),
+        el("div", { className: "sched-text", text: job.schedule === "manual" ? "no schedule" : job.schedule })]),
+      el("div", { className: "cell act-cell" }, [runButton(job)])
+    ]);
+    return row;
+  }
 
-    var nextCell = job.next_attempt ? stamp(parseTime(job.next_attempt))
-      : el("span", { className: "ds-muted", text: job.schedule === "manual" ? "manual" : DASH });
+  var rowCache = {};  // job_id -> { sig, node }
 
-    var title = null;
-    if (job.running) { title = "running"; }
-    else if (blocking.length) { title = blocking.map(function (u) { return u.detail; }).join("\n"); }
-    var runBtn = el("button", {
-      type: "button", className: "ds-btn", text: "Run", title: title,
-      disabled: !!(job.running || blocking.length),
-      onclick: function (ev) { ev.stopPropagation(); startRun(job.job_id); }
+  function renderRows(range) {
+    var body = $("job-rows"), shown = visibleJobs(), keep = {}, prev = null;
+    var frame = JSON.stringify([state.view, range.start, dayNumber(nowRef())]);
+    shown.forEach(function (job) {
+      var sig = JSON.stringify([job, frame, state.selected === job.job_id, isQueued(job.job_id),
+        job.running ? clock(nowRef()) + nowRef().getSeconds() : Math.floor(nowRef().getTime() / 60000)]);
+      var hit = rowCache[job.job_id];
+      if (!hit || hit.sig !== sig) {
+        var node = buildRow(job, range);
+        if (hit && hit.node.parentNode === body) {
+          var focused = document.activeElement === hit.node;
+          if (tipFor && hit.node.contains(tipFor)) { hideTip(); }
+          body.replaceChild(node, hit.node);
+          if (focused) { node.focus(); }
+        }
+        hit = rowCache[job.job_id] = { sig: sig, node: node };
+      }
+      keep[job.job_id] = true;
+      var want = prev ? prev.nextSibling : body.firstChild;
+      if (hit.node !== want) { body.insertBefore(hit.node, want); }
+      prev = hit.node;
+    });
+    Object.keys(rowCache).forEach(function (id) {
+      if (keep[id]) { return; }
+      var node = rowCache[id].node;
+      if (tipFor && node.contains(tipFor)) { hideTip(); }
+      if (node.parentNode) { node.parentNode.removeChild(node); }
+      delete rowCache[id];
     });
 
-    var row = el("tr", {
-      className: "job" + (unmet.length ? " has-sub" : "") + (state.selected === job.job_id ? " selected" : ""),
-      onclick: function () { selectJob(job.job_id); }
-    }, [
-      el("td", {}, [el("span", { className: "job-name", text: job.name }),
-        isPageJob(job) ? el("span", { className: "ds-badge neutral origin", text: "added in page" }) : null]),
-      el("td", { className: "nowrap", text: job.schedule }),
-      el("td", { className: "nowrap" }, [lastCell, lastCheckLine(job)]),
-      el("td", {}, [outcome]),
-      el("td", { className: "nowrap" }, [nextCell]),
-      el("td", {}, [stateNode(job)]),
-      el("td", { className: "action" }, [runBtn])
-    ]);
-    body.appendChild(row);
-
-    if (unmet.length) {
-      var lines = unmet.map(function (u) { return u.detail || (u.check + " " + u.target); });
-      body.appendChild(el("tr", {
-        className: "sub", onclick: function () { selectJob(job.job_id); }
-      }, [el("td", { colspan: "7", text: lines.join("; ") })]));
+    var empty = $("jobs-empty");
+    empty.hidden = shown.length > 0 || !state.loaded;
+    $("board").classList.toggle("bare", shown.length === 0);
+    if (!empty.hidden) {
+      paint(empty, JSON.stringify([state.configError, state.jobs.length]), function () {
+        if (state.configError) {
+          empty.appendChild(el("b", { text: "No jobs to show" }));
+          empty.appendChild(document.createTextNode("Fix jobs.toml; the page picks the change up by itself."));
+        } else if (state.jobs.length) {
+          empty.appendChild(el("b", { text: "No job matches" }));
+          empty.appendChild(el("button", { type: "button", className: "link-btn", text: "Show all jobs",
+            onclick: function () { state.filter = { bucket: "all", text: "" }; $("find").value = ""; renderBoard(); } }));
+        } else {
+          empty.appendChild(el("b", { text: "No jobs yet" }));
+          empty.appendChild(document.createTextNode("Use Add Python job for a script, or define jobs in jobs.toml."));
+        }
+      });
     }
+  }
+
+  function renderBoard() {
+    var range = viewRange();
+    renderFilters();
+    renderAxis(range);
+    renderRows(range);
+  }
+
+  // ------------------------------------------------------------ recent activity
+
+  function renderActivity() {
+    var box = $("activity");
+    box.hidden = !!state.selected || !state.loaded || state.configError;
+    if (box.hidden) { return; }
+    var items = [];
+    state.jobs.forEach(function (job) {
+      (job.recent || []).forEach(function (run) {
+        items.push({ job: job, run: run, at: parseTime(run.started) });
+      });
+    });
+    items.sort(function (a, b) { return b.at - a.at; });
+    var shown = items.slice(0, state.activityRows);
+    var sig = JSON.stringify([shown.map(function (i) { return [i.job.job_id, i.job.name, i.run]; }), dayNumber(nowRef()),
+      shown.some(function (i) { return i.run.outcome === "running"; }) ? clock(nowRef()) : ""]);
+    paint($("activity-rows"), sig, function (body) {
+      var day = null;
+      shown.forEach(function (item) {
+        var label = dayLabel(item.at);
+        if (label !== day) {
+          day = label;
+          body.appendChild(el("tr", { className: "day" }, [el("td", { colspan: "5", text: label })]));
+        }
+        var run = item.run, secs = run.outcome === "running" ? span(run.started, null) : span(run.started, run.ended);
+        var what = run.outcome === "failed" && run.failed_step ? "at step " + run.failed_step
+          : (run.outcome === "succeeded" ? "" : run.reason);
+        body.appendChild(el("tr", { onclick: function () { selectJob(item.job.job_id, run.run_id); } }, [
+          el("td", { className: "num nowrap", style: "width:1%", text: clock(item.at) }),
+          el("td", { className: "job", text: item.job.name }),
+          el("td", {}, [outcomeNode(run.outcome)]),
+          el("td", { className: "nowrap ds-muted", text: (secs === null ? "" : duration(secs) + ", ") + run.trigger }),
+          el("td", { className: "what", text: what || "", title: what || null })
+        ]));
+      });
+      if (!shown.length) {
+        body.appendChild(el("tr", {}, [el("td", { className: "ds-muted", text: "Nothing has run yet." })]));
+      }
+    });
+    var more = $("activity-more");
+    more.hidden = items.length <= shown.length;
+    more.textContent = "Show more (" + (items.length - shown.length) + " older)";
   }
 
   // ------------------------------------------------------------ detail panel
 
-  function selectJob(jobId) {
-    if (state.selected !== jobId) {
-      state.selected = jobId;
+  function writeHash() {
+    var hash = state.selected ? "#job=" + enc(state.selected) + (state.pinnedRun ? "&run=" + enc(state.pinnedRun) : "") : "";
+    if (hash === window.location.hash) { return; }
+    try { window.history.replaceState(null, "", hash || window.location.pathname); } catch (e) { /* file: or sandbox */ }
+  }
+
+  function readHash() {
+    var m = /^#job=([^&]+)(?:&run=([^&]+))?$/.exec(window.location.hash);
+    if (!m) { return; }
+    try {
+      state.selected = decodeURIComponent(m[1]);
+      state.pinnedRun = m[2] ? decodeURIComponent(m[2]) : null;
+    } catch (e) {  // not a valid address: start without a job open
+      state.selected = null;
       state.pinnedRun = null;
+    }
+  }
+
+  function selectJob(jobId, runId) {
+    var fresh = state.selected !== jobId;
+    if (fresh) {
+      state.selected = jobId;
       state.run = null;
       state.runLog = "";
       state.historyKey = "";
       state.history = [];
-      $("sched").hidden = true;
-      closeJobEdit();
+      state.historyAll = false;
     }
-    $("detail").hidden = false;
+    var pin = runId || null;
+    if (fresh || pin !== state.pinnedRun) {
+      state.pinnedRun = pin;
+      if (!fresh && pin !== (state.run && state.run.run_id)) { state.run = null; }
+    }
+    showDetail(fresh);
     refresh();
+  }
+
+  function showDetail(scroll) {
+    var open = !!state.selected;
+    $("detail").hidden = !open;
+    $("workspace").classList.toggle("split", open);
+    writeHash();
+    if (open && scroll && window.matchMedia("(max-width: 1180px)").matches) {
+      $("detail").scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   }
 
   function closeDetail() {
     state.selected = null;
     state.pinnedRun = null;
     state.run = null;
-    $("detail").hidden = true;
-    $("sched").hidden = true;
-    closeJobEdit();
-    var rows = document.querySelectorAll("#job-rows tr.selected");
-    Array.prototype.forEach.call(rows, function (r) { r.classList.remove("selected"); });
+    showDetail(false);
+    renderBoard();
+    renderActivity();
   }
 
-  function currentRunId(job) {
-    if (state.pinnedRun) { return state.pinnedRun; }
+  function latestRunId(job) {
     if (job.running) { return job.running.run_id; }
     return job.last ? job.last.run_id : null;
   }
+
+  function currentRunId(job) { return state.pinnedRun || latestRunId(job); }
 
   function historyKey(job) {
     return [job.running ? job.running.run_id : "", job.last ? job.last.run_id : "",
@@ -4131,10 +5129,11 @@ section { margin-bottom: var(--sp-5); }
 
   async function loadDetail() {
     var job = jobById(state.selected);
-    if (!job) { closeDetail(); return; }
-    $("d-title").textContent = job.name + " (" + job.job_id + ")";
-    $("d-edit-job").hidden = !(isPageJob(job) && job.script);
-    $("d-delete-job").hidden = !isPageJob(job);
+    if (!job) {
+      if (state.loaded && !state.configError) { closeDetail(); }
+      return;
+    }
+    renderDetailHead(job);
 
     var key = historyKey(job);
     if (key !== state.historyKey || state.history.some(function (r) { return r.outcome === "running"; })) {
@@ -4145,12 +5144,18 @@ section { margin-bottom: var(--sp-5); }
 
     var runId = currentRunId(job);
     if (runId && (!state.run || state.run.run_id !== runId || state.run.outcome === "running")) {
-      var r = await api("GET", "/api/runs/" + enc(job.job_id) + "/" + enc(runId) + "?lines=" + LOG_LINES);
+      var runPath = "/api/runs/" + enc(job.job_id) + "/";
+      var r = await api("GET", runPath + enc(runId) + "?lines=" + LOG_LINES);
+      if (r.status === 404 && state.pinnedRun) {
+        state.pinnedRun = null;  // pruned meanwhile; fall back to the latest
+        writeHash();
+        runId = latestRunId(job);
+        if (runId) { r = await api("GET", runPath + enc(runId) + "?lines=" + LOG_LINES); }
+      }
       if (r.ok && r.data) {
         state.run = r.data.run;
         state.runLog = r.data.log_tail || "";
       } else if (r.status === 404) {
-        state.pinnedRun = null;  // pruned meanwhile; fall back to the latest
         state.run = null;
       } else {
         pollError("Run: " + errorText(r));
@@ -4158,22 +5163,111 @@ section { margin-bottom: var(--sp-5); }
     } else if (!runId) {
       state.run = null;
     }
-    renderDetail(job);
+    renderRunView(job);
+    renderHistory(job);
   }
 
-  function renderDetail(job) {
-    renderRunView(job);
-    renderHistory();
+  function fact(label, value, sub) {
+    return el("div", { className: "fact" }, [
+      el("dt", { text: label }), el("dd", {}, Array.isArray(value) ? value : [value]),
+      sub ? el("div", { className: "sub", text: sub }) : null]);
+  }
+
+  function renderDetailHead(job) {
+    $("d-title").textContent = job.name;
+    paint($("d-sub"), JSON.stringify([job.job_id, job.schedule, job.source, job.script, job.args]), function (p) {
+      p.appendChild(document.createTextNode(job.schedule === "manual" ? "Runs when you start it. "
+        : "Runs " + job.schedule + ". "));
+      p.appendChild(document.createTextNode(isPageJob(job) ? "Added in the page as " : "Defined in jobs.toml as "));
+      p.appendChild(el("code", { text: job.job_id }));
+      p.appendChild(document.createTextNode("."));
+      if (job.script) {
+        p.appendChild(el("br"));
+        p.appendChild(el("code", { text: job.script + (job.args ? " " + job.args : "") }));
+      }
+    });
+    $("d-edit-job").hidden = !(isPageJob(job) && job.script);
+    $("d-delete-job").hidden = !isPageJob(job);
+    var queued = isQueued(job.job_id);
+    $("d-run").disabled = !canRun(job) || queued;
+    $("d-run").title = queued ? "Waiting in the queue" : (runBlockReason(job) || "Run now (R)");
+
+    var real = (job.recent || []).filter(function (r) {
+      return r.outcome === "succeeded" || r.outcome === "failed" || r.outcome === "interrupted";
+    });
+    var good = real.filter(function (r) { return r.outcome === "succeeded"; });
+    var usual = typical(job), next = parseTime(job.next_attempt), b = bucket(job);
+    var lastGood = good.length ? parseTime(good[0].started) : null;
+    var sig = JSON.stringify([statusLabel(job), b, job.next_attempt, next ? rel(next) : "", real.length, good.length,
+      usual, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule]);
+    paint($("d-facts"), sig, function (dl) {
+      dl.appendChild(fact("Status", [job.running ? spinner() : el("span", { className: "sq " + b, "aria-hidden": "true" }),
+        statusLabel(job)]));
+      dl.appendChild(fact("Next run", next ? stamp(next) : (job.schedule === "manual" ? "When you run it" : DASH),
+        next ? rel(next) : null));
+      dl.appendChild(fact("Last success", lastGood ? stamp(lastGood) : "None on record", lastGood ? rel(lastGood) : null));
+      dl.appendChild(fact("Usually takes", usual === null ? DASH : duration(usual),
+        usual === null ? null : "median of " + good.length + (good.length === 1 ? " run" : " runs")));
+      dl.appendChild(fact("Succeeded", real.length ? good.length + " of " + real.length : DASH,
+        real.length ? "of the runs on record" : null));
+    });
+
+    var needs = needsText(job);
+    paint($("d-needs"), JSON.stringify(needs), function (box) {
+      if (needs) { box.appendChild(el("div", { className: "note" + (needs.blocked ? " blocked" : ""), text: needs.text })); }
+    });
+  }
+
+  function stepNode(step, index) {
+    var secs = step.started ? span(step.started, step.ended) : null;
+    var took = secs === null ? "" : duration(secs);
+    var meta;
+    if (step.status === "running") { meta = [spinner(), "running" + (took ? ", " + took : "")]; }
+    else if (step.status === "ok") { meta = [icon("check"), "done" + (took ? " in " + took : "")]; }
+    else if (step.status === "failed") {
+      meta = [icon("cross"), "failed" + (step.exit_code === null || step.exit_code === undefined ? "" : ", exit code " + step.exit_code) +
+        (took ? ", after " + took : "")];
+    }
+    else { meta = [step.status === "not_run" ? "not run" : step.status]; }
+    return el("li", { className: "step " + step.status }, [
+      el("div", { className: "n", text: "Step " + (index + 1) }),
+      el("div", { className: "name", text: step.name }),
+      el("div", { className: "meta" }, meta)]);
+  }
+
+  function logNode(text) {
+    var log = el("pre", { className: "log" + (state.logWrap ? " wrap" : ""), tabindex: "0" });
+    if (!text) {
+      log.appendChild(el("span", { className: "ln ds-muted", text: "(no output yet)" }));
+      return log;
+    }
+    var lines = text.replace(/\n$/, "").split("\n"), inTrace = false;
+    lines.forEach(function (line) {
+      var cls = "ln";
+      if (STEP_LINE.test(line)) { cls += " head"; inTrace = false; }
+      else if (ERROR_LINE.test(line)) { cls += " err"; inTrace = line.indexOf("Traceback (most recent call last)") >= 0; }
+      else if (inTrace && /^\s/.test(line)) { cls += " err"; }
+      else { inTrace = false; }
+      log.appendChild(el("span", { className: cls, text: line }));
+    });
+    return log;
+  }
+
+  function scrollToError(log) {
+    var first = log.querySelector(".ln.err");
+    if (first) { log.scrollTop = Math.max(0, first.offsetTop - log.offsetTop - 48); }
+    return !!first;
   }
 
   function renderRunView(job) {
     var view = $("run-view");
+    $("run-title").textContent = state.pinnedRun && state.pinnedRun !== latestRunId(job) ? "Earlier run" : "Latest run";
     // A finished run does not change: keep the DOM (and any text selection).
-    var sig = JSON.stringify([state.run, state.runLog, state.pinnedRun, job.follow_up]);
+    var sig = JSON.stringify([state.run, state.runLog, state.pinnedRun, job.follow_up, latestRunId(job)]);
     if (sig === state.runSig && !(state.run && state.run.outcome === "running")) { return; }
     state.runSig = sig;
     var logBox = view.querySelector(".log");
-    var stick = !logBox || logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 4;
+    var atEnd = !logBox || logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 4;
     var oldScroll = logBox ? logBox.scrollTop : 0;
     var oldRun = view.getAttribute("data-run");
     clear(view);
@@ -4181,121 +5275,241 @@ section { margin-bottom: var(--sp-5); }
     var run = state.run;
     if (!run) {
       view.removeAttribute("data-run");
-      view.appendChild(el("div", { className: "ds-empty", text: "No runs yet. Use Run to start one." }));
+      view.appendChild(el("div", { className: "empty" }, [el("b", { text: "No runs yet" }),
+        "Start one with Run, or wait for the schedule."]));
       return;
     }
     view.setAttribute("data-run", run.run_id);
     var running = run.outcome === "running";
     var base = "/api/runs/" + enc(run.job_id) + "/" + enc(run.run_id);
+    var usual = typical(job);
 
-    var head = el("div", { className: "run-head" }, [
+    view.appendChild(el("div", { className: "run-head" }, [
       outcomeNode(run.outcome),
-      el("span", { text: "started " + when(parseTime(run.started), true) }),
-      el("span", { className: "ds-muted", text: run.trigger }),
-      el("span", { className: "ds-muted", text: running ? "running for " + duration(span(run.started, null))
+      el("span", { className: "when", text: stamp(parseTime(run.started)) }),
+      el("span", { className: "ds-muted", text: running
+        ? "running for " + duration(span(run.started, null)) + (usual ? " of about " + duration(usual) : "")
         : (run.ended ? "took " + duration(span(run.started, run.ended)) : "") }),
+      el("span", { className: "ds-muted", text: run.trigger === "scheduled" ? "started by the schedule" : "started by hand" }),
       el("span", { className: "grow" }),
-      state.pinnedRun ? el("button", { type: "button", className: "ds-btn", text: "Show latest run",
-        onclick: function () { state.pinnedRun = null; state.run = null; refresh(); } }) : null,
-      running ? el("button", { type: "button", className: "ds-btn", text: "Cancel",
-        onclick: function (ev) { cancelRun(run, ev.currentTarget); } }) : null,
-      el("a", { href: base + "/log", target: "_blank", rel: "noopener", text: "Open full log" })
-    ]);
-    view.appendChild(head);
-
-    if (run.reason) { view.appendChild(el("div", { className: "reason", text: run.reason })); }
+      state.pinnedRun && state.pinnedRun !== latestRunId(job)
+        ? el("button", { type: "button", className: "ds-btn", text: "Show latest run",
+            onclick: function () { state.pinnedRun = null; state.run = null; writeHash(); refresh(); } }) : null,
+      running ? el("button", { type: "button", className: "ds-btn",
+        onclick: function (ev) { cancelRun(run, ev.currentTarget); } }, [icon("stop"), el("span", { className: "lbl", text: "Cancel run" })]) : null
+    ]));
 
     var failedChecks = (run.checks || []).filter(function (c) { return c.ok === false; });
-    if (failedChecks.length && !run.reason) {
-      view.appendChild(el("div", { className: "reason",
-        text: failedChecks.map(function (c) { return c.detail; }).join("; ") }));
+    var reason = run.reason || failedChecks.map(function (c) { return c.detail; }).join("; ");
+    if (reason) {
+      view.appendChild(el("div", { className: "note" + (run.outcome === "failed" || run.outcome === "interrupted" ? " failed"
+        : (run.outcome === "skipped" ? " blocked" : "")), text: reason }));
     }
-
-    if (run.outcome === "succeeded" && job.follow_up && !state.pinnedRun) {
+    if (run.outcome === "succeeded" && job.follow_up && run.run_id === latestRunId(job)) {
       view.appendChild(el("div", { className: "note" }, [el("b", { text: "Next: " }), job.follow_up]));
     }
 
-    var rows = (run.steps || []).map(function (s, i) {
-      var status;
-      if (s.status === "running") { status = el("span", { className: "nowrap" }, [spinner(), "running"]); }
-      else if (s.status === "ok") { status = el("span", { className: "nowrap" }, [mark("ok", CHECK), "ok"]); }
-      else if (s.status === "failed") { status = el("span", { className: "nowrap" }, [mark("failed", CROSS), "failed"]); }
-      else { status = el("span", { className: "ds-muted", text: s.status === "not_run" ? "not run" : s.status }); }
-      var secs = s.started ? span(s.started, s.ended) : null;
-      return el("tr", {}, [
-        el("td", { className: "num", text: String(i + 1) }),
-        el("td", { text: s.name }),
-        el("td", {}, [status]),
-        el("td", { className: "num", text: s.exit_code === null || s.exit_code === undefined ? "" : String(s.exit_code) }),
-        el("td", { className: "num", text: secs === null ? "" : duration(secs) })
-      ]);
-    });
-    if (rows.length) {
-      view.appendChild(el("table", { className: "ds-table" }, [
-        el("thead", {}, [el("tr", {}, [
-          el("th", { className: "num", text: "#" }), el("th", { text: "Step" }), el("th", { text: "Status" }),
-          el("th", { className: "num", text: "Exit code" }), el("th", { className: "num", text: "Duration" })
-        ])]),
-        el("tbody", {}, rows)
+    if ((run.steps || []).length) {
+      view.appendChild(el("ol", { className: "steps" }, run.steps.map(stepNode)));
+    }
+
+    var checks = run.checks || [];
+    if (checks.length) {
+      var unmetCount = failedChecks.length;
+      view.appendChild(el("details", { className: "checks", open: unmetCount > 0 }, [
+        el("summary", { text: unmetCount ? unmetCount + " of " + checks.length + " checks not met"
+          : (checks.length === 1 ? "The check before the run was met" : "All " + checks.length + " checks before the run were met") }),
+        el("ul", {}, checks.map(function (c) {
+          return el("li", { className: c.ok === false ? "unmet" : "" }, [
+            icon(c.ok === false ? "minus" : "check"),
+            el("span", { text: c.detail || (c.check + " " + c.target) }),
+            el("span", { className: "kind", text: c.kind === "input" ? "input" : "must hold" })]);
+        }))
       ]));
     }
 
-    var log = el("pre", { className: "log", text: state.runLog || "(no output yet)" });
+    var log = logNode(state.runLog);
+    var hasError = !!log.querySelector(".ln.err");
+    var follow = el("input", { type: "checkbox", checked: state.logFollow,
+      onchange: function () { state.logFollow = follow.checked; remember("logFollow", state.logFollow);
+        if (state.logFollow) { log.scrollTop = log.scrollHeight; } } });
+    var wrap = el("input", { type: "checkbox", checked: state.logWrap,
+      onchange: function () { state.logWrap = wrap.checked; remember("logWrap", state.logWrap);
+        log.classList.toggle("wrap", state.logWrap); } });
+    var copy = el("button", { type: "button", className: "link-btn", text: "Copy",
+      onclick: function () { copyText(state.runLog, copy); } });
+    view.appendChild(el("div", { className: "log-tools" }, [
+      el("span", { className: "ds-strong", text: "Output" }),
+      el("span", { className: "ds-muted", text: "last " + LOG_LINES + " lines" }),
+      el("span", { className: "grow" }),
+      hasError ? el("button", { type: "button", className: "link-btn", text: "Jump to the error",
+        onclick: function () { scrollToError(log); } }) : null,
+      running ? el("label", {}, [follow, "Follow"]) : null,
+      el("label", {}, [wrap, "Wrap lines"]),
+      copy,
+      el("a", { href: base + "/log", target: "_blank", rel: "noopener", text: "Open full log" })
+    ]));
     view.appendChild(log);
-    if (oldRun !== run.run_id || (running && stick)) {
+    if (oldRun !== run.run_id) {
+      if (running || !scrollToError(log)) { log.scrollTop = log.scrollHeight; }
+    } else if (running && state.logFollow && atEnd) {  // scrolled up to read: stay there
       log.scrollTop = log.scrollHeight;
     } else {
       log.scrollTop = oldScroll;
     }
   }
 
-  function renderHistory() {
-    var body = $("history-rows");
-    clear(body);
+  function copyText(text, button) {
+    var done = function (ok) {
+      button.textContent = ok ? "Copied" : "Could not copy";
+      setTimeout(function () { button.textContent = "Copy"; }, 1600);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+    } else { done(false); }
+  }
+
+  function pinRun(runId) {
+    state.pinnedRun = runId;
+    state.run = null;
+    writeHash();
+    refresh();
+  }
+
+  function renderHistory(job) {
     var shown = state.run ? state.run.run_id : null;
-    state.history.forEach(function (r) {
-      var secs = span(r.started, r.ended);
-      var open = function () { state.pinnedRun = r.run_id; state.run = null; refresh(); };
-      body.appendChild(el("tr", { className: r.run_id === shown ? "selected" : null, onclick: open }, [
-        el("td", { className: "nowrap", text: when(parseTime(r.started), true) }),
-        el("td", { className: "num", text: secs === null ? "" : duration(secs) }),
-        el("td", { className: "ds-muted", text: r.trigger }),
-        el("td", {}, [outcomeNode(r.outcome)]),
-        el("td", { className: "action" }, [el("a", { href: "#", text: "view",
-          onclick: function (ev) { ev.preventDefault(); ev.stopPropagation(); open(); } })])
-      ]));
+    var runs = state.history;
+    var longest = 0;
+    runs.forEach(function (r) { var s = span(r.started, r.ended); if (s !== null && s > longest) { longest = s; } });
+    var sig = JSON.stringify([runs, shown, job.name, state.historyAll, dayNumber(nowRef()),
+      runs.some(function (r) { return r.outcome === "running"; }) ? clock(nowRef()) + nowRef().getSeconds() : ""]);
+
+    var tape = $("tape");
+    tape.hidden = runs.length < 2;
+    paint(tape, sig, function () {
+      runs.slice(0, TAPE_RUNS).reverse().forEach(function (r) {
+        var secs = span(r.started, r.ended);
+        var share = r.outcome === "no_new_data" || r.outcome === "skipped" || !longest || secs === null
+          ? 0 : secs / longest;
+        var bar = el("button", { type: "button", tabindex: "-1",
+          className: r.outcome + (r.run_id === shown ? " shown" : ""),
+          style: "height:" + Math.max(14, Math.round(share * 100)) + "%",
+          "aria-label": runTip(job, r).join(", "),
+          onclick: function () { hideTip(); pinRun(r.run_id); } });
+        tape.appendChild(withTip(bar, runTip(job, r)));
+      });
     });
-    $("history-empty").hidden = state.history.length > 0;
+
+    var rows = state.historyAll ? runs : runs.slice(0, HISTORY_ROWS);
+    paint($("history-rows"), sig, function (body) {
+      rows.forEach(function (r) {
+        var secs = r.outcome === "running" ? span(r.started, null) : span(r.started, r.ended);
+        body.appendChild(el("tr", { className: r.run_id === shown ? "selected" : null, tabindex: "0",
+          onclick: function () { pinRun(r.run_id); },
+          onkeydown: function (ev) { if (ev.key === "Enter") { pinRun(r.run_id); } } }, [
+          el("td", { className: "nowrap", text: stamp(parseTime(r.started)) }),
+          el("td", { className: "num" }, [el("span", { className: "dur" }, [
+            longest && secs !== null && r.outcome !== "no_new_data" && r.outcome !== "skipped"
+              ? el("i", { style: "width:" + Math.max(2, Math.round(secs / longest * 64)) + "px" }) : null,
+            secs === null ? "" : duration(secs)])]),
+          el("td", { className: "ds-muted", text: r.trigger }),
+          el("td", {}, [outcomeNode(r.outcome)])
+        ]));
+      });
+    });
+    $("history").hidden = runs.length === 0;
+    $("history-empty").hidden = runs.length > 0;
+    $("history-note").textContent = runs.length > 1 ? "the last " + runs.length + " runs, oldest on the left" : "";
+    var more = $("history-more");
+    more.hidden = runs.length <= HISTORY_ROWS;
+    more.textContent = state.historyAll ? "Show fewer" : "Show all " + runs.length + " runs";
   }
 
   // ------------------------------------------------------------ actions
 
-  async function startRun(jobId) {
-    setMessage("", "action");
+  async function startRun(jobId, quiet) {
+    var job = jobById(jobId), name = job ? job.name : jobId;
     var res;
     try { res = await api("POST", "/api/jobs/" + enc(jobId) + "/run"); }
-    catch (e) { setMessage("Run " + jobId + ": could not reach the server: " + e.message, "action"); return; }
-    if (!res.ok) { setMessage("Run " + jobId + ": " + errorText(res), "action"); return; }
+    catch (e) { toast("Run " + name + ": could not reach the server: " + e.message, "error"); return false; }
+    if (!res.ok) { toast("Run " + name + ": " + errorText(res), "error"); return false; }
     state.fastUntil = Date.now() + START_GRACE_MS;
-    if (state.selected !== jobId) { selectJob(jobId); }
-    else { state.pinnedRun = null; refresh(); }
+    if (quiet) { refresh(); return true; }
+    if (state.selected === jobId) { state.pinnedRun = null; writeHash(); refresh(); }
+    else if (state.selected) { selectJob(jobId); }
+    else { toast("Started " + name + "."); refresh(); }
+    return true;
   }
 
   async function cancelRun(run, button) {
-    setMessage("", "action");
     button.disabled = true;
-    button.textContent = "Cancelling...";
+    setLabel(button, "Cancelling...");
     var res;
     try { res = await api("POST", "/api/runs/" + enc(run.job_id) + "/" + enc(run.run_id) + "/cancel"); }
     catch (e) {
       button.disabled = false;
-      button.textContent = "Cancel";
-      setMessage("Cancel: could not reach the server: " + e.message, "action");
+      setLabel(button, "Cancel run");
+      toast("Cancel: could not reach the server: " + e.message, "error");
       return;
     }
-    if (!res.ok) { setMessage("Cancel: " + errorText(res), "action"); }
+    if (!res.ok) { toast("Cancel: " + errorText(res), "error"); }
     state.fastUntil = Date.now() + START_GRACE_MS;
     refresh();
+  }
+
+  // Start the jobs that wait for a retry one after another. The queue
+  // lives in this page: it stops when the tab is closed.
+  async function runWaiting() {
+    var jobs = waitingJobs();
+    if (!jobs.length) { return; }
+    var yes = jobs.length === 1 || await ask({
+      title: "Run " + jobs.length + " waiting jobs?",
+      text: jobs.map(function (j) { return j.name; }).join("\n") +
+        "\n\nThey start one after another, in this order. Keep this page open until the last one has started.",
+      confirm: "Run them" });
+    if (!yes) { return; }
+    jobs.forEach(function (j) { state.queue.push(j.job_id); });
+    pumpQueue();
+    renderQueue();
+    renderBoard();
+    renderSummary();
+  }
+
+  function listedRunning() { return state.jobs.some(function (j) { return !!j.running; }); }
+
+  function anyRunning() { return listedRunning() || (state.run && state.run.outcome === "running"); }
+
+  // Called after every listing: wait for the started job to finish, then
+  // start the next one.
+  function pumpQueue() {
+    var wait = state.queueWait;
+    if (wait) {
+      var job = jobById(wait.jobId);
+      if (job && job.running) { wait.seen = true; return; }
+      var moved = job && latestRunId(job) !== wait.lastRunId;
+      if (!wait.seen && !moved && Date.now() - wait.since < START_GRACE_MS) { return; }
+      state.queueWait = null;
+    }
+    // Only the listing decides: a stale run in the detail panel must not hold the queue.
+    if (!state.queue.length || listedRunning()) { return; }
+    var nextId = state.queue.shift(), next = jobById(nextId);
+    if (!next || !canRun(next) || bucket(next) !== "attention") {
+      if (next && !canRun(next)) {
+        toast(next.name + " was left out: " + (runBlockReason(next) || "it cannot run now") + ".", "error");
+      } else if (next) {
+        toast(next.name + " was left out: it no longer needs a run.");
+      }
+      pumpQueue();
+      return;
+    }
+    state.queueWait = { jobId: nextId, since: Date.now(), lastRunId: latestRunId(next), seen: false };
+    startRun(nextId, true).then(function (ok) { if (!ok) { state.queueWait = null; } });
+  }
+
+  function renderQueue() {
+    var n = state.queue.length;
+    $("queue").hidden = n === 0;
+    $("queue-text").textContent = n === 1 ? "1 job waits in the queue" : n + " jobs wait in the queue";
   }
 
   // ------------------------------------------------------------ schedule picker
@@ -4303,6 +5517,8 @@ section { margin-bottom: var(--sp-5); }
   // moves into whichever of the two is open.
 
   var WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+  var previewTimer = null;
+  var previewSeq = 0;
 
   function placePicker(slotId) { $(slotId).appendChild($("picker")); }
 
@@ -4311,7 +5527,9 @@ section { margin-bottom: var(--sp-5); }
   function addTimeRow(value) {
     var row = $("s-time-row").content.firstElementChild.cloneNode(true);
     row.querySelector("input").value = value || "";
-    row.querySelector(".s-time-remove").addEventListener("click", function () {
+    var remove = row.querySelector(".s-time-remove");
+    remove.appendChild(icon("close"));
+    remove.addEventListener("click", function () {
       row.parentNode.removeChild(row);
       syncPicker();
     });
@@ -4326,6 +5544,7 @@ section { margin-bottom: var(--sp-5); }
     if (mode !== "manual" && timeInputs().length === 0) { addTimeRow(""); }
     var removes = $("s-times").querySelectorAll(".s-time-remove");
     Array.prototype.forEach.call(removes, function (b) { b.disabled = removes.length < 2; });
+    queuePreview();
   }
 
   // Fill the picker from a schedule_raw dict ({kind, days, n, times, weekdays}).
@@ -4336,6 +5555,9 @@ section { margin-bottom: var(--sp-5); }
     WEEKDAYS.forEach(function (d) { $("s-wd-" + d).checked = (s.weekdays || []).indexOf(d) >= 0; });
     clear($("s-times"));
     (s.times || []).forEach(addTimeRow);
+    previewSeq++;  // drop an answer that is still on its way for another job
+    clear($("s-preview"));
+    $("s-preview").className = "preview";
     syncPicker();
   }
 
@@ -4359,6 +5581,33 @@ section { margin-bottom: var(--sp-5); }
     return body;
   }
 
+  function queuePreview() {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(loadPreview, PREVIEW_WAIT_MS);
+  }
+
+  // Ask the server what the picked schedule does: its wording, the next
+  // runs, or what is still wrong with it. Nothing is saved.
+  async function loadPreview() {
+    var box = $("s-preview"), seq = ++previewSeq, res;
+    try { res = await api("POST", "/api/schedule/preview", readPicker()); }
+    catch (e) {
+      if (seq === previewSeq) { box.className = "preview bad"; box.textContent = "No preview: the server does not answer."; }
+      return;
+    }
+    if (seq !== previewSeq) { return; }  // a newer change is on its way
+    clear(box);
+    box.className = "preview" + (res.ok ? "" : " bad");
+    if (!res.ok) { box.textContent = "Not complete yet: " + errorText(res); return; }
+    if (!res.data.next.length) {
+      box.appendChild(el("b", { text: "Runs only when you start it." }));
+      return;
+    }
+    box.appendChild(el("b", { text: "Runs " + res.data.schedule + "." }));
+    box.appendChild(el("div", { className: "nexts", text: "Next scheduled times: " + res.data.next.map(function (iso) {
+      return stamp(parseTime(iso)); }).join(", ") }));
+  }
+
   function showResult(id, text) {
     $(id).textContent = text;
     $(id).hidden = !text;
@@ -4368,50 +5617,67 @@ section { margin-bottom: var(--sp-5); }
     return prefix + (data.sync_error ? "\nTask Scheduler was not updated: " + data.sync_error : "");
   }
 
+  function savedKind(data) { return data.sync_error ? "error" : "ok"; }
+
   // ------------------------------------------------------------ schedule editor
+
+  var schedJob = null;  // job_id the schedule dialog was opened for
+
+  // An error of a dialog's action: in the dialog, or as a toast if it was closed meanwhile.
+  function formError(dialogId, resultId, message) {
+    if ($(dialogId).open) { showResult(resultId, message); } else { toast(message, "error"); }
+  }
 
   function openScheduleEditor() {
     var job = jobById(state.selected);
     if (!job) { return; }
-    var form = $("sched");
-    if (!form.hidden) { form.hidden = true; return; }
-    $("jobform").hidden = true;
+    schedJob = job.job_id;
+    $("s-title").textContent = "Schedule of " + job.name;
     placePicker("s-picker-slot");
     loadPicker(job.schedule_raw);
     showResult("s-result", "");
-    form.hidden = false;
+    $("sched-dialog").showModal();
   }
 
   async function saveSchedule(ev) {
     ev.preventDefault();
-    var jobId = state.selected;
+    var jobId = schedJob;
     if (!jobId) { return; }
     var res;
+    $("s-save").disabled = true;
     try { res = await api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", readPicker()); }
-    catch (e) { showResult("s-result", "Could not reach the server: " + e.message); return; }
-    if (!res.ok) { showResult("s-result", "Not saved: " + errorText(res)); return; }
-    showResult("s-result", savedText("Saved: " + res.data.schedule, res.data));
+    catch (e) {
+      formError("sched-dialog", "s-result", "Schedule not saved, could not reach the server: " + e.message);
+      return;
+    }
+    finally { $("s-save").disabled = false; }
+    if (!res.ok) { formError("sched-dialog", "s-result", "Schedule not saved: " + errorText(res)); return; }
+    $("sched-dialog").close();
+    toast(savedText("Schedule saved: " + res.data.schedule + ".", res.data), savedKind(res.data));
     refresh();
   }
 
   // ------------------------------------------------------------ page jobs
 
-  var PICK_BUTTONS = ["add-job", "j-pick"];
+  var picking = false;  // the file dialog on the machine is open
 
   // Show the file dialog on the machine; resolves to a path or null. The
   // request stays open while the dialog is, so the buttons wait meanwhile.
   async function pickFile(button, failId) {
-    var label = button.textContent;
-    PICK_BUTTONS.forEach(function (id) { $(id).disabled = true; });
-    button.textContent = "Waiting for the file dialog...";
+    var label = button.querySelector(".lbl").textContent;
+    picking = true;
+    $("add-job").disabled = $("j-pick").disabled = true;
+    setLabel(button, "Waiting for the file dialog...");
     var res = null, problem = "";
     try { res = await api("POST", "/api/pick-file"); }
     catch (e) { problem = "Could not reach the server: " + e.message; }
-    PICK_BUTTONS.forEach(function (id) { $(id).disabled = id === "add-job" && addBlocked; });
-    button.textContent = label;
+    picking = false;
+    $("j-pick").disabled = false;
+    $("add-job").disabled = addBlocked;
+    setLabel(button, label);
     if (res && !res.ok) { problem = "File dialog: " + errorText(res); }
     if (problem) {
-      if (failId) { showResult(failId, problem); } else { setMessage(problem, "action"); }
+      if (failId) { formError("job-dialog", failId, problem); } else { toast(problem, "error"); }
       return null;
     }
     return res.data && res.data.path ? res.data.path : null;
@@ -4421,27 +5687,21 @@ section { margin-bottom: var(--sp-5); }
     return path.replace(/^.*[\\\/]/, "").replace(/\.py$/i, "");
   }
 
-  // The edit form belongs to the selected job; an add form stays open.
-  function closeJobEdit() {
-    if (state.editing) { $("jobform").hidden = true; state.editing = null; }
-  }
-
   function openJobForm(jobId, values) {
     state.editing = jobId;
-    $("sched").hidden = true;
-    $("j-title").textContent = jobId ? "Edit job " + jobId : "Add Python job";
+    $("j-title").textContent = jobId ? "Edit " + values.name : "Add Python job";
     $("j-path").value = values.path;
     $("j-name").value = values.name;
     $("j-args").value = values.args;
     placePicker("j-picker-slot");
     loadPicker(values.schedule);
     showResult("j-result", "");
-    $("jobform").hidden = false;
+    $("job-dialog").showModal();
     $("j-name").focus();
+    $("j-name").select();
   }
 
   async function addJob() {
-    setMessage("", "action");
     var path = await pickFile($("add-job"), null);
     if (path) { openJobForm(null, { path: path, name: scriptStem(path), args: "", schedule: null }); }
   }
@@ -4469,50 +5729,45 @@ section { margin-bottom: var(--sp-5); }
       res = editing ? await api("PUT", "/api/ui-jobs/" + enc(editing), body)
                     : await api("POST", "/api/ui-jobs", body);
     } catch (e) {
-      showResult("j-result", "Could not reach the server: " + e.message);
+      formError("job-dialog", "j-result", "Job not saved, could not reach the server: " + e.message);
       return;
     } finally {
       $("j-save").disabled = false;
     }
-    if (!res.ok) { showResult("j-result", "Not saved: " + errorText(res)); return; }
-    $("jobform").hidden = true;
-    state.editing = null;
-    setMessage(savedText("Saved job " + res.data.id + ".", res.data), "action");
+    if (!res.ok) { formError("job-dialog", "j-result", "Job not saved: " + errorText(res)); return; }
+    $("job-dialog").close();
+    toast(savedText("Saved job " + body.name + ".", res.data), savedKind(res.data));
     selectJob(res.data.id);
   }
 
   async function deleteJob() {
     var job = jobById(state.selected);
     if (!job) { return; }
-    if (!window.confirm("Delete the job \"" + job.name + "\" (" + job.job_id + ")?\n" +
-        "Its Task Scheduler task is removed; the run history stays.")) { return; }
-    setMessage("", "action");
+    var yes = await ask({ title: "Delete " + job.name + "?",
+      text: "The job and its Task Scheduler task are removed. Its run history stays on disk.",
+      confirm: "Delete job", danger: true });
+    if (!yes) { return; }
     var res;
     try { res = await api("DELETE", "/api/ui-jobs/" + enc(job.job_id)); }
-    catch (e) { setMessage("Delete: could not reach the server: " + e.message, "action"); return; }
-    if (!res.ok) { setMessage("Delete: " + errorText(res), "action"); return; }
+    catch (e) { toast("Delete: could not reach the server: " + e.message, "error"); return; }
+    if (!res.ok) { toast("Delete: " + errorText(res), "error"); return; }
     closeDetail();
-    setMessage(savedText("Deleted job " + res.data.deleted + ".", res.data), "action");
+    toast(savedText("Deleted job " + job.name + ".", res.data), savedKind(res.data));
     refresh();
   }
 
   // ------------------------------------------------------------ polling
 
-  function anyRunning() {
-    return state.jobs.some(function (j) { return !!j.running; }) ||
-      (state.run && state.run.outcome === "running");
-  }
-
   function scheduleNext() {
     clearTimeout(state.timer);
-    var fast = anyRunning() || Date.now() < state.fastUntil;
-    state.timer = setTimeout(refresh, fast ? FAST_MS : SLOW_MS);
+    var fast = anyRunning() || Date.now() < state.fastUntil || state.queue.length || state.queueWait;
+    state.timer = setTimeout(refresh, fast ? FAST_MS : (state.pollFailed ? RETRY_MS : SLOW_MS));
   }
 
   // Report a polling problem; refresh() keeps it until a poll fully succeeds.
   function pollError(text) {
     state.pollFailed = true;
-    setMessage(text, "offline");
+    setOffline(text);
   }
 
   async function refresh() {
@@ -4525,12 +5780,26 @@ section { margin-bottom: var(--sp-5); }
       if (!res.ok || !res.data) { throw new Error(errorText(res)); }
       state.jobs = res.data.jobs || [];
       state.now = parseTime(res.data.now) || new Date();
-      $("updated").textContent = "updated " + clock(state.now);
-      renderJobs(res.data);
+      state.loaded = true;
+      state.configError = !!res.data.config_error;
+      state.holidays = {};
+      (res.data.holidays || []).forEach(function (d) { state.holidays[d] = true; });
+      var horizon = parseTime((res.data.horizon || "") + "T00:00");
+      state.horizon = horizon ? new Date(horizon.getFullYear(), horizon.getMonth(), horizon.getDate() + 1).getTime() : null;
+      $("updated").textContent = "Live, " + stamp(state.now);
+      pumpQueue();
+      renderNotices(res.data);
+      renderSummary();
+      renderQueue();
+      renderBoard();
+      renderActivity();
       if (state.selected) { await loadDetail(); }
-      if (!state.pollFailed) { setMessage("", "offline"); }
+      if (!state.pollFailed) { setOffline(""); }
     } catch (e) {
-      pollError("Could not reach the Control Center server (" + e.message + "). Retrying.");
+      pollError("The Control Center server does not answer (" + e.message + "). " +
+        "What you see may be out of date; the page keeps trying.");
+      $("updated").textContent = "No connection";
+      updateTab(0, 0, "offline");
     } finally {
       state.busy = false;
       if (state.again) { state.again = false; refresh(); }
@@ -4538,19 +5807,125 @@ section { margin-bottom: var(--sp-5); }
     }
   }
 
+  // ------------------------------------------------------------ keyboard, wiring
+
+  function setView(mode) {
+    state.view = { mode: mode, offset: 0 };
+    remember("view", mode);
+    renderBoard();
+  }
+
+  function shiftView(by) {
+    if (by > 0 && $("range-next").disabled) { return; }
+    state.view.offset = by === 0 ? 0 : state.view.offset + by;
+    renderBoard();
+  }
+
+  function stepSelection(by) {
+    var jobs = visibleJobs();
+    if (!jobs.length) { return; }
+    var index = -1;
+    jobs.forEach(function (j, i) { if (j.job_id === state.selected) { index = i; } });
+    var next = jobs[Math.min(jobs.length - 1, Math.max(0, index + by))];
+    if (index < 0) { next = jobs[by > 0 ? 0 : jobs.length - 1]; }
+    selectJob(next.job_id);
+    var hit = rowCache[next.job_id];
+    if (hit) { hit.node.scrollIntoView({ block: "nearest" }); }
+  }
+
+  function onKey(ev) {
+    if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) { return; }
+    if (document.querySelector("dialog[open]")) { return; }
+    var tag = ev.target.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") {
+      if (ev.key === "Escape" && ev.target === $("find")) {
+        $("find").value = ""; state.filter.text = ""; $("find").blur(); renderBoard();
+      }
+      return;
+    }
+    var job = jobById(state.selected);
+    switch (ev.key) {
+      case "j": stepSelection(1); break;
+      case "k": stepSelection(-1); break;
+      case "r": if (job && !$("d-run").disabled) { startRun(job.job_id); } break;
+      case "e": if (job) { openScheduleEditor(); } break;
+      case "Escape": if (state.selected) { closeDetail(); } break;
+      case "/": $("find").hidden = false; $("find").focus(); break;
+      case "d": setView("day"); break;
+      case "w": setView("week"); break;
+      case "m": setView("month"); break;
+      case "t": shiftView(0); break;
+      case "?": $("help-dialog").showModal(); break;
+      default: return;
+    }
+    ev.preventDefault();
+  }
+
+  $("refresh-now").appendChild(icon("refresh"));
+  $("range-prev").appendChild(icon("left"));
+  $("range-next").appendChild(icon("right"));
+  $("d-close").appendChild(icon("close"));
+  $("d-run").insertBefore(icon("play"), $("d-run").firstChild);
+  $("add-job").insertBefore(icon("plus"), $("add-job").firstChild);
+  Array.prototype.forEach.call(document.querySelectorAll(".icon-btn.dlg-close"), function (b) { b.appendChild(icon("close")); });
+  Array.prototype.forEach.call(document.querySelectorAll(".dlg-close"), function (b) {
+    b.addEventListener("click", function () { b.closest("dialog").close(); });
+  });
+
+  $("refresh-now").addEventListener("click", refresh);
+  $("help-open").addEventListener("click", function () { $("help-dialog").showModal(); });
+  $("run-waiting").addEventListener("click", runWaiting);
+  $("queue-clear").addEventListener("click", function () { state.queue = []; renderQueue(); renderBoard(); renderSummary(); });
+  $("range-prev").addEventListener("click", function () { shiftView(-1); });
+  $("range-next").addEventListener("click", function () { shiftView(1); });
+  $("range-today").addEventListener("click", function () { shiftView(0); });
+  Array.prototype.forEach.call(document.querySelectorAll(".seg button"), function (b) {
+    b.addEventListener("click", function () { setView(b.getAttribute("data-mode")); });
+  });
+  $("find").addEventListener("input", function () { state.filter.text = $("find").value; renderBoard(); });
+  $("activity-more").addEventListener("click", function () { state.activityRows += 25; renderActivity(); });
+  $("history-more").addEventListener("click", function () {
+    state.historyAll = !state.historyAll;
+    var job = jobById(state.selected);
+    if (job) { renderHistory(job); }
+  });
+
   $("d-close").addEventListener("click", closeDetail);
+  $("d-run").addEventListener("click", function () { if (state.selected) { startRun(state.selected); } });
   $("d-edit").addEventListener("click", openScheduleEditor);
   $("d-edit-job").addEventListener("click", editJob);
   $("d-delete-job").addEventListener("click", deleteJob);
-  $("s-cancel").addEventListener("click", function () { $("sched").hidden = true; });
+  $("picker").addEventListener("input", queuePreview);
   $("s-mode").addEventListener("change", syncPicker);
   $("s-time-add").addEventListener("click", function () { addTimeRow(""); syncPicker(); });
   $("sched").addEventListener("submit", saveSchedule);
   $("add-job").addEventListener("click", addJob);
   $("j-pick").addEventListener("click", chooseAnotherFile);
-  $("j-cancel").addEventListener("click", function () { $("jobform").hidden = true; state.editing = null; });
+  $("job-dialog").addEventListener("close", function () { state.editing = null; });
   $("jobform").addEventListener("submit", saveJob);
+  $("c-ok").addEventListener("click", function () { $("confirm-dialog").close("ok"); });
+  $("c-cancel").addEventListener("click", function () { $("confirm-dialog").close(""); });
+  $("confirm-dialog").addEventListener("close", function () {
+    var done = askDone;
+    askDone = null;
+    if (done) { done($("confirm-dialog").returnValue === "ok"); }
+  });
+  document.addEventListener("keydown", onKey);
+  document.addEventListener("scroll", hideTip, true);
+  window.addEventListener("resize", function () { if (state.loaded) { renderAxis(viewRange()); } });
+  window.addEventListener("hashchange", function () {
+    var before = state.selected + "|" + state.pinnedRun;
+    state.selected = null; state.pinnedRun = null;
+    readHash();
+    if (before !== state.selected + "|" + state.pinnedRun) { state.run = null; state.historyKey = ""; showDetail(false); refresh(); }
+  });
 
+  state.view.mode = recall("view", "week");
+  if (["day", "week", "month"].indexOf(state.view.mode) < 0) { state.view.mode = "week"; }
+  state.logWrap = recall("logWrap", true) !== false;
+  state.logFollow = recall("logFollow", true) !== false;
+  readHash();
+  showDetail(false);
   refresh();
 })();
 </script>
@@ -4651,6 +6026,47 @@ def next_run(job: Job, runs: list[RunRecord], now: datetime,
     return next_attempt(job.schedule, after, holidays)
 
 
+UPCOMING_DAYS = 62   # how far ahead the board looks: always the whole next month
+UPCOMING_MAX = 400   # attempts listed per job
+REASON_MAX = 200     # characters of a run's reason carried in the listing
+
+
+def upcoming_runs(job: Job, runs: list[RunRecord], now: datetime, holidays,
+                  days: int = UPCOMING_DAYS,
+                  limit: int = UPCOMING_MAX) -> list[datetime]:
+    """Scheduled attempts after `now`, through `days` days ahead, that will
+    actually run the job as things stand: like next_run, attempts in a
+    period that is already done are passed over (unless input driven)."""
+    if job.schedule.kind == "manual":
+        return []
+    always = input_driven(job)
+    out: list[datetime] = []
+    for offset in range(days + 1):
+        day = now.date() + timedelta(days=offset)
+        for attempt in attempts_on(job.schedule, day, holidays):
+            if attempt <= now:
+                continue
+            if always or not period_done(job, runs, attempt):
+                out.append(attempt)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def brief_run(rec: RunRecord) -> dict:
+    """The few fields of a run the board and the activity list show."""
+    return {
+        "run_id": rec.run_id,
+        "started": rec.started.isoformat(timespec="seconds"),
+        "ended": rec.ended.isoformat(timespec="seconds") if rec.ended else None,
+        "outcome": rec.outcome,
+        "trigger": rec.trigger,
+        "reason": rec.reason[:REASON_MAX],
+        "failed_step": next((s.name for s in rec.steps
+                             if s.status == "failed"), ""),
+    }
+
+
 def due_state(job: Job, runs: list[RunRecord], now: datetime,
               holidays) -> DueState:
     """Decide the due state. `runs` are newest first (StateStore.runs)."""
@@ -4736,6 +6152,9 @@ class JobStatus:
     source: str = "jobs.toml"
     script: str = ""  # page jobs: the script path and its arguments
     args: str = ""
+    # The board: every kept run, newest first, and the attempts ahead.
+    recent: list[RunRecord] = field(default_factory=list)
+    upcoming: list[datetime] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -4762,6 +6181,9 @@ class JobStatus:
             "source": self.source,
             "script": self.script,
             "args": self.args,
+            "recent": [brief_run(r) for r in self.recent],
+            "upcoming": [a.isoformat(timespec="seconds")
+                         for a in self.upcoming],
         }
 
 
@@ -4830,6 +6252,8 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             last_check=next((r.started for r in runs
                              if r.outcome == "no_new_data"), None),
             source=job.source,
+            recent=runs,
+            upcoming=upcoming_runs(job, runs, now, cfg.settings.holidays),
             **_page_fields(job),
         ))
     cache.flush()
