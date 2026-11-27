@@ -145,6 +145,7 @@ class JobStatus:
     schedule_raw: Schedule = field(default_factory=lambda: Schedule("manual"))
     # Start of the newest no_new_data attempt, shown under `last` when newer.
     last_check: datetime | None = None
+    source: str = "jobs.toml"
 
     def to_dict(self) -> dict:
         return {
@@ -168,6 +169,7 @@ class JobStatus:
             },
             "last_check": (self.last_check.isoformat(timespec="seconds")
                            if self.last_check else None),
+            "source": self.source,
         }
 
 
@@ -223,6 +225,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             schedule_raw=job.schedule,
             last_check=next((r.started for r in runs
                              if r.outcome == "no_new_data"), None),
+            source=job.source,
         ))
     cache.flush()
     return out

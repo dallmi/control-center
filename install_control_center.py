@@ -698,7 +698,7 @@ from __future__ import annotations
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import Mapping
@@ -723,6 +723,9 @@ CHECK_KEYS = frozenset({"check", "glob", "path", "url", "kind",
 PERIOD_GROUPS = ("y", "m")  # named groups a name_period regex must have
 BRACE_RE = re.compile(r"\{(\w+)\}")
 PCT_RE = re.compile(r"%([^%\s]+)%")
+
+
+UI_JOBS_FILE = "jobs.ui.toml"
 
 
 class ConfigError(ValueError):
@@ -772,6 +775,7 @@ class Job:
     group: str | None
     follow_up: str
     remind_from_day: int | None
+    source: str = "jobs.toml"  # "jobs.ui.toml" for jobs added on the page
 
 
 @dataclass(frozen=True)
@@ -791,11 +795,14 @@ class Config:
     path: Path
     settings: Settings
     jobs: tuple[Job, ...]
+    ui_error: str | None = None  # set when jobs.ui.toml could not be used
 
     def job(self, job_id: str) -> Job:
         for j in self.jobs:
             if j.id == job_id:
                 return j
+        if self.ui_error:
+            raise ConfigError(f"unknown job id '{job_id}' ({self.ui_error})")
         raise ConfigError(f"unknown job id '{job_id}'")
 
 
@@ -1055,8 +1062,30 @@ def _decode(path: Path, data: bytes) -> str:
                           "save jobs.toml as UTF-8") from e
 
 
-def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
-    """Read and validate jobs.toml. Raises ConfigError on any problem."""
+def _load_ui_jobs(ui_path: Path, ctx, env, taken: set[str]) -> list[Job]:
+    """Jobs of jobs.ui.toml; raises ConfigError/OSError/TOMLDecodeError."""
+    if not ui_path.exists():
+        return []
+    raw = tomllib.loads(_decode(ui_path, ui_path.read_bytes()))
+    extra = sorted(set(raw) - {"job"})
+    if extra:
+        raise ConfigError(f"unknown top-level key '{extra[0]}'")
+    jobs, seen = [], set(taken)
+    for rj in raw.get("job", []):
+        job = replace(_load_job(rj, ctx, env), source=UI_JOBS_FILE)
+        if job.id in seen:
+            raise ConfigError(f"job '{job.id}': duplicate id")
+        seen.add(job.id)
+        jobs.append(job)
+    return jobs
+
+
+def load_config(path: Path, env: Mapping[str, str] | None = None,
+                ui_path: Path | None = None) -> Config:
+    """Read and validate jobs.toml. Raises ConfigError on any problem.
+
+    jobs.ui.toml next to it (or `ui_path`) adds page jobs; a problem there
+    never fails the load: Config.ui_error carries it and no page job loads."""
     env = os.environ if env is None else env
     path = Path(path)
     try:
@@ -1080,7 +1109,13 @@ def load_config(path: Path, env: Mapping[str, str] | None = None) -> Config:
             raise ConfigError(f"job '{job.id}': duplicate id")
         seen.add(job.id)
         jobs.append(job)
-    return Config(path, settings, tuple(jobs))
+    ui_path = path.with_name(UI_JOBS_FILE) if ui_path is None else Path(ui_path)
+    ui_error = None
+    try:
+        jobs += _load_ui_jobs(ui_path, ctx, env, seen)
+    except (ConfigError, OSError, tomllib.TOMLDecodeError) as e:
+        ui_error = f"{UI_JOBS_FILE}: {e}"
+    return Config(path, settings, tuple(jobs), ui_error)
 
 
 # ---------------------------------------------------------------- saving
@@ -2226,7 +2261,8 @@ def sync_schedules(cfg: Config, platform: Platform, python_exe: Path,
         except RuntimeError as err:
             errors.append(str(err))
     removed = []
-    for name in platform.list_tasks(TASK_PREFIX):
+    # A broken jobs.ui.toml hides its jobs; their tasks must survive.
+    for name in ([] if cfg.ui_error else platform.list_tasks(TASK_PREFIX)):
         if (name.lower().startswith(TASK_PREFIX.lower())
                 and name.lower() not in wanted):
             try:
@@ -2475,11 +2511,11 @@ class _Handler(BaseHTTPRequestHandler):
             cfg = self._config()
         except ConfigError as e:
             return {"jobs": [], "now": now.isoformat(timespec="seconds"),
-                    "config_error": str(e)}
+                    "config_error": str(e), "ui_error": None}
         jobs = job_statuses(cfg, srv.store, srv.platform, now)
         return {"jobs": [j.to_dict() for j in jobs],
                 "now": now.isoformat(timespec="seconds"),
-                "config_error": None}
+                "config_error": None, "ui_error": cfg.ui_error}
 
     def _job_runs(self, job_id: str) -> dict:
         self._require_job(job_id)
@@ -4225,6 +4261,7 @@ class JobStatus:
     schedule_raw: Schedule = field(default_factory=lambda: Schedule("manual"))
     # Start of the newest no_new_data attempt, shown under `last` when newer.
     last_check: datetime | None = None
+    source: str = "jobs.toml"
 
     def to_dict(self) -> dict:
         return {
@@ -4248,6 +4285,7 @@ class JobStatus:
             },
             "last_check": (self.last_check.isoformat(timespec="seconds")
                            if self.last_check else None),
+            "source": self.source,
         }
 
 
@@ -4303,6 +4341,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             schedule_raw=job.schedule,
             last_check=next((r.started for r in runs
                              if r.outcome == "no_new_data"), None),
+            source=job.source,
         ))
     cache.flush()
     return out

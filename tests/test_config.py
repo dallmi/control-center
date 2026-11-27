@@ -421,3 +421,63 @@ def test_name_period_needs_month_job(tmp_path):
         load_config(p, env=ENV)
     assert "j1" in str(exc.value) and "name_period" in str(exc.value)
     assert "month" in str(exc.value)
+
+
+# ------------------------------------------------------------ jobs.ui.toml
+
+UI_JOB_A = """
+[[job]]
+id = 'a'
+name = 'A'
+cwd = '{projects}'
+period = 'day'
+steps = [{ name = 'Go', cmd = 'echo a' }]
+"""
+UI_JOB_PAGE = UI_JOB_A.replace("'a'", "'page'").replace("echo a", "echo p")
+
+
+def _write_ui(tmp_path, text):
+    (tmp_path / "jobs.ui.toml").write_text(text, encoding="utf-8",
+                                           newline="\n")
+
+
+def test_ui_jobs_are_merged(tmp_path):
+    _write_ui(tmp_path, UI_JOB_PAGE)
+    cfg = load_config(write_config(tmp_path, UI_JOB_A))
+    assert [j.id for j in cfg.jobs] == ["a", "page"]
+    assert [j.source for j in cfg.jobs] == ["jobs.toml", "jobs.ui.toml"]
+    assert cfg.ui_error is None
+    assert str(cfg.job("page").cwd) == str(tmp_path)  # {projects} expanded
+
+
+def test_missing_ui_file_is_fine(tmp_path):
+    cfg = load_config(write_config(tmp_path, UI_JOB_A))
+    assert cfg.ui_error is None and [j.id for j in cfg.jobs] == ["a"]
+
+
+@pytest.mark.parametrize("ui_text", [
+    "[[job]]\nid = ",
+    "[settings]\nport = 1\n",
+    "extra = 1\n",
+    UI_JOB_A,
+    UI_JOB_PAGE + UI_JOB_PAGE,
+    "[[job]]\nid = 'x'\n",
+])
+def test_broken_ui_file_degrades(tmp_path, ui_text):
+    _write_ui(tmp_path, ui_text)
+    cfg = load_config(write_config(tmp_path, UI_JOB_A))
+    assert [j.id for j in cfg.jobs] == ["a"]
+    assert cfg.ui_error.startswith("jobs.ui.toml: ")
+
+
+def test_unknown_job_names_ui_error(tmp_path):
+    _write_ui(tmp_path, "[[job]]\nid = ")
+    cfg = load_config(write_config(tmp_path, UI_JOB_A))
+    with pytest.raises(ConfigError, match="jobs.ui.toml: "):
+        cfg.job("page")
+
+
+def test_broken_main_file_stays_fatal_with_ui_file(tmp_path):
+    _write_ui(tmp_path, UI_JOB_PAGE)
+    with pytest.raises(ConfigError):
+        load_config(write_config(tmp_path, "[[job]]\nid = 'a'\n"))

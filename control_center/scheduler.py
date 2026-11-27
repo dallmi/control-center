@@ -74,7 +74,8 @@ def sync_schedules(cfg: Config, platform: Platform, python_exe: Path,
         except RuntimeError as err:
             errors.append(str(err))
     removed = []
-    for name in platform.list_tasks(TASK_PREFIX):
+    # A broken jobs.ui.toml hides its jobs; their tasks must survive.
+    for name in ([] if cfg.ui_error else platform.list_tasks(TASK_PREFIX)):
         if (name.lower().startswith(TASK_PREFIX.lower())
                 and name.lower() not in wanted):
             try:

@@ -234,11 +234,11 @@ class _Handler(BaseHTTPRequestHandler):
             cfg = self._config()
         except ConfigError as e:
             return {"jobs": [], "now": now.isoformat(timespec="seconds"),
-                    "config_error": str(e)}
+                    "config_error": str(e), "ui_error": None}
         jobs = job_statuses(cfg, srv.store, srv.platform, now)
         return {"jobs": [j.to_dict() for j in jobs],
                 "now": now.isoformat(timespec="seconds"),
-                "config_error": None}
+                "config_error": None, "ui_error": cfg.ui_error}
 
     def _job_runs(self, job_id: str) -> dict:
         self._require_job(job_id)

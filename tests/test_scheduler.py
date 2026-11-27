@@ -94,3 +94,12 @@ def test_sync_continues_after_a_failed_registration():
         raise AssertionError("expected RuntimeError")
     assert {"CC-geduld", "CC-brightcove", "CC-remind"} <= set(fake.tasks)
     assert fake.deleted == ["CC-old"]
+
+
+def test_sync_deletes_nothing_while_ui_file_broken():
+    fake = FakePlatform()
+    fake.tasks["CC-page"] = TaskSpec("CC-page", "e", "a", "w", ())
+    cfg = replace(_cfg(), ui_error="jobs.ui.toml: invalid TOML")
+    res = sync_schedules(cfg, fake, PY, APP)
+    assert res.removed == [] and fake.deleted == []
+    assert "CC-page" in fake.tasks and "CC-cplan" in fake.tasks

@@ -87,6 +87,16 @@ def test_jobs_listing(env):
                                    "times": [], "weekdays": []}
 
 
+def test_jobs_listing_reports_ui_error(env):
+    client, _, _, tmp_path = env
+    (tmp_path / "jobs.ui.toml").write_text("[[job]]\nid = ", encoding="utf-8")
+    status, data = client.json("GET", "/api/jobs")
+    assert status == 200
+    assert [j["job_id"] for j in data["jobs"]] == ["alpha"]
+    assert data["jobs"][0]["source"] == "jobs.toml"
+    assert data["ui_error"].startswith("jobs.ui.toml: ")
+
+
 def test_run_starts_detached_process(env):
     client, plat, _, tmp_path = env
     status, data = client.json("POST", "/api/jobs/alpha/run")
