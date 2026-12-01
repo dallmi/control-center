@@ -1079,3 +1079,67 @@ def test_heartbeat_continues_during_the_pause(tmp_path, env, monkeypatch):
     assert rec.outcome == "succeeded", rec.reason
     waiting = [s for s in saves if s == ["ok", "waiting"]]
     assert len(waiting) >= 3
+
+
+# ------------------------------------------------------------ keep awake
+
+def test_machine_is_kept_awake_while_steps_run(tmp_path, env):
+    store, plat = env
+    job = make_job(tmp_path, [Step("A", py("pass")), Step("B", py("pass"))])
+    awake_at_step = []
+
+    def build(step, settings):
+        awake_at_step.append(plat.awake)
+        return step.cmd
+
+    rec = run_job(make_cfg(tmp_path, job), "j", "manual", store, plat,
+                  build=build, poll_seconds=0.05)
+    assert rec.outcome == "succeeded", rec.reason
+    assert awake_at_step == [True, True]
+    assert plat.awake_calls == [True, False]
+
+
+def test_keep_awake_is_released_after_internal_error(tmp_path, env):
+    store, plat = env
+    job = make_job(tmp_path, [Step("A", py("pass"))])
+
+    def broken(step, settings):
+        raise RuntimeError("boom")
+
+    rec = run_job(make_cfg(tmp_path, job), "j", "manual", store, plat,
+                  build=broken, poll_seconds=0.05)
+    assert rec.outcome == "failed"
+    assert plat.awake_calls == [True, False]
+
+
+def test_keep_awake_failure_never_stops_the_run(tmp_path, env, capsys):
+    store, plat = env
+
+    def refuse(on):
+        raise OSError("not allowed")
+
+    plat.keep_awake = refuse
+    job = make_job(tmp_path, [Step("A", py("pass"))])
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert "could not keep the machine awake" in capsys.readouterr().out
+    assert lock_files(store) == []
+
+
+def test_nothing_to_do_does_not_touch_keep_awake(tmp_path, env):
+    store, plat = env
+    job = make_job(tmp_path, [Step("A", py("pass"))], period="month")
+    _succeeded_run(store, "j", datetime.now() - timedelta(seconds=5))
+    assert run(make_cfg(tmp_path, job), "j", "scheduled", store, plat) is None
+    assert plat.awake_calls == []
+
+
+def test_held_lock_does_not_touch_keep_awake(tmp_path, env):
+    store, plat = env
+    job = make_job(tmp_path, [Step("A", py("pass"))])
+    held = store.acquire("j", os.getpid(), datetime.now())
+    try:
+        assert run(make_cfg(tmp_path, job), "j", "manual", store, plat) is None
+    finally:
+        held.release()
+    assert plat.awake_calls == []

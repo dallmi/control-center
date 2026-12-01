@@ -54,6 +54,8 @@ class Platform(Protocol):
 
     def spawn_detached(self, argv: list[str], cwd: Path) -> int: ...
 
+    def keep_awake(self, on: bool) -> None: ...
+
     def http_status(self, url: str, timeout: float) -> int | None: ...
 
     def pick_file(self, initial_dir: str) -> str | None: ...
@@ -67,6 +69,18 @@ class Platform(Protocol):
 TOAST_APP_ID = (r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}"
                 r"\WindowsPowerShell\v1.0\powershell.exe")
 WEEKDAYS = "Monday,Tuesday,Wednesday,Thursday,Friday"
+
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def execution_state(on: bool) -> int:
+    """Flags for SetThreadExecutionState: on keeps the machine from going
+    to sleep while a run lasts. Deliberately never ES_DISPLAY_REQUIRED: the
+    screen may switch off and the session may lock as the organisation's
+    policy says; a locked session keeps running."""
+    return ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0)
 
 
 def ps_quote(text: str) -> str:
@@ -516,6 +530,24 @@ class WindowsPlatform:
     def computer_name(self) -> str:
         return os.environ.get("COMPUTERNAME") or socket.gethostname()
 
+    @staticmethod
+    def _set_thread_execution_state(flags: int) -> int:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+        k.SetThreadExecutionState.restype = wintypes.DWORD
+        return k.SetThreadExecutionState(flags)
+
+    def keep_awake(self, on: bool) -> None:
+        """Keep the machine from sleeping (on) or let it again (off).
+
+        The request belongs to the calling thread and ends with the process,
+        so a runner that dies never leaves the machine held awake.
+        """
+        if not self._set_thread_execution_state(execution_state(on)):
+            raise OSError("SetThreadExecutionState was refused")
+
     def spawn_detached(self, argv: list[str], cwd: Path) -> int:
         proc = subprocess.Popen(
             argv, cwd=str(cwd), stdin=subprocess.DEVNULL,
@@ -600,6 +632,9 @@ class PosixPlatform:
 
     def computer_name(self) -> str:
         return socket.gethostname()
+
+    def keep_awake(self, on: bool) -> None:
+        """Development: nothing to hold; the work machine is Windows."""
 
     def spawn_detached(self, argv: list[str], cwd: Path) -> int:
         proc = subprocess.Popen(

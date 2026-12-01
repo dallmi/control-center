@@ -1355,6 +1355,8 @@ class Platform(Protocol):
 
     def spawn_detached(self, argv: list[str], cwd: Path) -> int: ...
 
+    def keep_awake(self, on: bool) -> None: ...
+
     def http_status(self, url: str, timeout: float) -> int | None: ...
 
     def pick_file(self, initial_dir: str) -> str | None: ...
@@ -1368,6 +1370,18 @@ class Platform(Protocol):
 TOAST_APP_ID = (r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}"
                 r"\WindowsPowerShell\v1.0\powershell.exe")
 WEEKDAYS = "Monday,Tuesday,Wednesday,Thursday,Friday"
+
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def execution_state(on: bool) -> int:
+    """Flags for SetThreadExecutionState: on keeps the machine from going
+    to sleep while a run lasts. Deliberately never ES_DISPLAY_REQUIRED: the
+    screen may switch off and the session may lock as the organisation's
+    policy says; a locked session keeps running."""
+    return ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0)
 
 
 def ps_quote(text: str) -> str:
@@ -1817,6 +1831,24 @@ class WindowsPlatform:
     def computer_name(self) -> str:
         return os.environ.get("COMPUTERNAME") or socket.gethostname()
 
+    @staticmethod
+    def _set_thread_execution_state(flags: int) -> int:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+        k.SetThreadExecutionState.restype = wintypes.DWORD
+        return k.SetThreadExecutionState(flags)
+
+    def keep_awake(self, on: bool) -> None:
+        """Keep the machine from sleeping (on) or let it again (off).
+
+        The request belongs to the calling thread and ends with the process,
+        so a runner that dies never leaves the machine held awake.
+        """
+        if not self._set_thread_execution_state(execution_state(on)):
+            raise OSError("SetThreadExecutionState was refused")
+
     def spawn_detached(self, argv: list[str], cwd: Path) -> int:
         proc = subprocess.Popen(
             argv, cwd=str(cwd), stdin=subprocess.DEVNULL,
@@ -1901,6 +1933,9 @@ class PosixPlatform:
 
     def computer_name(self) -> str:
         return socket.gethostname()
+
+    def keep_awake(self, on: bool) -> None:
+        """Development: nothing to hold; the work machine is Windows."""
 
     def spawn_detached(self, argv: list[str], cwd: Path) -> int:
         proc = subprocess.Popen(
@@ -2024,6 +2059,15 @@ def _should_notify(trigger: str, outcome: str) -> bool:
     if outcome == "failed":
         return True
     return trigger == "scheduled" and outcome in ("succeeded", "skipped")
+
+
+def _keep_awake(platform: Platform, on: bool, job_id: str) -> None:
+    """Ask the machine to stay awake (or let it sleep again); a refusal is
+    reported and never stops the run."""
+    try:
+        platform.keep_awake(on)
+    except Exception as exc:
+        print(f"{job_id}: could not keep the machine awake: {exc}")
 
 
 def _details(results: list[CheckResult]) -> str:
@@ -2329,10 +2373,15 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
                             pid, at)
         run = _Run(cfg, job, store, platform, rec, locks, now, build,
                    http_get, poll_seconds, monotonic)
+        # From the checks to the final record: hashing inputs on a share
+        # can take minutes too. Sleep would freeze the steps mid-run.
+        _keep_awake(platform, True, job.id)
         try:
             run.execute()
         except Exception as exc:
             run.fail_internal(exc)
+        finally:
+            _keep_awake(platform, False, job.id)
     finally:
         for lock in reversed(locks):
             try:

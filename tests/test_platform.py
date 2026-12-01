@@ -5,7 +5,7 @@ from pathlib import Path
 from control_center.platform import (
     PosixPlatform, TaskSpec, WindowsPlatform, parse_task_names, ps_quote, TaskTrigger, current_platform, register_script,
     shortcut_script, toast_script, http_status_script, parse_http_status,
-    pick_file_script, parse_pick_output,
+    pick_file_script, parse_pick_output, execution_state,
 )
 
 
@@ -417,3 +417,43 @@ def test_posix_pick_files_reads_environment(tmp_path, monkeypatch):
                                                                "/x/b.py"]))
     assert plat.pick_files(str(tmp_path)) == ["/x/a.py", "/x/b.py"]
     assert plat.pick_file(str(tmp_path)) == "/x/a.py"
+
+
+def test_execution_state_keeps_system_not_display_awake():
+    es_continuous, es_system, es_display = 0x80000000, 0x1, 0x2
+    assert execution_state(True) == es_continuous | es_system
+    assert execution_state(False) == es_continuous
+    # The screen lock stays the organisation's: never hold the display.
+    assert not execution_state(True) & es_display
+
+
+def test_windows_keep_awake_sets_thread_execution_state(monkeypatch):
+    calls = []
+
+    def fake_set(flags):
+        calls.append(flags)
+        return 0x80000000  # previous state: non-zero means it worked
+
+    monkeypatch.setattr(WindowsPlatform, "_set_thread_execution_state",
+                        staticmethod(fake_set))
+    plat = WindowsPlatform()
+    plat.keep_awake(True)
+    plat.keep_awake(False)
+    assert calls == [execution_state(True), execution_state(False)]
+
+
+def test_windows_keep_awake_refused_raises(monkeypatch):
+    monkeypatch.setattr(WindowsPlatform, "_set_thread_execution_state",
+                        staticmethod(lambda flags: 0))
+    try:
+        WindowsPlatform().keep_awake(True)
+    except OSError as e:
+        assert "SetThreadExecutionState" in str(e)
+    else:
+        raise AssertionError("expected OSError")
+
+
+def test_posix_keep_awake_is_a_no_op(tmp_path):
+    p = PosixPlatform(tmp_path)
+    p.keep_awake(True)
+    p.keep_awake(False)

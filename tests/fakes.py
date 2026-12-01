@@ -40,6 +40,7 @@ class FakePlatform:
         self.picked: str | None = None  # what pick_file answers
         self.picked_many: list[str] = []  # what pick_files answers
         self.pick_dirs: list[str] = []
+        self.awake_calls: list[bool] = []  # every keep_awake(on) in order
 
     def notify(self, title: str, body: str) -> None:
         self.notifications.append((title, body))
@@ -82,6 +83,13 @@ class FakePlatform:
     def http_status(self, url: str, timeout: float) -> int | None:
         self.http_calls.append((url, timeout))
         return self.http_code
+
+    @property
+    def awake(self) -> bool:
+        return bool(self.awake_calls) and self.awake_calls[-1]
+
+    def keep_awake(self, on: bool) -> None:
+        self.awake_calls.append(on)
 
     def spawn_detached(self, argv: list[str], cwd: Path) -> int:
         self.spawned.append((list(argv), Path(cwd)))

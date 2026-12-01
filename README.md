@@ -218,14 +218,29 @@ counts as new by its name, size and time, so the run surfaces the cause.
 
 Tasks are registered per user (interactive logon, no admin) with
 `StartWhenAvailable`. They run while the session is locked, and when the
-desktop window is closed (session disconnected) as long as the session
-survives. If an attempt was missed, for example because the machine was off or
+desktop window is closed (session disconnected) as long as the machine is
+awake. If an attempt was missed, for example because the machine was off or
 the session was gone, Task Scheduler starts it after the next sign-in. So:
 lock the session (`rundll32.exe user32.dll,LockWorkStation`; Win+L is swallowed
 by the virtual-desktop client) and close the window as usual, but do **not**
 sign out: signing out ends the session and nothing runs until the next
 sign-in. The Startup shortcut runs `remind` at sign-in, which re-syncs the
 schedules and shows what is due.
+
+Night test (2026-11-26/27): after the desktop window was closed, the machine
+kept running for about half an hour (the 18:00 tasks ran), then slept until
+about 08:44, with a short wake at about 01:15. The missed attempts ran at the
+wake, before sign-in, through `StartWhenAvailable`. So evening attempts belong
+in the first half hour after leaving; later ones run at the next wake.
+
+While a run lasts, from its checks to its final record, the runner asks
+Windows not to put the machine to sleep (`SetThreadExecutionState` with
+`ES_SYSTEM_REQUIRED`, no admin). It ends with the run, or with the runner's
+process if that dies. The screen may still switch off and the session may
+still lock as the organisation's policy says; the run continues behind the
+lock. Whether this also holds the virtual desktop awake after a disconnect
+depends on who puts it to sleep: Windows itself (then it does) or the
+virtual-desktop platform (then it does not). Not yet verified.
 
 Catch-up after sign-in only helps schedules that attempt every (business) day:
 a missed attempt runs later the same day. A missed attempt of an Nth-business-day
@@ -245,6 +260,13 @@ To see when Task Scheduler last started each job and with what result, copy
 `tools/task_status.cmd` anywhere on the work machine and double-click it. It
 lists every `CC-*` task with its last run, result code (`0x0` = OK), next run
 and state.
+
+To see who puts the machine to sleep after a disconnect, copy
+`tools/sleep_check.py` anywhere on the work machine and run
+`python sleep_check.py` (read-only; `--days N`, default 7). It prints the
+sleep, wake, clock-jump and session events with the power settings and ends
+with a verdict: Windows slept by itself (a running job keeps it awake), or the
+machine was paused from outside (nothing inside Windows helps).
 
 If scheduled runs, reminders or notifications misbehave while manual runs
 work, copy `tools/diagnose.py` next to `control-center.cmd` and run
