@@ -227,6 +227,18 @@ sign out: signing out ends the session and nothing runs until the next
 sign-in. The Startup shortcut runs `remind` at sign-in, which re-syncs the
 schedules and shows what is due.
 
+Observed by the owner (2026-12-01): after **Disconnect** (closing the desktop
+from the client), jobs did not run. Until that is understood, treat a
+disconnected session like a stopped one; a lock alone does not stop a run.
+
+While a run lasts, from its checks to its final record, the runner asks
+Windows not to put the machine to sleep (`SetThreadExecutionState` with
+`ES_SYSTEM_REQUIRED`, no admin). It ends with the run, or with the runner's
+process if that dies. The screen may still switch off and the session may
+still lock as the organisation's policy says; the run continues behind the
+lock. This does not stop the virtual-desktop platform from ending a session
+or pausing the machine.
+
 Catch-up after sign-in only helps schedules that attempt every (business) day:
 a missed attempt runs later the same day. A missed attempt of an Nth-business-day
 or day-N schedule is not run on a later day; the job then shows as overdue and

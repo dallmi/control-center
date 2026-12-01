@@ -41,6 +41,15 @@ def _should_notify(trigger: str, outcome: str) -> bool:
     return trigger == "scheduled" and outcome in ("succeeded", "skipped")
 
 
+def _keep_awake(platform: Platform, on: bool, job_id: str) -> None:
+    """Ask the machine to stay awake (or let it sleep again); a refusal is
+    reported and never stops the run."""
+    try:
+        platform.keep_awake(on)
+    except Exception as exc:
+        print(f"{job_id}: could not keep the machine awake: {exc}")
+
+
 def _details(results: list[CheckResult]) -> str:
     return "; ".join(r.detail for r in results)
 
@@ -344,10 +353,15 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
                             pid, at)
         run = _Run(cfg, job, store, platform, rec, locks, now, build,
                    http_get, poll_seconds, monotonic)
+        # From the checks to the final record: hashing inputs on a share
+        # can take minutes too. Sleep would freeze the steps mid-run.
+        _keep_awake(platform, True, job.id)
         try:
             run.execute()
         except Exception as exc:
             run.fail_internal(exc)
+        finally:
+            _keep_awake(platform, False, job.id)
     finally:
         for lock in reversed(locks):
             try:
