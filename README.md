@@ -261,6 +261,13 @@ To see when Task Scheduler last started each job and with what result, copy
 lists every `CC-*` task with its last run, result code (`0x0` = OK), next run
 and state.
 
+To see who puts the machine to sleep after a disconnect, copy
+`tools/sleep_check.py` anywhere on the work machine and run
+`python sleep_check.py` (read-only; `--days N`, default 7). It prints the
+sleep, wake, clock-jump and session events with the power settings and ends
+with a verdict: Windows slept by itself (a running job keeps it awake), or the
+machine was paused from outside (nothing inside Windows helps).
+
 If scheduled runs, reminders or notifications misbehave while manual runs
 work, copy `tools/diagnose.py` next to `control-center.cmd` and run
 `python diagnose.py` once. It runs the same checks in the console and inside a
