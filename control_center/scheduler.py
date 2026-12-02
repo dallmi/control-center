@@ -107,3 +107,13 @@ def sync_job(cfg: Config, platform: Platform, python_exe: Path,
     for existing in platform.list_tasks(TASK_PREFIX):
         if existing.lower() == name.lower():
             platform.delete_task(existing)
+
+
+def sync_remind(cfg: Config, platform: Platform, python_exe: Path,
+                app_dir: Path) -> None:
+    """Register the reminder task (CC-remind) only, e.g. after remind_at
+    changed. Raises RuntimeError when Task Scheduler refuses."""
+    for spec in desired_tasks(cfg, python_exe, app_dir):
+        if spec.name == REMIND_TASK:
+            platform.register_task(spec)
+            return

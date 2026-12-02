@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import ntpath
+import os
 import re
 import tomllib
 import types
@@ -346,6 +347,23 @@ def test_replace_settings():
 def test_make_id():
     assert make_id("Export Report", set()) == "export_report"
     assert make_id("report", {"Report"}) == "report_2"
+    assert make_id("export-report", {"export-report"}) == "export-report_2"
+    assert make_id("export-report",
+                   {"export-report", "export-report_2"}) == "export-report_3"
+    assert make_id("\u00dcbersicht", set()) == "bersicht"
+    assert make_id("___", set()) == "job"
+
+
+def test_projects_placeholder_native_paths(tmp_path):
+    from control_center import config_doc
+    projects = str(tmp_path / "cc")
+    inside = str(tmp_path / "cc" / "Reports" / "x.py")
+    outside = str(tmp_path / "tools" / "x.py")
+    sep = os.sep
+    assert config_doc._with_placeholder(inside, projects) == \
+        f"{{projects}}{sep}Reports{sep}x.py"
+    assert config_doc._with_placeholder(projects, projects) == "{projects}"
+    assert config_doc._with_placeholder(outside, projects) == outside
 
 
 @pytest.mark.parametrize("path, projects, expected", [

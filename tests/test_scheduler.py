@@ -4,7 +4,8 @@ from pathlib import Path
 from control_center.config import Schedule, load_config
 from control_center.platform import TaskSpec, TaskTrigger
 from control_center.scheduler import (
-    REMIND_TASK, desired_tasks, sync_job, sync_schedules, task_python,
+    REMIND_TASK, desired_tasks, sync_job, sync_remind, sync_schedules,
+    task_python,
 )
 from tests.fakes import FakePlatform
 
@@ -150,3 +151,16 @@ def test_sync_job_deletes_nothing_while_ui_file_broken():
     cfg = replace(_cfg(), ui_error="jobs.ui.toml: invalid TOML")
     sync_job(cfg, fake, PY, APP, "page")
     assert fake.deleted == [] and "CC-page" in fake.tasks
+
+
+def test_sync_remind_registers_only_the_reminder():
+    fake = FakePlatform()
+    fake.tasks["CC-old"] = TaskSpec("CC-old", "e", "a", "w", ())
+    cfg = _cfg()
+    cfg = replace(cfg, settings=replace(cfg.settings, remind_at="07:45"))
+    assert sync_remind(cfg, fake, PY, APP) is None
+    assert set(fake.tasks) == {"CC-old", REMIND_TASK}
+    remind = fake.tasks[REMIND_TASK]
+    assert remind.triggers == (TaskTrigger("daily", "07:45"),)
+    assert remind.arguments == "-m control_center remind"
+    assert fake.deleted == []

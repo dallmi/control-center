@@ -5,16 +5,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from control_center.checks import CheckResult, cached_hasher, evaluate_pre
-from control_center.config import (
-    UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
-)
+from control_center.config import Config, Job, Schedule
 from control_center.periods import (
     attempts_on, day_target, is_attempt_day, next_attempt, nth_business_day,
     period_start,
 )
 from control_center.platform import Platform
 from control_center.state import RunRecord, StateStore
-from control_center.ui_jobs import page_job
 
 
 @dataclass
@@ -234,10 +231,6 @@ class JobStatus:
     # Start of the newest no_new_data attempt, shown under `last` when newer.
     last_check: datetime | None = None
     source: str = "jobs.toml"
-    script: str = ""  # page jobs: the (first) script path and its arguments
-    args: str = ""
-    # page jobs: every script in run order, as {"path", "args"}
-    scripts: list[dict] = field(default_factory=list)
     pause_seconds: int = 0  # wait before each step after the first
     # The board: every kept run, newest first, and the attempts ahead.
     recent: list[RunRecord] = field(default_factory=list)
@@ -271,9 +264,6 @@ class JobStatus:
             "last_check": (self.last_check.isoformat(timespec="seconds")
                            if self.last_check else None),
             "source": self.source,
-            "script": self.script,
-            "args": self.args,
-            "scripts": self.scripts,
             "pause_seconds": self.pause_seconds,
             "recent": [brief_run(r) for r in self.recent],
             "upcoming": [a.isoformat(timespec="seconds")
@@ -327,19 +317,6 @@ def _step_fields(job: Job, latest: RunRecord | None) -> dict:
     }
 
 
-def _page_fields(job: Job) -> dict:
-    """script/args of a page job; empty for every other job (a hand-edited
-    job in jobs.ui.toml is not in page form and shows no script)."""
-    if job.source != UI_JOBS_FILE:
-        return {}
-    try:
-        pj = page_job(job)
-    except ConfigError:
-        return {}
-    return {"script": pj.script, "args": pj.args,
-            "scripts": [{"path": s.path, "args": s.args} for s in pj.scripts]}
-
-
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
                  now: datetime) -> list[JobStatus]:
     out = []
@@ -368,7 +345,6 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             recent=runs,
             upcoming=upcoming_runs(job, runs, now, cfg.settings.holidays),
             **_step_fields(job, running or last),
-            **_page_fields(job),
         ))
     cache.flush()
     return out

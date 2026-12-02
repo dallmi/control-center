@@ -3247,6 +3247,16 @@ def sync_job(cfg: Config, platform: Platform, python_exe: Path,
     for existing in platform.list_tasks(TASK_PREFIX):
         if existing.lower() == name.lower():
             platform.delete_task(existing)
+
+
+def sync_remind(cfg: Config, platform: Platform, python_exe: Path,
+                app_dir: Path) -> None:
+    """Register the reminder task (CC-remind) only, e.g. after remind_at
+    changed. Raises RuntimeError when Task Scheduler refuses."""
+    for spec in desired_tasks(cfg, python_exe, app_dir):
+        if spec.name == REMIND_TASK:
+            platform.register_task(spec)
+            return
 '''
 
 FILES['control_center/script_args.py'] = r'''"""Read the command-line options a Python script defines with argparse.
@@ -3441,16 +3451,18 @@ import threading
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from control_center import script_args, ui_jobs
+from control_center import config_doc, script_args
 from control_center.config import (
-    UI_JOBS_FILE, Config, ConfigError, Schedule, load_config, parse_schedule,
-    save_schedule,
+    Config, ConfigError, Schedule, _decode, _schedule_table, is_page_owned,
+    load_config, parse_schedule,
 )
+from control_center.config_doc import Doc, VersionConflict
 from control_center.periods import next_attempt
 from control_center.platform import Platform
-from control_center.scheduler import sync_job
+from control_center.scheduler import sync_job, sync_remind
 from control_center.state import StateStore, machine_id
 from control_center.status import (
     UPCOMING_DAYS, duration_stats, job_statuses, schedule_text,
@@ -3469,6 +3481,10 @@ MAX_BODY = 64 * 1024
 MAX_DRAIN = 1024 * 1024
 TAIL_WINDOW = 256 * 1024
 PREVIEW_RUNS = 5  # next attempts a schedule preview lists
+NOT_CONVERTED = ("jobs.toml has not been converted yet - restart serve to "
+                 "convert it")
+STALE_VERSION = ("jobs.toml changed on disk since the page read it - reload "
+                 "and apply your change again.")
 
 
 class _Reply(Exception):
@@ -3649,6 +3665,8 @@ class _Handler(BaseHTTPRequestHandler):
         if method == "GET":
             if segs == ["api", "jobs"]:
                 return self._jobs()
+            if segs == ["api", "config"]:
+                return self._get_config()
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "runs":
                 return self._job_runs(segs[2])
@@ -3668,19 +3686,21 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._pick_file(query.get("multiple") == ["1"])
             if segs == ["api", "script-options"]:
                 return self._script_options()
-            if segs == ["api", "ui-jobs"]:
-                return self._ui_job_write(None)
             if segs == ["api", "schedule", "preview"]:
                 return self._schedule_preview()
+            if segs == ["api", "config", "jobs"]:
+                return self._add_job()
         elif method == "PUT":
-            if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
-                return self._ui_job_write(segs[2])
+            if len(segs) == 4 and segs[:3] == ["api", "config", "jobs"]:
+                return self._replace_job(segs[3])
+            if segs == ["api", "config", "settings"]:
+                return self._put_settings()
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "schedule":
                 return self._put_schedule(segs[2])
         elif method == "DELETE":
-            if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
-                return self._ui_job_delete(segs[2])
+            if len(segs) == 4 and segs[:3] == ["api", "config", "jobs"]:
+                return self._delete_job(segs[3])
         raise _error(404, "not found")
 
     def _jobs(self) -> dict:
@@ -3688,19 +3708,24 @@ class _Handler(BaseHTTPRequestHandler):
         now = srv.now()
         # last day the listing plans attempts for (JobStatus.upcoming)
         horizon = (now.date() + timedelta(days=UPCOMING_DAYS)).isoformat()
+        conv = srv.conversion
+        mode = {"test_install": bool(srv.test_install),
+                "conversion": None if conv is None else {
+                    "state": conv.state, "message": conv.message,
+                    "backups": list(conv.backups)}}
         try:
             cfg = self._config()
         except ConfigError as e:
             return {"jobs": [], "now": now.isoformat(timespec="seconds"),
                     "config_error": str(e), "ui_error": None, "holidays": [],
-                    "horizon": horizon}
+                    "horizon": horizon, **mode}
         jobs = job_statuses(cfg, srv.store, srv.platform, now)
         return {"jobs": [j.to_dict() for j in jobs],
                 "now": now.isoformat(timespec="seconds"),
                 "config_error": None, "ui_error": cfg.ui_error,
                 "holidays": sorted(d.isoformat()
                                    for d in cfg.settings.holidays),
-                "horizon": horizon}
+                "horizon": horizon, **mode}
 
     def _schedule_preview(self) -> dict:
         """What a schedule would do, without saving it: its text and the
@@ -3784,56 +3809,144 @@ class _Handler(BaseHTTPRequestHandler):
         raise _Reply(202, {"cancel_requested": True})
 
     def _put_schedule(self, job_id: str) -> dict:
-        cfg = self._require_job(job_id)
-        sched = _schedule_from_body(self._body_json())
-        page = cfg.job(job_id).source == UI_JOBS_FILE
-        if page:
-            def write(cfg: Config) -> None:
-                ui_jobs.update_schedule(cfg, job_id, sched, self._backup_dir())
-        else:
-            def write(cfg: Config) -> None:
-                save_schedule(cfg.path, job_id, sched)
-        out = self._write_and_sync(write, "jobs.ui.toml" if page
-                                   else "jobs.toml", job_id)
+        """The board's schedule dialog: a new schedule and period for one
+        job, written through the doc like every other page write."""
+        body = self._body_json()
+        version = _version_of(body)
+        period = body.get("period")
+        if not isinstance(period, str):
+            raise _error(400, "period must be text (day or month)")
+        sched = _schedule_from_body(body)
+        value = "manual" if sched.kind == "manual" else _schedule_table(sched)
+        out = self._doc_write(
+            lambda doc: config_doc.set_schedule(doc, job_id, value, period),
+            version, job_id)
         out["schedule"] = schedule_text(sched)
         return out
 
     def _backup_dir(self) -> Path:
         return self.server.app_dir / "state" / "backup"
 
-    def _write_and_sync(self, write, what: str,
-                        job_id: str | None = None) -> dict:
-        """Run write(cfg) under the schedule lock, then bring the task of
-        the job it changed in line: job_id, or the id write() returns for
-        a new job. Only that task is touched, so the answer does not wait
-        for the others; serve, remind and sync-schedules sync them all.
-        Returns {"sync_error"?}; maps failures to HTTP errors."""
+    # ---------------------------------------------------------- config API
+
+    def _jobs_path(self) -> Path:
+        return self.server.app_dir / "jobs.toml"
+
+    def _not_writable(self) -> str:
+        """Why the page may not write jobs.toml; "" when it may (the file
+        carries the page header, i.e. it was converted)."""
+        path = self._jobs_path()
+        try:
+            if is_page_owned(_decode(path, path.read_bytes())):
+                return ""
+        except (OSError, ConfigError):
+            pass  # unreadable: read_doc names the problem
+        conv = self.server.conversion
+        if conv is not None and conv.message:
+            return conv.message
+        return NOT_CONVERTED
+
+    def _get_config(self) -> dict:
+        """The whole file as written ({projects} unexpanded) plus the
+        version a write must name."""
+        try:
+            doc, version = config_doc.read_doc(self._jobs_path())
+        except ConfigError as e:
+            raise _error(409, f"configuration error: {e}")
+        reason = self._not_writable()
+        return {"doc": doc, "version": version, "writable": not reason,
+                "reason": reason}
+
+    def _add_job(self) -> dict:
+        body = self._body_json()
+        version, job = _version_of(body), _table_of(body, "job")
+        return self._doc_write(lambda doc: config_doc.add_job(doc, job),
+                               version, None)
+
+    def _replace_job(self, job_id: str) -> dict:
+        body = self._body_json()
+        version, job = _version_of(body), _table_of(body, "job")
+        return self._doc_write(
+            lambda doc: config_doc.replace_job(doc, job_id, job),
+            version, job_id)
+
+    def _delete_job(self, job_id: str) -> dict:
+        version = _version_of(self._body_json())
+        return self._doc_write(
+            lambda doc: config_doc.delete_job(doc, job_id), version, job_id)
+
+    def _put_settings(self) -> dict:
+        body = self._body_json()
+        version, settings = _version_of(body), _table_of(body, "settings")
+        return self._doc_write(
+            lambda doc: config_doc.replace_settings(doc, settings),
+            version, None)
+
+    def _doc_write(self, edit: Callable[[Doc], Doc], version: str,
+                   job_id: str | None) -> dict:
+        """Apply `edit` to jobs.toml when the page read `version` of it.
+
+        Everything from the read to the sync runs under the schedule lock,
+        so two page writes cannot interleave between the version check and
+        the replace. Afterwards the task of the changed job (job_id, or the
+        job the edit added) is synced, and CC-remind when remind_at changed;
+        in a test install no Task Scheduler call is made at all.
+        Returns {"version", "id"?, "sync_error"?}; maps failures to HTTP
+        errors."""
         srv = self.server
-        with srv.schedule_lock:  # one rewrite of the job files at a time
+        path = self._jobs_path()
+        with srv.schedule_lock:
+            reason = self._not_writable()
+            if reason:
+                raise _error(409, reason)
             try:
-                cfg = self._config()
+                doc, current = config_doc.read_doc(path)
             except ConfigError as e:
                 raise _error(409, f"configuration error: {e}")
+            if current != version:
+                raise _error(409, STALE_VERSION)
             try:
-                result = write(cfg)
-            except ui_jobs.UiFileConflict as e:
-                raise _error(409, str(e))
+                new = edit(doc)
+            except KeyError:
+                raise _error(404, f"unknown job '{job_id}'")
             except ConfigError as e:
                 raise _error(400, str(e))
-            except KeyError:
-                raise _error(404, "unknown job")
+            try:
+                new_version = config_doc.save(path, new, version,
+                                              self._backup_dir())
+            except VersionConflict:
+                raise _error(409, STALE_VERSION)
+            except ConfigError as e:
+                raise _error(400, str(e))
             except OSError as e:
-                raise _error(500, f"could not write {what}: {e}")
+                raise _error(500, f"could not write jobs.toml: {e}")
+            out: dict = {"version": new_version}
+            if job_id is None:
+                old_ids = {j.get("id") for j in doc["jobs"]}
+                added = [j.get("id") for j in new["jobs"]
+                         if j.get("id") not in old_ids]
+                if added:
+                    job_id = out["id"] = added[0]
             try:
                 cfg = self._config()
             except ConfigError as e:
-                raise _error(409, f"saved, but {what} is now invalid: {e}")
-            out = {} if result is None else {"id": result}
-            try:
-                sync_job(cfg, srv.platform, Path(sys.executable),
-                         srv.app_dir, result if job_id is None else job_id)
-            except RuntimeError as e:
-                out["sync_error"] = str(e)  # saved, but Task Scheduler failed
+                raise _error(409, f"saved, but jobs.toml is now invalid: {e}")
+            if srv.test_install:  # the live install owns the CC- tasks
+                return out
+            python, errors = Path(sys.executable), []
+            if job_id:
+                try:
+                    sync_job(cfg, srv.platform, python, srv.app_dir, job_id)
+                except RuntimeError as e:  # saved, but Task Scheduler failed
+                    errors.append(str(e))
+            if doc["settings"].get("remind_at") \
+                    != new["settings"].get("remind_at"):
+                try:
+                    sync_remind(cfg, srv.platform, python, srv.app_dir)
+                except RuntimeError as e:
+                    errors.append(str(e))
+            if errors:
+                out["sync_error"] = "; ".join(errors)
             return out
 
     def _pick_file(self, multiple: bool = False) -> dict:
@@ -3876,77 +3989,20 @@ class _Handler(BaseHTTPRequestHandler):
             return {"options": [], "subcommands": False,
                     "error": f"could not read the script: {e}"}
 
-    def _ui_target(self, job_id: str) -> None:
-        """409 unless job_id can be changed through jobs.ui.toml; 404 when
-        no such job exists."""
-        try:
-            cfg = self._config()
-        except ConfigError as e:
-            raise _error(409, f"configuration error: {e}")
-        if cfg.ui_error:
-            raise _error(409, f"fix jobs.ui.toml first: {cfg.ui_error}")
-        try:
-            job = cfg.job(job_id)
-        except ConfigError:
-            raise _error(404, f"unknown job '{job_id}'")
-        if job.source != UI_JOBS_FILE:
-            raise _error(409, f"job '{job_id}' is defined in jobs.toml")
 
-    def _ui_job_write(self, job_id: str | None) -> dict:
-        """POST (job_id None) adds a page job, PUT replaces one."""
-        body = self._body_json()
-        if job_id is not None:
-            self._ui_target(job_id)
-        name = body.get("name")
-        if not isinstance(name, str):
-            raise _error(400, "name must be text")
-        # One script as {path, args}, or several as {scripts: [{path, args}]}.
-        raw = body.get("scripts")
-        if raw is None:
-            raw = [{"path": body.get("path"), "args": body.get("args", "")}]
-        if not isinstance(raw, list) or not raw:
-            raise _error(400, "scripts must be a non-empty list")
-        scripts = []
-        for item in raw:
-            if not isinstance(item, dict) \
-                    or not isinstance(item.get("path"), str):
-                raise _error(400, "path must be text")
-            if not isinstance(item.get("args", ""), str):
-                raise _error(400, "args must be text")
-            scripts.append(ui_jobs.Script(item["path"], item.get("args", "")))
-        pause = body.get("pause_seconds", 0)
-        if isinstance(pause, bool) or not isinstance(pause, int):
-            raise _error(400, "pause_seconds must be a whole number")
-        first, more = scripts[0], tuple(scripts[1:])
-        sched_body = body.get("schedule")
-        if not isinstance(sched_body, dict):
-            raise _error(400, "schedule must be an object")
-        sched = _schedule_from_body(sched_body)
+def _version_of(body: dict) -> str:
+    """The version of jobs.toml a write body names; 400 when missing."""
+    version = body.get("version")
+    if not isinstance(version, str) or not version:
+        raise _error(400, "version must be text - reload the page")
+    return version
 
-        def write(cfg: Config):
-            if cfg.ui_error:
-                raise ui_jobs.UiFileConflict(
-                    f"fix jobs.ui.toml first: {cfg.ui_error}")
-            if job_id is None:
-                return ui_jobs.add_job(cfg, first.path, name, first.args,
-                                       sched, self._backup_dir(), more=more,
-                                       pause_seconds=pause)
-            ui_jobs.update_job(cfg, job_id, first.path, name, first.args,
-                               sched, self._backup_dir(), more=more,
-                               pause_seconds=pause)
-            return job_id
 
-        return self._write_and_sync(write, "jobs.ui.toml")
-
-    def _ui_job_delete(self, job_id: str) -> dict:
-        self._ui_target(job_id)
-
-        def write(cfg: Config):
-            ui_jobs.delete_job(cfg, job_id, self._backup_dir())
-
-        out = self._write_and_sync(write, "jobs.ui.toml", job_id)
-        out["deleted"] = job_id
-        return out
+def _table_of(body: dict, key: str) -> dict:
+    value = body.get(key)
+    if not isinstance(value, dict):
+        raise _error(400, f"{key} must be an object")
+    return value
 
 
 def _schedule_from_body(body: dict) -> Schedule:
@@ -7685,16 +7741,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from control_center.checks import CheckResult, cached_hasher, evaluate_pre
-from control_center.config import (
-    UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
-)
+from control_center.config import Config, Job, Schedule
 from control_center.periods import (
     attempts_on, day_target, is_attempt_day, next_attempt, nth_business_day,
     period_start,
 )
 from control_center.platform import Platform
 from control_center.state import RunRecord, StateStore
-from control_center.ui_jobs import page_job
 
 
 @dataclass
@@ -7914,10 +7967,6 @@ class JobStatus:
     # Start of the newest no_new_data attempt, shown under `last` when newer.
     last_check: datetime | None = None
     source: str = "jobs.toml"
-    script: str = ""  # page jobs: the (first) script path and its arguments
-    args: str = ""
-    # page jobs: every script in run order, as {"path", "args"}
-    scripts: list[dict] = field(default_factory=list)
     pause_seconds: int = 0  # wait before each step after the first
     # The board: every kept run, newest first, and the attempts ahead.
     recent: list[RunRecord] = field(default_factory=list)
@@ -7951,9 +8000,6 @@ class JobStatus:
             "last_check": (self.last_check.isoformat(timespec="seconds")
                            if self.last_check else None),
             "source": self.source,
-            "script": self.script,
-            "args": self.args,
-            "scripts": self.scripts,
             "pause_seconds": self.pause_seconds,
             "recent": [brief_run(r) for r in self.recent],
             "upcoming": [a.isoformat(timespec="seconds")
@@ -8007,19 +8053,6 @@ def _step_fields(job: Job, latest: RunRecord | None) -> dict:
     }
 
 
-def _page_fields(job: Job) -> dict:
-    """script/args of a page job; empty for every other job (a hand-edited
-    job in jobs.ui.toml is not in page form and shows no script)."""
-    if job.source != UI_JOBS_FILE:
-        return {}
-    try:
-        pj = page_job(job)
-    except ConfigError:
-        return {}
-    return {"script": pj.script, "args": pj.args,
-            "scripts": [{"path": s.path, "args": s.args} for s in pj.scripts]}
-
-
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
                  now: datetime) -> list[JobStatus]:
     out = []
@@ -8048,7 +8081,6 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             recent=runs,
             upcoming=upcoming_runs(job, runs, now, cfg.settings.holidays),
             **_step_fields(job, running or last),
-            **_page_fields(job),
         ))
     cache.flush()
     return out
@@ -8092,281 +8124,6 @@ class NoTaskPlatform:
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
-'''
-
-FILES['control_center/ui_jobs.py'] = r'''"""Jobs added on the page, kept in jobs.ui.toml: one Python script, or
-several that run one after another (each only when the one before succeeded).
-
-The page owns that file. Every write regenerates it from the page jobs in a
-fixed layout, validates the result by loading the whole configuration from
-a temp file, copies the previous file to a backup and only then replaces it.
-"""
-from __future__ import annotations
-
-import os
-import re
-import shutil
-from dataclasses import dataclass, replace
-from datetime import datetime
-from pathlib import Path
-
-from control_center.config import (
-    MAX_PAUSE_SECONDS, UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
-    format_schedule, load_config,
-)
-from control_center.config_doc import _with_placeholder, make_id, toml_str
-from control_center.state import _write_atomic
-
-KEEP_BACKUPS = 20
-MAX_SCRIPTS = 20  # scripts in one page job
-MONTHLY_KINDS = frozenset({"day", "business_day"})
-# Placeholder expansion at load time would change these (% { }); a quote
-# would end the quoted script path in the command.
-SCRIPT_BAD_CHARS = '%{}"'
-# ... and cmd.exe would act on & | < > ^.
-ARGS_BAD_CHARS = "{}%&|<>^"
-CMD_RE = re.compile(r'python "(?P<script>[^"]*)"(?: (?P<args>.*))?',
-                    re.DOTALL)
-BACKUP_RE = re.compile(r"jobs\.ui-(\d{8}-\d{6})(?:-(\d+))?\.toml")
-HEADER = ("# jobs.ui.toml - written by the Control Center page; hand-added "
-          "comments are not kept.\n")
-
-
-class UiFileConflict(ConfigError):
-    """The request cannot be applied to jobs.ui.toml as it stands (broken
-    file, job owned by jobs.toml, hand-edited job); the caller maps it to
-    409."""
-
-
-@dataclass(frozen=True)
-class Script:
-    path: str  # real absolute path, {projects} expanded
-    args: str = ""
-
-
-@dataclass(frozen=True)
-class PageJob:
-    id: str
-    name: str
-    script: str  # the first (or only) script; real absolute path
-    args: str
-    schedule: Schedule
-    more: tuple[Script, ...] = ()  # further scripts, run in this order
-    pause_seconds: int = 0  # wait before each script after the first
-
-    @property
-    def scripts(self) -> tuple[Script, ...]:
-        return (Script(self.script, self.args),) + self.more
-
-
-def page_job(job: Job) -> PageJob:
-    """Split the steps of a page job back into scripts and arguments."""
-    scripts = []
-    for step in job.steps:
-        m = CMD_RE.fullmatch(step.cmd)
-        if m is None:
-            raise UiFileConflict(
-                f"job '{job.id}': not a page job (every step must be "
-                "'python \"<script>\" [arguments]')")
-        scripts.append(Script(m.group("script"), m.group("args") or ""))
-    first = scripts[0]
-    return PageJob(job.id, job.name, first.path, first.args, job.schedule,
-                   tuple(scripts[1:]), job.pause_seconds)
-
-
-def validate(script: str, name: str, args: str) -> None:
-    """Raise ConfigError unless the page may save this one-script job."""
-    validate_name(name)
-    validate_script(script, args)
-
-
-def validate_name(name: str) -> None:
-    if not name.strip():
-        raise ConfigError("name must not be empty")
-    _no_control_chars("name", name)
-    if "\n" in name or "\r" in name:
-        raise ConfigError("name must be a single line")
-
-
-def _no_control_chars(label: str, text: str) -> None:
-    if any((ord(c) < 0x20 and c not in "\t\r\n") or ord(c) == 0x7F
-           for c in text):
-        raise ConfigError(f"{label} must not contain control characters")
-
-
-def validate_script(script: str, args: str) -> None:
-    """Raise ConfigError unless the page may save this script with these
-    arguments."""
-    if not Path(script).is_absolute():
-        raise ConfigError(f"script must be an absolute path: {script}")
-    if not script.lower().endswith(".py"):
-        raise ConfigError(f"script must be a .py file: {script}")
-    bad = sorted({c for c in script if c in SCRIPT_BAD_CHARS})
-    if bad:
-        raise ConfigError(
-            f"script path must not contain {' '.join(bad)}: {script}")
-    if not Path(script).is_file():
-        raise ConfigError(f"script not found: {script}")
-    _no_control_chars("arguments", args)
-    if "\n" in args or "\r" in args:
-        raise ConfigError("arguments must be a single line")
-    bad = sorted({c for c in args if c in ARGS_BAD_CHARS})
-    if bad:
-        raise ConfigError(
-            f"arguments must not contain {' '.join(bad)} (the placeholder "
-            "expansion or cmd.exe would change them)")
-
-
-# ---------------------------------------------------------------- render
-
-def render(jobs: list[PageJob], projects: str) -> str:
-    """The whole jobs.ui.toml for these jobs."""
-    blocks = [HEADER]
-    for j in jobs:
-        scripts = j.scripts
-        several = len(scripts) > 1
-        cwd = _with_placeholder(os.path.dirname(j.script), projects)
-        period = "month" if j.schedule.kind in MONTHLY_KINDS else "day"
-        steps, used = [], set()
-        for s in scripts:
-            script = _with_placeholder(s.path, projects)
-            cmd = f'python "{script}"' + (f" {s.args}" if s.args else "")
-            # Step names are the keys of the per-step durations: keep them
-            # apart when two scripts share a file name.
-            base = "Run " + os.path.basename(s.path)
-            step_name, n = base, 1
-            while step_name in used:
-                n += 1
-                step_name = f"{base} ({n})"
-            used.add(step_name)
-            # Each script runs in its own folder, as a one-script job does.
-            own = (f", cwd = "
-                   f"{toml_str(_with_placeholder(os.path.dirname(s.path), projects))}"
-                   if several else "")
-            steps.append(f"  {{ name = {toml_str(step_name)}, "
-                         f"cmd = {toml_str(cmd)}{own} }},\n")
-        pause = (f"pause_seconds = {j.pause_seconds}\n"
-                 if several and j.pause_seconds else "")
-        blocks.append(
-            "\n[[job]]\n"
-            f"id       = {toml_str(j.id)}\n"
-            f"name     = {toml_str(j.name)}\n"
-            f"cwd      = {toml_str(cwd)}\n"
-            f"period   = '{period}'\n"
-            f"schedule = {format_schedule(j.schedule)}\n"
-            + pause +
-            "steps = [\n" + "".join(steps) + "]\n")
-    return "".join(blocks)
-
-
-# ---------------------------------------------------------------- writes
-
-def _page_jobs(cfg: Config) -> list[PageJob]:
-    if cfg.ui_error:
-        raise UiFileConflict(f"fix jobs.ui.toml first: {cfg.ui_error}")
-    return [page_job(j) for j in cfg.jobs if j.source == UI_JOBS_FILE]
-
-
-def _index(cfg: Config, jobs: list[PageJob], job_id: str) -> int:
-    for i, j in enumerate(jobs):
-        if j.id == job_id:
-            return i
-    if any(j.id == job_id for j in cfg.jobs):
-        raise UiFileConflict(f"job '{job_id}' is defined in jobs.toml")
-    raise KeyError(job_id)
-
-
-def _backup(ui_path: Path, backup_dir: Path) -> None:
-    """Copy the current file to backup_dir; keep the newest KEEP_BACKUPS."""
-    if not ui_path.exists():
-        return
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    # A copy in the same second gets the next suffix after the highest one
-    # present, so it always sorts as the newest (even after pruning).
-    n = 1 + max((key[1] for key, _ in _backups(backup_dir)
-                 if key[0] == stamp), default=0)
-    suffix = "" if n == 1 else f"-{n}"
-    shutil.copyfile(ui_path, backup_dir / f"jobs.ui-{stamp}{suffix}.toml")
-    for _, p in _backups(backup_dir)[:-KEEP_BACKUPS]:
-        p.unlink()
-
-
-def _backups(backup_dir: Path) -> list[tuple[tuple[str, int], Path]]:
-    """Backup files, oldest first, keyed by (stamp, suffix number)."""
-    found = []
-    for p in backup_dir.iterdir():
-        m = BACKUP_RE.fullmatch(p.name)
-        if m:
-            found.append(((m.group(1), int(m.group(2) or 1)), p))
-    return sorted(found)
-
-
-def _save(cfg: Config, jobs: list[PageJob], backup_dir: Path) -> None:
-    ui_path = cfg.path.with_name(UI_JOBS_FILE)
-
-    def verify(tmp: Path) -> None:
-        loaded = load_config(cfg.path, ui_path=tmp)
-        if loaded.ui_error:
-            raise ConfigError(f"not saved - {loaded.ui_error}")
-        _backup(ui_path, Path(backup_dir))
-
-    _write_atomic(ui_path, render(jobs, cfg.settings.projects), verify=verify)
-
-
-def _checked(job: PageJob) -> PageJob:
-    """`job` when the page may save it; raises ConfigError otherwise."""
-    validate_name(job.name)
-    if len(job.scripts) > MAX_SCRIPTS:
-        raise ConfigError(f"a job may run at most {MAX_SCRIPTS} scripts")
-    for s in job.scripts:
-        validate_script(s.path, s.args)
-    pause = job.pause_seconds
-    if (isinstance(pause, bool) or not isinstance(pause, int)
-            or not 0 <= pause <= MAX_PAUSE_SECONDS):
-        raise ConfigError("the wait between scripts must be a whole number "
-                          f"of seconds, 0..{MAX_PAUSE_SECONDS}")
-    return job
-
-
-def add_job(cfg: Config, script: str, name: str, args: str,
-            schedule: Schedule, backup_dir: Path, *,
-            more: tuple[Script, ...] = (), pause_seconds: int = 0) -> str:
-    """Add a page job; returns its new id. `more` are further scripts that
-    run after `script`, each only when the one before succeeded."""
-    jobs = _page_jobs(cfg)
-    job_id = make_id(Path(script).stem, {j.id for j in cfg.jobs})
-    job = _checked(PageJob(job_id, name, script, args, schedule,
-                           tuple(more), pause_seconds))
-    _save(cfg, jobs + [job], backup_dir)
-    return job_id
-
-
-def update_job(cfg: Config, job_id: str, script: str, name: str, args: str,
-               schedule: Schedule, backup_dir: Path, *,
-               more: tuple[Script, ...] = (), pause_seconds: int = 0) -> None:
-    """Replace everything of a page job but its id."""
-    jobs = _page_jobs(cfg)
-    i = _index(cfg, jobs, job_id)
-    jobs[i] = _checked(PageJob(job_id, name, script, args, schedule,
-                               tuple(more), pause_seconds))
-    _save(cfg, jobs, backup_dir)
-
-
-def update_schedule(cfg: Config, job_id: str, schedule: Schedule,
-                    backup_dir: Path) -> None:
-    """Change only the schedule (and with it the period) of a page job."""
-    jobs = _page_jobs(cfg)
-    i = _index(cfg, jobs, job_id)
-    jobs[i] = replace(jobs[i], schedule=schedule)
-    _save(cfg, jobs, backup_dir)
-
-
-def delete_job(cfg: Config, job_id: str, backup_dir: Path) -> None:
-    """Remove a page job from jobs.ui.toml."""
-    jobs = _page_jobs(cfg)
-    del jobs[_index(cfg, jobs, job_id)]
-    _save(cfg, jobs, backup_dir)
 '''
 
 FILES['jobs.example.toml'] = r'''# Control Center job definitions. Copy to jobs.toml (not tracked) and adjust.

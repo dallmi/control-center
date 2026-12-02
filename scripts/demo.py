@@ -26,9 +26,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from control_center import ui_jobs  # noqa: E402
 from control_center.__main__ import main as cc_main  # noqa: E402
-from control_center.config import Schedule, load_config  # noqa: E402
+from control_center.config import load_config  # noqa: E402
 from control_center.periods import is_business_day, nth_business_day  # noqa: E402
 from control_center.platform import current_platform  # noqa: E402
 from control_center.state import StateStore, machine_id  # noqa: E402
@@ -195,6 +194,36 @@ SEQ_SCRIPTS = {
         'p.add_argument("--notify", action="store_true", help="send the summary mail")'),
 }
 
+# The page jobs as the old page wrote them: one script run by hand, and a
+# sequence of four scripts, each only after the one before succeeded.
+UI_JOBS_TOML = """\
+# jobs.ui.toml - written by the Control Center page; hand-added comments are not kept.
+
+[[job]]
+id       = 'newsletter_stats'
+name     = 'Newsletter stats'
+cwd      = '{projects}/newsletter'
+period   = 'day'
+schedule = 'manual'
+steps = [
+  { name = 'Run newsletter_stats.py', cmd = 'python "{projects}/newsletter/newsletter_stats.py" --seconds 6 --label stats' },
+]
+
+[[job]]
+id       = '01_export_raw'
+name     = 'Month-end tables'
+cwd      = '{projects}/monthend'
+period   = 'month'
+schedule = { business_day = 2, times = ['06:30'] }
+pause_seconds = 5
+steps = [
+  { name = 'Run 01_export_raw.py', cmd = 'python "{projects}/monthend/01_export_raw.py" --source archive', cwd = '{projects}/monthend' },
+  { name = 'Run 02_clean_data.py', cmd = 'python "{projects}/monthend/02_clean_data.py" --strict', cwd = '{projects}/monthend' },
+  { name = 'Run 03_build_tables.py', cmd = 'python "{projects}/monthend/03_build_tables.py" --mode monthly --full', cwd = '{projects}/monthend' },
+  { name = 'Run 04_publish.py', cmd = 'python "{projects}/monthend/04_publish.py" test', cwd = '{projects}/monthend' },
+]
+"""
+
 
 def write_app(target: Path, port: int, today) -> None:
     """The package copy, the step script per job folder and jobs.toml."""
@@ -358,11 +387,11 @@ def seed(target: Path, now: datetime) -> None:
             s.run("headcount", s.at(d, "16:30"),
                   seconds=s.rng.uniform(300, 380))
 
-    # One job added on the page, run by hand now and then.
-    script = target / "projects" / "newsletter" / "newsletter_stats.py"
-    jid = ui_jobs.add_job(cfg, str(script), "Newsletter stats",
-                          "--seconds 6 --label stats", Schedule("manual"),
-                          target / "state" / "backup")
+    # Two jobs added on the page in the old layout (jobs.ui.toml); serve
+    # converts the pair into one page-owned jobs.toml at start-up.
+    (target / "jobs.ui.toml").write_text(UI_JOBS_TOML, encoding="utf-8",
+                                         newline="\n")
+    jid, seq = "newsletter_stats", "01_export_raw"
     s.cfg = load_config(target / "jobs.toml")
     s.run(jid, s.at(today - timedelta(days=12), "10:05"), trigger="manual",
           seconds=45)
@@ -370,19 +399,6 @@ def seed(target: Path, now: datetime) -> None:
           trigger="manual", seconds=20, reason="cancelled by user")
     s.run(jid, s.at(today - timedelta(days=5), "14:22"), trigger="manual",
           seconds=50)
-
-    # A sequence: four scripts in order, each only after the one before
-    # succeeded, with a short wait in between.
-    folder = target / "projects" / "monthend"
-    first, *rest = sorted(SEQ_SCRIPTS)
-    seq = ui_jobs.add_job(
-        s.cfg, str(folder / first), "Month-end tables", "--source archive",
-        Schedule("business_day", None, 2, ("06:30",)),
-        target / "state" / "backup",
-        more=tuple(ui_jobs.Script(str(folder / name), args) for name, args in
-                   zip(rest, ("--strict", "--mode monthly --full", "test"))),
-        pause_seconds=5)
-    s.cfg = load_config(target / "jobs.toml")
     for back in (61, 31):
         s.run(seq, s.at(today - timedelta(days=back), "06:30"), seconds=900)
     s.run(seq, s.at(today - timedelta(days=3), "06:30"), "failed",
