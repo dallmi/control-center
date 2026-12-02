@@ -422,3 +422,36 @@ def test_serve_without_a_logged_conversion_passes_done(tmp_path, monkeypatch):
                     encoding="utf-8")
     conv = _serve_conversion(tmp_path, monkeypatch)
     assert conv.state == "done"
+
+
+def test_cli_deliver_exit_codes(tmp_path, capsys):
+    import os
+    from datetime import datetime
+    from control_center.delivery import Written
+    from control_center.state import StateStore, machine_id
+    src = tmp_path / "out" / "a.csv"
+    src.parent.mkdir()
+    src.write_text("x")
+    target = tmp_path / "T"
+    write_config(tmp_path, (
+        job_toml("j", "pass") +
+        "outputs = [{ source = '" + str(src) + "', kind = 'file', "
+        "deliver_to = '" + str(target) + "' }]\n"))
+    plat = FakePlatform()
+    store = StateStore(tmp_path / "state", machine_id(plat.computer_name()),
+                       plat.pid_alive)
+    rec = store.new_run("j", "manual", ["Go"], 1, datetime(2027, 1, 15, 9))
+    rec.outcome = "succeeded"
+    rec.deliveries = [{"rule": 0, "status": "failed", "target": str(target),
+                       "files": 0, "reason": "delivery folder missing"}]
+    store.save(rec)
+    store.write_written("j", rec.run_id, Written(
+        [{"path": str(src), "size": 1, "mtime": "2027-01-15T09:31:00"}]))
+    args = ["deliver", "j", rec.run_id]
+    assert cli.main(args, platform=plat, app_dir=tmp_path) == 1
+    assert "failed" in capsys.readouterr().out
+    target.mkdir()
+    assert cli.main(args, platform=plat, app_dir=tmp_path) == 0
+    assert "delivered" in capsys.readouterr().out
+    assert (target / "a.csv").read_text() == "x"
+    assert os.path.exists(target / "a.csv")

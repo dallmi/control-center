@@ -15,14 +15,16 @@ import os
 import re
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from control_center.config import HOW_RE, Job, OutputRule
+from control_center.config import HOW_RE, Config, Job, OutputRule
 from control_center.outputs import DATE_MARK, match, target_folder, with_option
+from control_center.platform import Platform
 from control_center.script_scan import ScanResult
+from control_center.state import HEARTBEAT_EVERY, RunRecord, StateStore
 
 _ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 _SEP = re.compile(r"[\\/]")
@@ -401,3 +403,68 @@ def deliver(job: Job, written: Written, run_start: datetime,
         if item["status"] == "not_produced" and rule.required:
             missing.append(rule.source)
     return Delivery(items, missing)
+
+
+def redeliver(cfg: Config, job_id: str, run_id: str, store: StateStore,
+              platform: Platform,
+              now: Callable[[], datetime] = datetime.now) -> RunRecord | None:
+    """Deliver again the outputs of a finished run whose item `failed`, from
+    the files the run recorded; the run's outcome and the other items stay.
+    Takes the job lock (and the group lock) like a run; None when busy."""
+    job = cfg.job(job_id)
+    pid = os.getpid()
+    job_lock = store.acquire(job.id, pid, now())
+    if job_lock is None:
+        print(f"{job.id}: another run holds the job lock; not delivered")
+        return None
+    locks = [job_lock]
+    try:
+        if job.group:
+            group_lock = store.acquire(f"group-{job.group}", pid, now())
+            if group_lock is None:
+                print(f"{job.id}: another run holds the group lock "
+                      f"'{job.group}'; not delivered")
+                return None
+            locks.append(group_lock)
+        rec = store.get(job_id, run_id, now())
+        written = store.read_written(job_id, run_id)
+        failed = [d["rule"] for d in rec.deliveries
+                  if d.get("status") == "failed"
+                  and 0 <= d.get("rule", -1) < len(job.outputs)]
+        if written is None or not failed:
+            return rec
+        sub = replace(job, outputs=tuple(job.outputs[r] for r in failed))
+        last = time.monotonic()
+
+        def beat() -> None:
+            nonlocal last
+            if time.monotonic() - last < HEARTBEAT_EVERY.total_seconds():
+                return
+            last = time.monotonic()
+            try:
+                for lock in locks:
+                    lock.refresh(now())
+            except OSError as exc:
+                print(f"{job.id}: could not refresh lock, retrying: {exc}")
+
+        new = deliver(sub, written, rec.started, plan_settings(sub, rec.started),
+                      beat).items
+        for item in new:
+            item["rule"] = failed[item["rule"]]
+        by_rule = {item["rule"]: item for item in new}
+        rec.deliveries = [by_rule.get(d["rule"], d) for d in rec.deliveries]
+        store.save(rec)
+    finally:
+        for lock in reversed(locks):
+            try:
+                lock.release()
+            except Exception as exc:
+                print(f"{job.id}: could not release lock: {exc}")
+    undelivered = [d["reason"] for d in new if d["status"] == "failed"]
+    if undelivered:
+        try:
+            platform.notify(f"{job.name}: output not delivered",
+                            "; ".join(undelivered))
+        except Exception as exc:
+            print(f"{job.id}: notification failed: {exc}")
+    return rec

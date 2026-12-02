@@ -37,6 +37,7 @@ from pathlib import Path
 from control_center.commands import build_command, inner_command
 from control_center.convert import ConversionResult, convert_if_needed
 from control_center.config import Config, ConfigError, load_config
+from control_center.delivery import redeliver
 from control_center.platform import Platform, current_platform, log_error
 from control_center.remind import remind
 from control_center.runner import run_job
@@ -57,6 +58,9 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("job")
     r.add_argument("--trigger", choices=("manual", "scheduled"),
                    default="manual")
+    d = sub.add_parser("deliver", help="deliver a run's failed outputs again")
+    d.add_argument("job")
+    d.add_argument("run_id")
     sub.add_parser("remind", help="sync schedules, then show the reminder")
     sub.add_parser("sync-schedules", help="register jobs with Task Scheduler")
     sub.add_parser("init", help="create jobs.toml and the sign-in shortcut")
@@ -219,6 +223,28 @@ def _serve(args, platform: Platform, app_dir: Path, store: StateStore,
     return 0
 
 
+def _deliver(cfg: Config, args, store: StateStore, platform: Platform) -> int:
+    """Deliver a run's failed outputs again; 0 when none is left failed."""
+    job = cfg.job(args.job)
+    try:
+        before = store.get(args.job, args.run_id, datetime.now())
+    except FileNotFoundError:
+        print(f"{args.job}: unknown run {args.run_id}")
+        return 1
+    again = {d["rule"] for d in before.deliveries
+             if d.get("status") == "failed"}
+    rec = redeliver(cfg, args.job, args.run_id, store, platform)
+    if rec is None:
+        return 1
+    for d in rec.deliveries:
+        if d["rule"] in again:
+            source = job.outputs[d["rule"]].source
+            line = f"{source}: {d['status']} -> {d['target']}"
+            print(line + (f" ({d['reason']})" if d["reason"] else ""))
+    return 1 if any(d.get("status") == "failed"
+                    for d in rec.deliveries) else 0
+
+
 def main(argv: list[str] | None = None, *, platform: Platform | None = None,
          app_dir: Path | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
@@ -247,6 +273,8 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
             if rec is None or rec.outcome in OK_OUTCOMES:
                 return 0
             return 1
+        if args.command == "deliver":
+            return _deliver(cfg, args, store, platform)
         if args.command == "remind":
             if test_install:
                 print("test install: not scheduled")
@@ -276,9 +304,9 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
         platform.notify("Control Center: configuration error", str(err))
         return 2
     except Exception as err:
-        if args.command not in ("run", "remind"):
+        if args.command not in ("run", "remind", "deliver"):
             raise  # interactive commands show the traceback in the console
-        what = args.job if args.command == "run" else "remind"
+        what = args.job if args.command in ("run", "deliver") else "remind"
         return _crashed(platform, state_root, what, err)
 
 
@@ -2146,14 +2174,16 @@ import os
 import re
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from control_center.config import HOW_RE, Job, OutputRule
+from control_center.config import HOW_RE, Config, Job, OutputRule
 from control_center.outputs import DATE_MARK, match, target_folder, with_option
+from control_center.platform import Platform
 from control_center.script_scan import ScanResult
+from control_center.state import HEARTBEAT_EVERY, RunRecord, StateStore
 
 _ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 _SEP = re.compile(r"[\\/]")
@@ -2532,6 +2562,71 @@ def deliver(job: Job, written: Written, run_start: datetime,
         if item["status"] == "not_produced" and rule.required:
             missing.append(rule.source)
     return Delivery(items, missing)
+
+
+def redeliver(cfg: Config, job_id: str, run_id: str, store: StateStore,
+              platform: Platform,
+              now: Callable[[], datetime] = datetime.now) -> RunRecord | None:
+    """Deliver again the outputs of a finished run whose item `failed`, from
+    the files the run recorded; the run's outcome and the other items stay.
+    Takes the job lock (and the group lock) like a run; None when busy."""
+    job = cfg.job(job_id)
+    pid = os.getpid()
+    job_lock = store.acquire(job.id, pid, now())
+    if job_lock is None:
+        print(f"{job.id}: another run holds the job lock; not delivered")
+        return None
+    locks = [job_lock]
+    try:
+        if job.group:
+            group_lock = store.acquire(f"group-{job.group}", pid, now())
+            if group_lock is None:
+                print(f"{job.id}: another run holds the group lock "
+                      f"'{job.group}'; not delivered")
+                return None
+            locks.append(group_lock)
+        rec = store.get(job_id, run_id, now())
+        written = store.read_written(job_id, run_id)
+        failed = [d["rule"] for d in rec.deliveries
+                  if d.get("status") == "failed"
+                  and 0 <= d.get("rule", -1) < len(job.outputs)]
+        if written is None or not failed:
+            return rec
+        sub = replace(job, outputs=tuple(job.outputs[r] for r in failed))
+        last = time.monotonic()
+
+        def beat() -> None:
+            nonlocal last
+            if time.monotonic() - last < HEARTBEAT_EVERY.total_seconds():
+                return
+            last = time.monotonic()
+            try:
+                for lock in locks:
+                    lock.refresh(now())
+            except OSError as exc:
+                print(f"{job.id}: could not refresh lock, retrying: {exc}")
+
+        new = deliver(sub, written, rec.started, plan_settings(sub, rec.started),
+                      beat).items
+        for item in new:
+            item["rule"] = failed[item["rule"]]
+        by_rule = {item["rule"]: item for item in new}
+        rec.deliveries = [by_rule.get(d["rule"], d) for d in rec.deliveries]
+        store.save(rec)
+    finally:
+        for lock in reversed(locks):
+            try:
+                lock.release()
+            except Exception as exc:
+                print(f"{job.id}: could not release lock: {exc}")
+    undelivered = [d["reason"] for d in new if d["status"] == "failed"]
+    if undelivered:
+        try:
+            platform.notify(f"{job.name}: output not delivered",
+                            "; ".join(undelivered))
+        except Exception as exc:
+            print(f"{job.id}: notification failed: {exc}")
+    return rec
 '''
 
 FILES['control_center/outputs.py'] = r'''"""Pure logic for output rules: date parts, matching, targets, option splicing."""
@@ -4826,6 +4921,9 @@ class _Handler(BaseHTTPRequestHandler):
             if len(segs) == 5 and segs[:2] == ["api", "runs"] \
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
+            if len(segs) == 5 and segs[:2] == ["api", "runs"] \
+                    and segs[4] == "deliver":
+                return self._deliver_again(segs[2], segs[3])
             if segs == ["api", "pick-file"]:
                 return self._pick_file(query.get("multiple") == ["1"],
                                        query.get("kind", ["py"])[0])
@@ -4932,9 +5030,17 @@ class _Handler(BaseHTTPRequestHandler):
     def _start(self, job_id: str) -> dict:
         srv = self.server
         job = self._require_job(job_id).job(job_id)
-        # Probe the locks the runner will take, so a busy job or group gets
-        # a visible 409 instead of a runner that quietly does nothing.
-        probes = [(job_id, f"job '{job_id}' is already running")]
+        self._probe_locks(job)
+        srv.platform.spawn_detached(
+            [sys.executable, "-m", "control_center", "run", job_id,
+             "--trigger", "manual"], srv.app_dir)
+        raise _Reply(202, {"started": True})
+
+    def _probe_locks(self, job) -> None:
+        """Probe the locks the runner will take, so a busy job or group gets
+        a visible 409 instead of a runner that quietly does nothing."""
+        srv = self.server
+        probes = [(job.id, f"job '{job.id}' is already running")]
         if job.group:
             probes.append((f"group-{job.group}",
                            f"another {job.group} job is running"))
@@ -4943,9 +5049,21 @@ class _Handler(BaseHTTPRequestHandler):
             if lock is None:
                 raise _error(409, message)
             lock.release()  # the runner takes the real lock
+
+    def _deliver_again(self, job_id: str, run_id: str) -> dict:
+        srv = self.server
+        job = self._require_job(job_id).job(job_id)
+        try:
+            rec = srv.store.get(job_id, run_id, srv.now())
+        except FileNotFoundError:
+            raise _error(404, "unknown run")
+        if not any(d.get("status") == "failed" for d in rec.deliveries) \
+                or srv.store.read_written(job_id, run_id) is None:
+            raise _error(400, "nothing to deliver again")
+        self._probe_locks(job)
         srv.platform.spawn_detached(
-            [sys.executable, "-m", "control_center", "run", job_id,
-             "--trigger", "manual"], srv.app_dir)
+            [sys.executable, "-m", "control_center", "deliver", job_id,
+             run_id], srv.app_dir)
         raise _Reply(202, {"started": True})
 
     def _cancel(self, job_id: str, run_id: str) -> dict:

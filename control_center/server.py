@@ -259,6 +259,9 @@ class _Handler(BaseHTTPRequestHandler):
             if len(segs) == 5 and segs[:2] == ["api", "runs"] \
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
+            if len(segs) == 5 and segs[:2] == ["api", "runs"] \
+                    and segs[4] == "deliver":
+                return self._deliver_again(segs[2], segs[3])
             if segs == ["api", "pick-file"]:
                 return self._pick_file(query.get("multiple") == ["1"],
                                        query.get("kind", ["py"])[0])
@@ -365,9 +368,17 @@ class _Handler(BaseHTTPRequestHandler):
     def _start(self, job_id: str) -> dict:
         srv = self.server
         job = self._require_job(job_id).job(job_id)
-        # Probe the locks the runner will take, so a busy job or group gets
-        # a visible 409 instead of a runner that quietly does nothing.
-        probes = [(job_id, f"job '{job_id}' is already running")]
+        self._probe_locks(job)
+        srv.platform.spawn_detached(
+            [sys.executable, "-m", "control_center", "run", job_id,
+             "--trigger", "manual"], srv.app_dir)
+        raise _Reply(202, {"started": True})
+
+    def _probe_locks(self, job) -> None:
+        """Probe the locks the runner will take, so a busy job or group gets
+        a visible 409 instead of a runner that quietly does nothing."""
+        srv = self.server
+        probes = [(job.id, f"job '{job.id}' is already running")]
         if job.group:
             probes.append((f"group-{job.group}",
                            f"another {job.group} job is running"))
@@ -376,9 +387,21 @@ class _Handler(BaseHTTPRequestHandler):
             if lock is None:
                 raise _error(409, message)
             lock.release()  # the runner takes the real lock
+
+    def _deliver_again(self, job_id: str, run_id: str) -> dict:
+        srv = self.server
+        job = self._require_job(job_id).job(job_id)
+        try:
+            rec = srv.store.get(job_id, run_id, srv.now())
+        except FileNotFoundError:
+            raise _error(404, "unknown run")
+        if not any(d.get("status") == "failed" for d in rec.deliveries) \
+                or srv.store.read_written(job_id, run_id) is None:
+            raise _error(400, "nothing to deliver again")
+        self._probe_locks(job)
         srv.platform.spawn_detached(
-            [sys.executable, "-m", "control_center", "run", job_id,
-             "--trigger", "manual"], srv.app_dir)
+            [sys.executable, "-m", "control_center", "deliver", job_id,
+             run_id], srv.app_dir)
         raise _Reply(202, {"started": True})
 
     def _cancel(self, job_id: str, run_id: str) -> dict:

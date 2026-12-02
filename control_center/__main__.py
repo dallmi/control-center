@@ -17,6 +17,7 @@ from pathlib import Path
 from control_center.commands import build_command, inner_command
 from control_center.convert import ConversionResult, convert_if_needed
 from control_center.config import Config, ConfigError, load_config
+from control_center.delivery import redeliver
 from control_center.platform import Platform, current_platform, log_error
 from control_center.remind import remind
 from control_center.runner import run_job
@@ -37,6 +38,9 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("job")
     r.add_argument("--trigger", choices=("manual", "scheduled"),
                    default="manual")
+    d = sub.add_parser("deliver", help="deliver a run's failed outputs again")
+    d.add_argument("job")
+    d.add_argument("run_id")
     sub.add_parser("remind", help="sync schedules, then show the reminder")
     sub.add_parser("sync-schedules", help="register jobs with Task Scheduler")
     sub.add_parser("init", help="create jobs.toml and the sign-in shortcut")
@@ -199,6 +203,28 @@ def _serve(args, platform: Platform, app_dir: Path, store: StateStore,
     return 0
 
 
+def _deliver(cfg: Config, args, store: StateStore, platform: Platform) -> int:
+    """Deliver a run's failed outputs again; 0 when none is left failed."""
+    job = cfg.job(args.job)
+    try:
+        before = store.get(args.job, args.run_id, datetime.now())
+    except FileNotFoundError:
+        print(f"{args.job}: unknown run {args.run_id}")
+        return 1
+    again = {d["rule"] for d in before.deliveries
+             if d.get("status") == "failed"}
+    rec = redeliver(cfg, args.job, args.run_id, store, platform)
+    if rec is None:
+        return 1
+    for d in rec.deliveries:
+        if d["rule"] in again:
+            source = job.outputs[d["rule"]].source
+            line = f"{source}: {d['status']} -> {d['target']}"
+            print(line + (f" ({d['reason']})" if d["reason"] else ""))
+    return 1 if any(d.get("status") == "failed"
+                    for d in rec.deliveries) else 0
+
+
 def main(argv: list[str] | None = None, *, platform: Platform | None = None,
          app_dir: Path | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
@@ -227,6 +253,8 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
             if rec is None or rec.outcome in OK_OUTCOMES:
                 return 0
             return 1
+        if args.command == "deliver":
+            return _deliver(cfg, args, store, platform)
         if args.command == "remind":
             if test_install:
                 print("test install: not scheduled")
@@ -256,9 +284,9 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
         platform.notify("Control Center: configuration error", str(err))
         return 2
     except Exception as err:
-        if args.command not in ("run", "remind"):
+        if args.command not in ("run", "remind", "deliver"):
             raise  # interactive commands show the traceback in the console
-        what = args.job if args.command == "run" else "remind"
+        what = args.job if args.command in ("run", "deliver") else "remind"
         return _crashed(platform, state_root, what, err)
 
 

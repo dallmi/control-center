@@ -5,11 +5,15 @@ from pathlib import Path
 
 import pytest
 
-from control_center.config import Check, Job, OutputRule, Schedule, Step
+from control_center.config import (
+    Check, Config, Job, OutputRule, Schedule, Settings, Step,
+)
 from control_center.delivery import (
-    Written, copy_into, deliver, plan_settings, record_written,
+    Written, copy_into, deliver, plan_settings, record_written, redeliver,
     watched_folders,
 )
+from control_center.state import StateStore
+from tests.fakes import FakePlatform
 from control_center.script_scan import PathLiteral, ScanResult, Setting
 
 START = datetime(2026, 3, 2, 9, 0, 0)
@@ -465,3 +469,102 @@ def test_unreachable_setting_or_target_softens_a_setting_rule(tmp_path, which):
     d = deliver(job, w, RUN, plan_settings(job, RUN), no_beat)
     assert d.items[0]["status"] == "failed"
     assert d.missing_required == []
+
+
+# -- deliver again ------------------------------------------------------
+
+def _redeliver_env(tmp_path, job, written):
+    settings = Settings(
+        projects=str(tmp_path), conda_root=Path("X:/conda"),
+        conda_env="Analytics", conda_python=Path("X:/conda/python.exe"),
+        remind_at="08:30", port=8790, holidays=frozenset(), onedrive="")
+    cfg = Config(tmp_path / "jobs.toml", settings, (job,))
+    plat = FakePlatform()
+    store = StateStore(tmp_path / "state", "m1", plat.pid_alive)
+    rec = store.new_run("j", "manual", [], 1, RUN)
+    store.write_written("j", rec.run_id, written)
+    return cfg, store, plat, rec
+
+
+def test_redeliver_retries_only_failed_items(tmp_path):
+    src_a, src_b = tmp_path / "out" / "a.csv", tmp_path / "out" / "b.csv"
+    put(src_a, "A")
+    put(src_b, "B")
+    target_a, target_b = tmp_path / "TA", tmp_path / "TB"
+    target_a.mkdir()  # TB is missing: the second rule failed
+    job = job_with(
+        tmp_path,
+        OutputRule(source=str(src_a), kind="file", deliver_to=target_a),
+        OutputRule(source=str(src_b), kind="file", deliver_to=target_b))
+    cfg, store, plat, rec = _redeliver_env(tmp_path, job, wrote(src_a, src_b))
+    rec.started = RUN
+    rec.outcome = "succeeded"
+    first = deliver(job, wrote(src_a, src_b), RUN, plan_settings(job, RUN),
+                    no_beat)
+    rec.deliveries = first.items
+    store.save(rec)
+    assert [d["status"] for d in rec.deliveries] == ["delivered", "failed"]
+    (target_a / "a.csv").write_text("kept by the owner")  # must not be copied again
+    target_b.mkdir()
+
+    out = redeliver(cfg, "j", rec.run_id, store, plat)
+
+    assert [d["status"] for d in out.deliveries] == ["delivered", "delivered"]
+    assert [d["rule"] for d in out.deliveries] == [0, 1]
+    assert (target_b / "b.csv").read_text() == "B"
+    assert (target_a / "a.csv").read_text() == "kept by the owner"
+    saved = store.get("j", rec.run_id, RUN)
+    assert [d["status"] for d in saved.deliveries] == ["delivered"] * 2
+    assert saved.outcome == "succeeded"
+    assert plat.notifications == []
+    assert os.listdir(tmp_path / "state" / "locks") == []
+
+
+def test_redeliver_still_failing_notifies(tmp_path):
+    src = tmp_path / "out" / "a.csv"
+    put(src)
+    target = tmp_path / "gone"
+    job = job_with(tmp_path, OutputRule(source=str(src), kind="file",
+                                        deliver_to=target))
+    cfg, store, plat, rec = _redeliver_env(tmp_path, job, wrote(src))
+    rec.started = RUN
+    rec.deliveries = deliver(job, wrote(src), RUN, plan_settings(job, RUN),
+                             no_beat).items
+    store.save(rec)
+    out = redeliver(cfg, "j", rec.run_id, store, plat)
+    assert out.deliveries[0]["status"] == "failed"
+    assert plat.notifications == [
+        ("Job: output not delivered", f"delivery folder missing: {target}")]
+
+
+def test_redeliver_without_written_list_changes_nothing(tmp_path):
+    src = tmp_path / "out" / "a.csv"
+    put(src)
+    job = job_with(tmp_path, OutputRule(source=str(src), kind="file",
+                                        deliver_to=tmp_path / "gone"))
+    cfg, store, plat, rec = _redeliver_env(tmp_path, job, wrote(src))
+    rec.started = RUN
+    rec.deliveries = deliver(job, wrote(src), RUN, plan_settings(job, RUN),
+                             no_beat).items
+    store.save(rec)
+    (tmp_path / "state" / "written" / "j" / f"{rec.run_id}.json").unlink()
+    (tmp_path / "gone").mkdir()
+    out = redeliver(cfg, "j", rec.run_id, store, plat)
+    assert out.deliveries == rec.deliveries
+    assert not (tmp_path / "gone" / "a.csv").exists()
+
+
+def test_redeliver_busy_lock_returns_none(tmp_path):
+    src = tmp_path / "out" / "a.csv"
+    put(src)
+    job = job_with(tmp_path, OutputRule(source=str(src), kind="file",
+                                        deliver_to=tmp_path / "gone"))
+    cfg, store, plat, rec = _redeliver_env(tmp_path, job, wrote(src))
+    rec.started = RUN
+    rec.deliveries = [{"rule": 0, "status": "failed", "target": "x",
+                       "files": 0, "reason": "r"}]
+    store.save(rec)
+    held = store.acquire("j", 1, RUN)
+    assert held is not None
+    assert redeliver(cfg, "j", rec.run_id, store, plat) is None
+    assert plat.notifications == []

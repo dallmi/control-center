@@ -1087,3 +1087,62 @@ def test_guide_needs_good_host(env):
         == 403
     assert client.call("GET", "/guide/img/shot-01-a.png",
                        host=f"evil.example:{port}")[0] == 403
+
+
+def _failed_run(store, written=True):
+    from control_center.delivery import Written
+    rec = store.new_run("alpha", "manual", ["Go"], 1, NOW)
+    rec.outcome = "succeeded"
+    rec.deliveries = [{"rule": 0, "status": "failed", "target": "T",
+                       "files": 0, "reason": "r"}]
+    store.save(rec)
+    if written:
+        store.write_written("alpha", rec.run_id, Written([]))
+    return rec
+
+
+def test_deliver_again_endpoint_spawns(env):
+    client, plat, store, tmp_path = env
+    rec = _failed_run(store)
+    status, data = client.json("POST",
+                               f"/api/runs/alpha/{rec.run_id}/deliver")
+    assert (status, data) == (202, {"started": True})
+    assert plat.spawned == [([sys.executable, "-m", "control_center",
+                              "deliver", "alpha", rec.run_id], tmp_path)]
+
+
+def test_deliver_again_refuses_without_failed_items(env):
+    client, plat, store, _ = env
+    ok = store.new_run("alpha", "manual", ["Go"], 1, NOW)
+    ok.outcome = "succeeded"
+    ok.deliveries = [{"rule": 0, "status": "delivered", "target": "T",
+                      "files": 1, "reason": ""}]
+    store.save(ok)
+    gone = _failed_run(store, written=False)
+    for rec in (ok, gone):
+        status, data = client.json("POST",
+                                   f"/api/runs/alpha/{rec.run_id}/deliver")
+        assert (status, data) == (400, {"error": "nothing to deliver again"})
+    assert client.json("POST", "/api/runs/alpha/20200101-000000/deliver")[0] \
+        == 404
+    assert client.json("POST", "/api/runs/nope/x/deliver")[0] == 404
+    assert plat.spawned == []
+
+
+def test_deliver_again_busy_is_409(env):
+    client, plat, store, _ = env
+    rec = _failed_run(store)
+    assert store.acquire("alpha", 1, NOW) is not None
+    assert client.json("POST", f"/api/runs/alpha/{rec.run_id}/deliver")[0] \
+        == 409
+    assert plat.spawned == []
+
+
+def test_deliver_again_needs_good_host(env):
+    client, plat, store, _ = env
+    rec = _failed_run(store)
+    port = client.base.rsplit(":", 1)[1]
+    path = f"/api/runs/alpha/{rec.run_id}/deliver"
+    assert client.call("POST", path, host=f"evil.example:{port}")[0] == 403
+    assert client.call("POST", path, header=False)[0] == 403
+    assert plat.spawned == []
