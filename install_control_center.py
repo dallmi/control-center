@@ -1618,7 +1618,9 @@ from control_center.config import (
     UI_JOBS_FILE, Config, ConfigError, _decode, is_page_owned, load_config,
 )
 from control_center.config_doc import read_doc, render
-from control_center.state import StateStore, _write_atomic
+from control_center.state import (
+    StateStore, _replace_retrying, _write_atomic,
+)
 
 LOCK_NAME = "convert"
 JOBS_FILE = "jobs.toml"
@@ -1764,15 +1766,31 @@ def _read(path: Path) -> bytes:
         raise ConfigError(f"{path.name}: cannot read: {e.strerror}") from e
 
 
+class RestoreFailed(Exception):
+    """jobs.toml was replaced and could not be put back."""
+
+    def __init__(self, message: str, backups: list[str]):
+        super().__init__(message)
+        self.backups = backups
+
+
 def _move(src: Path, dst: Path) -> None:
-    os.replace(src, dst)
+    _replace_retrying(src, dst)
 
 
 def _restore(path: Path, data: bytes) -> None:
-    """Put `data` back into `path` byte for byte (BOM, CRLF kept)."""
+    """Put `data` back into `path` byte for byte (BOM, CRLF kept); the temp
+    file never stays behind."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.restore")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    try:
+        tmp.write_bytes(data)
+        _replace_retrying(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _comparable(cfg: Config) -> tuple:
@@ -1838,17 +1856,31 @@ def _convert(app_dir: Path, now: datetime,
     try:
         if ui_data is not None:
             _move(ui_path, backup_dir / f"jobs.ui-moved-{stamp}.toml")
-    except BaseException:
-        _restore(path, data)
+    except Exception as e:
+        try:
+            _restore(path, data)
+        except Exception as e2:
+            raise RestoreFailed(
+                f"jobs.toml was converted, but {UI_JOBS_FILE} could not be "
+                f"moved ({_why(e)}) and jobs.toml could not be put back "
+                f"({_why(e2)}); {UI_JOBS_FILE} is still in place. The "
+                f"originals are in state/backup: {', '.join(backups)}",
+                list(backups)) from e2
         raise
     return ConversionResult("converted", backups=backups)
+
+
+def _why(e: BaseException) -> str:
+    return str(e) or type(e).__name__
 
 
 def convert_if_needed(app_dir: Path, store: StateStore, now: datetime,
                       env: Mapping[str, str] | None = None
                       ) -> ConversionResult:
     """Convert jobs.toml (+ jobs.ui.toml) into one page-owned jobs.toml
-    unless it already is one. Never raises; on failure no file changes."""
+    unless it already is one. Never raises. On failure no file changes,
+    except when jobs.toml was replaced and could not be put back: then the
+    message says so and `backups` names the originals."""
     app_dir = Path(app_dir)
     try:
         path = app_dir / JOBS_FILE
@@ -1863,10 +1895,12 @@ def convert_if_needed(app_dir: Path, store: StateStore, now: datetime,
             return _convert(app_dir, now, env)
         finally:
             lock.release()
+    except RestoreFailed as e:
+        return ConversionResult("failed", str(e), e.backups)
     except Exception as e:  # noqa: BLE001 - reported, never raised
-        msg = str(e) or type(e).__name__
         return ConversionResult(
-            "failed", f"jobs.toml was not converted, nothing changed: {msg}")
+            "failed",
+            f"jobs.toml was not converted, nothing changed: {_why(e)}")
 '''
 
 FILES['control_center/periods.py'] = r'''"""Business-day and attempt-time rules (pure date logic)."""
@@ -4017,18 +4051,28 @@ def _write_atomic(path: Path, text: str,
             except OSError:
                 pass
             raise
-    # On Windows the replace fails while another process (the UI, a virus
-    # scanner) has the target open; that lasts moments, so try again.
+    try:
+        _replace_retrying(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _replace_retrying(src: Path, dst: Path) -> None:
+    """os.replace(src, dst), tried again on PermissionError.
+
+    On Windows the replace fails while another process (the UI, a virus
+    scanner) has a file open; that lasts moments, so try again. The last
+    PermissionError is raised after REPLACE_ATTEMPTS tries."""
     for attempt in range(1, REPLACE_ATTEMPTS + 1):
         try:
-            os.replace(tmp, path)
+            os.replace(src, dst)
             return
         except PermissionError:
             if attempt == REPLACE_ATTEMPTS:
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
                 raise
             time.sleep(REPLACE_RETRY_DELAY)
 

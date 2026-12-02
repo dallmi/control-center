@@ -1,4 +1,5 @@
 import dataclasses
+import os
 import shutil
 import tomllib
 from datetime import datetime
@@ -7,6 +8,7 @@ from pathlib import Path
 import control_center.convert as convert
 from control_center.config import PAGE_HEADER, is_page_owned, load_config
 from control_center.convert import comments_to_notes, convert_if_needed
+import control_center.state as state
 from control_center.state import StateStore
 
 ENV = {}  # hermetic: no OneDrive, no %NAME% from the machine
@@ -289,6 +291,72 @@ def test_failure_after_write_restores_jobs_toml(tmp_path, monkeypatch):
     assert "disk full" in r.message
     assert (tmp_path / "jobs.toml").read_bytes() == original
     assert (tmp_path / "jobs.ui.toml").read_text(encoding="utf-8") == UI_JOBS
+
+
+def _flaky_replace(monkeypatch, fails_on, times):
+    """os.replace that raises PermissionError `times` times (None: always)
+    for sources `fails_on` accepts, as a virus scanner holding a file does."""
+    monkeypatch.setattr(state, "REPLACE_RETRY_DELAY", 0)
+    real, calls = os.replace, []
+
+    def replace(src, dst):
+        if fails_on(Path(src)):
+            calls.append(Path(src).name)
+            if times is None or len(calls) <= times:
+                raise PermissionError(13, "in use by another process")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    return calls
+
+
+def _leftover_temp(tmp_path):
+    return [p.name for p in tmp_path.iterdir() if p.name.startswith(".")]
+
+
+def test_move_held_briefly_is_retried(tmp_path, monkeypatch):
+    _pair(tmp_path)
+    calls = _flaky_replace(monkeypatch, lambda p: p.name == "jobs.ui.toml",
+                           times=2)
+    r = convert_if_needed(tmp_path, _store(tmp_path), NOW, env=ENV)
+    assert r.state == "converted", r.message
+    assert len(calls) == 3
+    assert not (tmp_path / "jobs.ui.toml").exists()
+    assert (tmp_path / "state" / "backup"
+            / f"jobs.ui-moved-{STAMP}.toml").exists()
+
+
+def test_move_always_held_restores_jobs_toml(tmp_path, monkeypatch):
+    _pair(tmp_path)
+    jobs_before = (tmp_path / "jobs.toml").read_bytes()
+    calls = _flaky_replace(monkeypatch, lambda p: p.name == "jobs.ui.toml",
+                           times=None)
+    r = convert_if_needed(tmp_path, _store(tmp_path), NOW, env=ENV)
+    assert r.state == "failed"
+    assert "nothing changed" in r.message
+    assert len(calls) == state.REPLACE_ATTEMPTS
+    assert (tmp_path / "jobs.toml").read_bytes() == jobs_before
+    assert (tmp_path / "jobs.ui.toml").read_text(encoding="utf-8") == UI_JOBS
+    assert _leftover_temp(tmp_path) == []
+
+
+def test_failed_restore_is_reported_truthfully(tmp_path, monkeypatch):
+    _pair(tmp_path)
+    calls = _flaky_replace(
+        monkeypatch,
+        lambda p: p.name == "jobs.ui.toml" or p.name.endswith(".restore"),
+        times=None)
+    r = convert_if_needed(tmp_path, _store(tmp_path), NOW, env=ENV)
+    assert r.state == "failed"
+    assert len(calls) == 2 * state.REPLACE_ATTEMPTS
+    assert "nothing changed" not in r.message
+    assert "jobs.toml was converted" in r.message
+    assert f"jobs-before-page-{STAMP}.toml" in r.message
+    assert f"jobs.ui-before-page-{STAMP}.toml" in r.message
+    assert sorted(r.backups) == [f"jobs-before-page-{STAMP}.toml",
+                                 f"jobs.ui-before-page-{STAMP}.toml"]
+    assert is_page_owned((tmp_path / "jobs.toml").read_text(encoding="utf-8"))
+    assert _leftover_temp(tmp_path) == []
 
 
 def test_broken_ui_file_fails_and_changes_nothing(tmp_path):
