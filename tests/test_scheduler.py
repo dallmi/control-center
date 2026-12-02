@@ -15,7 +15,8 @@ APP = Path("D:/Tools/control-center")
 
 
 def _cfg():
-    return load_config(ROOT / "jobs.example.toml",
+    # the example's jobs are all manual; the fixture keeps three scheduled ones
+    return load_config(ROOT / "tests" / "fixtures" / "jobs.old-layout.toml",
                        env={"OneDriveCommercial": "O", "LOCALAPPDATA": "L"})
 
 

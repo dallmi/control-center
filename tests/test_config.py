@@ -186,8 +186,20 @@ def test_example_is_page_owned_and_loads():
     old = load_config(ROOT / "tests" / "fixtures" / "jobs.old-layout.toml",
                       env=env)
     assert cfg.settings == old.settings
-    assert [dataclasses.replace(j, source="") for j in cfg.jobs] == \
-        [dataclasses.replace(j, source="") for j in old.jobs]
+    # ... except the schedules (every example job is manual) and the one
+    # check that named a credentials file, replaced by a neutral folder check
+    def plain(j):
+        pre = tuple(c for c in j.pre if c.check != "exists")
+        return dataclasses.replace(j, source="", schedule=Schedule("manual"),
+                                   pre=pre)
+    assert [plain(j) for j in cfg.jobs] == [plain(j) for j in old.jobs]
+    assert all(j.schedule == Schedule("manual") for j in cfg.jobs)
+    brightcove = cfg.job("brightcove")
+    assert [c.target for c in brightcove.pre if c.check == "exists"] == \
+        ["UnifiedPipeline\\scripts"]
+    low = text.lower()
+    for word in ("secret", "token", "password", "credential", "key"):
+        assert word not in low
 
 
 def test_example_file_parses():
