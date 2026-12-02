@@ -111,3 +111,10 @@ def test_save_buttons_say_that_they_are_saving_and_errors_scroll_into_view():
     assert '<span class="lbl">Save job</span>' in html
     assert '<span class="lbl">Save schedule</span>' in html
     assert "scrollIntoView" in html
+
+
+def test_page_previews_the_configured_steps():
+    html = PAGE.read_text(encoding="ascii")
+    for marker in ['id="plan-view"', "job.steps", "job.steps_changed",
+                   "function renderPlan("]:
+        assert marker in html
