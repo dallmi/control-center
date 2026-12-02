@@ -462,18 +462,27 @@ def propose_setting_folder(written: Written, source: str, kind: str,
     """Where a setting most likely points, from the output's own folder:
     start at the folder of the file (a folder output: the folder itself),
     go up while the folder is a date (2027_02, 2027), then one level more
-    only when the run also wrote in a sibling of that folder (one setting,
-    a subfolder per report). Never above the watched folder `found_in`."""
+    only when a date folder was climbed and the run also wrote an entry of
+    the same shape in a sibling (same number of segments below the parent,
+    a different first segment, a date wherever the source has one): one
+    setting, a subfolder per report. Never above the watched folder
+    `found_in`."""
     segs = list(_SEGMENT.finditer(source))
     at = len(segs) - (2 if kind == "file" else 1)
+    start = at
     while at > 0 and generalize(segs[at].group(0)) == DATE_MARK:
         at -= 1
-    if at > 0:
+    if at > 0 and at < start:
         name = segs[at].group(0).casefold()
         parent = Path(_folder_text(source, at - 1, segs))
+        mine = _below(source, parent) or []
+        dates = [generalize(x) == DATE_MARK for x in mine]
         for e in written.entries:
             rest = _below(e["path"], parent)
-            if rest and len(rest) > 1 and rest[0].casefold() != name:
+            if (rest and len(rest) == len(mine)
+                    and rest[0].casefold() != name
+                    and all(not d or generalize(x) == DATE_MARK
+                            for d, x in zip(dates, rest))):
                 at -= 1
                 break
     if at < 0:

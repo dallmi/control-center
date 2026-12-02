@@ -682,6 +682,30 @@ def test_propose_setting_folder_climbs_dates_then_to_siblings(tmp_path):
                                   tmp_path) == tmp_path / "out"
 
 
+def _prop(source, *others, found_in=r"D:\Tools"):
+    w = Written([{"path": x, "size": 1, "mtime": "x"}
+                 for x in (source,) + others])
+    return str(propose_setting_folder(w, source, "file", Path(found_in)))
+
+
+def test_propose_setting_folder_climbs_only_for_siblings_of_the_same_shape():
+    a = r"D:\Tools\_Reports\A\2027_02\a.csv"
+    b = r"D:\Tools\_Reports\B\2027_02\b.csv"
+    assert _prop(a, b) == r"D:\Tools\_Reports"
+    # no date climbed: no extra level, whatever else was written
+    x = r"D:\Tools\out\x.csv"
+    assert _prop(x, r"D:\Tools\log\run.log") == r"D:\Tools\out"
+    assert _prop(x, r"D:\Tools\__pycache__\m.pyc") == r"D:\Tools\out"
+    # a date climbed, but the sibling has another shape
+    assert _prop(r"D:\Tools\out\2027_02\x.csv",
+                 r"D:\Tools\log\run.log") == r"D:\Tools\out"
+    c = r"D:\Tools\csv\c.csv"
+    assert _prop(c, a, b) == r"D:\Tools\csv"
+    # sibling of the right depth but without the date
+    assert _prop(a, r"D:\Tools\_Reports\B\notes.txt") \
+        == r"D:\Tools\_Reports\A"
+
+
 def test_propose_setting_folder_stays_at_or_below_the_watched_folder(
         tmp_path):
     a = tmp_path / "_Reports" / "A" / "2027_02" / "a.csv"
@@ -695,10 +719,11 @@ def test_propose_setting_folder_stays_at_or_below_the_watched_folder(
 
 
 def test_propose_setting_folder_ignores_letter_case():
-    w = Written([{"path": r"D:\Tools\Out\A\a.csv", "size": 1, "mtime": "x"},
-                 {"path": r"d:\tools\out\B\b.csv", "size": 1, "mtime": "x"}])
+    w = Written([
+        {"path": r"D:\Tools\Out\A\2027_02\a.csv", "size": 1, "mtime": "x"},
+        {"path": r"d:\tools\out\B\2027_02\b.csv", "size": 1, "mtime": "x"}])
     assert str(propose_setting_folder(
-        w, r"D:\Tools\Out\A\a.csv", "file", Path(r"D:\Tools"))) \
+        w, r"D:\Tools\Out\A\2027_02\a.csv", "file", Path(r"D:\Tools"))) \
         == r"D:\Tools\Out"
 
 
