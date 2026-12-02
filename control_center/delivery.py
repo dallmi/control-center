@@ -21,7 +21,9 @@ from pathlib import Path
 from typing import Callable
 
 from control_center.config import HOW_RE, Config, Job, OutputRule
-from control_center.outputs import DATE_MARK, match, target_folder, with_option
+from control_center.outputs import (
+    DATE_MARK, match, rule_key, target_folder, with_option,
+)
 from control_center.platform import Platform
 from control_center.script_scan import ScanResult
 from control_center.state import HEARTBEAT_EVERY, RunRecord, StateStore
@@ -250,7 +252,9 @@ def copy_into(src: Path, folder: Path, relative: Path,
 
 @dataclass
 class Delivery:
-    items: list[dict]  # {"rule", "status", "target", "files", "reason"}
+    # {"rule", "status", "target", "files", "reason", "key"}: "rule" is the
+    # rule's number at the time (for display), "key" its rule_key()
+    items: list[dict]
     missing_required: list[str]  # sources of required rules with nothing
 
 
@@ -399,10 +403,28 @@ def deliver(job: Job, written: Written, run_start: datetime,
             # Not seen is not proof of not written: never fail the run.
             item = _item(r, "failed", rule.deliver_to, reason=(
                 f"could not record what the run wrote ({blind})"))
+        item["key"] = rule_key(rule)
         items.append(item)
         if item["status"] == "not_produced" and rule.required:
             missing.append(rule.source)
     return Delivery(items, missing)
+
+
+def item_rules(job: Job, items: list[dict]) -> list[tuple[int, dict]]:
+    """(index of the job's current rule, item) for each delivery item whose
+    key names a current rule. Items of removed or changed rules, and items
+    written before items had a key, belong to no rule."""
+    index: dict[str, int] = {}
+    for r, rule in enumerate(job.outputs):
+        index.setdefault(rule_key(rule), r)
+    return [(index[d["key"]], d) for d in items
+            if isinstance(d.get("key"), str) and d["key"] in index]
+
+
+def failed_rules(job: Job, items: list[dict]) -> list[int]:
+    """The current rules whose item failed, each once, in rule order."""
+    return sorted({r for r, d in item_rules(job, items)
+                   if d.get("status") == "failed"})
 
 
 def _contains(folder, path) -> bool:
@@ -462,9 +484,7 @@ def redeliver(cfg: Config, job_id: str, run_id: str, store: StateStore,
             locks.append(group_lock)
         rec = store.get(job_id, run_id, now())
         written = store.read_written(job_id, run_id)
-        failed = [d["rule"] for d in rec.deliveries
-                  if d.get("status") == "failed"
-                  and 0 <= d.get("rule", -1) < len(job.outputs)]
+        failed = failed_rules(job, rec.deliveries)
         if written is None or not failed:
             return rec
         sub = replace(job, outputs=tuple(job.outputs[r] for r in failed))
@@ -485,8 +505,9 @@ def redeliver(cfg: Config, job_id: str, run_id: str, store: StateStore,
                       beat).items
         for item in new:
             item["rule"] = failed[item["rule"]]
-        by_rule = {item["rule"]: item for item in new}
-        rec.deliveries = [by_rule.get(d["rule"], d) for d in rec.deliveries]
+        by_key = {item["key"]: item for item in new}
+        rec.deliveries = [by_key.get(d.get("key"), d)
+                          for d in rec.deliveries]
         store.save(rec)
     finally:
         for lock in reversed(locks):

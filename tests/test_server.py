@@ -1089,20 +1089,36 @@ def test_guide_needs_good_host(env):
                        host=f"evil.example:{port}")[0] == 403
 
 
-def _failed_run(store, written=True):
+DELIVER_JOB = JOB + ("outputs = [{ source = '{projects}/out/a.csv', "
+                     "deliver_to = '{projects}/T' }]\n")
+
+
+@pytest.fixture
+def dl_env(tmp_path):
+    """A job with one copy output."""
+    yield from _serve(tmp_path, FakePlatform(), job=DELIVER_JOB)
+
+
+def _key(tmp_path, name="a.csv"):
+    """rule_key of DELIVER_JOB's output (of `name`)."""
+    return f"file|{tmp_path}/out/{name}|copy|{tmp_path}/T"
+
+
+def _failed_run(store, written=True, key=None):
     from control_center.delivery import Written
     rec = store.new_run("alpha", "manual", ["Go"], 1, NOW)
     rec.outcome = "succeeded"
     rec.deliveries = [{"rule": 0, "status": "failed", "target": "T",
-                       "files": 0, "reason": "r"}]
+                       "files": 0, "reason": "r",
+                       "key": key or _key(store.root.parent)}]
     store.save(rec)
     if written:
         store.write_written("alpha", rec.run_id, Written([]))
     return rec
 
 
-def test_deliver_again_endpoint_spawns(env):
-    client, plat, store, tmp_path = env
+def test_deliver_again_endpoint_spawns(dl_env):
+    client, plat, store, tmp_path = dl_env
     rec = _failed_run(store)
     status, data = client.json("POST",
                                f"/api/runs/alpha/{rec.run_id}/deliver")
@@ -1111,15 +1127,20 @@ def test_deliver_again_endpoint_spawns(env):
                               "deliver", "alpha", rec.run_id], tmp_path)]
 
 
-def test_deliver_again_refuses_without_failed_items(env):
-    client, plat, store, _ = env
+def test_deliver_again_refuses_without_failed_items(dl_env):
+    client, plat, store, tmp_path = dl_env
     ok = store.new_run("alpha", "manual", ["Go"], 1, NOW)
     ok.outcome = "succeeded"
     ok.deliveries = [{"rule": 0, "status": "delivered", "target": "T",
-                      "files": 1, "reason": ""}]
+                      "files": 1, "reason": "", "key": _key(tmp_path)}]
     store.save(ok)
     gone = _failed_run(store, written=False)
-    for rec in (ok, gone):
+    # the failed rule was removed (or changed) since the run
+    removed = _failed_run(store, key=_key(tmp_path, "old.csv"))
+    legacy = _failed_run(store)
+    legacy.deliveries[0].pop("key")  # written before items had a key
+    store.save(legacy)
+    for rec in (ok, gone, removed, legacy):
         status, data = client.json("POST",
                                    f"/api/runs/alpha/{rec.run_id}/deliver")
         assert (status, data) == (400, {"error": "nothing to deliver again"})
@@ -1129,8 +1150,8 @@ def test_deliver_again_refuses_without_failed_items(env):
     assert plat.spawned == []
 
 
-def test_deliver_again_busy_is_409(env):
-    client, plat, store, _ = env
+def test_deliver_again_busy_is_409(dl_env):
+    client, plat, store, _ = dl_env
     rec = _failed_run(store)
     assert store.acquire("alpha", 1, NOW) is not None
     assert client.json("POST", f"/api/runs/alpha/{rec.run_id}/deliver")[0] \
@@ -1138,8 +1159,8 @@ def test_deliver_again_busy_is_409(env):
     assert plat.spawned == []
 
 
-def test_deliver_again_needs_good_host(env):
-    client, plat, store, _ = env
+def test_deliver_again_needs_good_host(dl_env):
+    client, plat, store, _ = dl_env
     rec = _failed_run(store)
     port = client.base.rsplit(":", 1)[1]
     path = f"/api/runs/alpha/{rec.run_id}/deliver"
@@ -1178,6 +1199,11 @@ A_PY = ("import os\n"
 B_PY = "x = r'D:\\Tools\\Reports\\final.csv'\n"
 
 
+def B_KEY(tmp_path):
+    """rule_key of OUT_JOB's second output."""
+    return f"file|{tmp_path}/out/b.csv|env:REPORT_DIR|{tmp_path}/deliver"
+
+
 @pytest.fixture
 def out_env(tmp_path):
     (tmp_path / "a.py").write_text(A_PY, encoding="utf-8")
@@ -1204,7 +1230,7 @@ def test_outputs_lists_latest_written_and_watched(out_env):
     new = _written_run(store, tmp_path, [tmp_path / "out" / "b.csv"],
                        deliveries=[{"rule": 1, "status": "delivered",
                                     "target": "T", "files": 1,
-                                    "reason": ""}])
+                                    "reason": "", "key": B_KEY(tmp_path)}])
     bare = store.new_run("alpha", "manual", ["Make", "Pub"], 1,
                          NOW + timedelta(hours=1))  # newest, no written list
     status, data = client.json("GET", "/api/jobs/alpha/outputs")
@@ -1225,6 +1251,35 @@ def test_outputs_lists_latest_written_and_watched(out_env):
     assert data["rules"] == [
         {"index": 0, "status": None, "target": None, "reason": None},
         {"index": 1, "status": "delivered", "target": "T", "reason": ""}]
+
+
+def test_outputs_match_statuses_to_rules_by_key(tmp_path):
+    """Rule 0 was removed after the run: the old rule 1 is output 1 now
+    and shows its own status, never the removed rule's."""
+    job = OUT_JOB.replace(
+        "[[job.outputs]]\n"
+        "source = '{projects}/out/Report_2027_02.csv'\n"
+        "deliver_to = '{projects}/deliver'\n", "")
+    for client, plat, store, _ in _serve(tmp_path, FakePlatform(), job=job):
+        old_a = {"rule": 0, "status": "failed", "target": "T", "files": 0,
+                 "reason": "gone", "key": "file|x|copy|y"}
+        _written_run(store, tmp_path, [], deliveries=[old_a])
+        rules = client.json("GET", "/api/jobs/alpha/outputs")[1]["rules"]
+        assert rules == [{"index": 0, "status": None, "target": None,
+                          "reason": None}]
+        legacy = dict(old_a, key=None)
+        del legacy["key"]
+        _written_run(store, tmp_path, [], deliveries=[legacy],
+                     when=NOW + timedelta(minutes=1))
+        rules = client.json("GET", "/api/jobs/alpha/outputs")[1]["rules"]
+        assert rules[0]["status"] is None  # an item without key: no rule
+        own = {"rule": 1, "status": "delivered", "target": "T", "files": 1,
+               "reason": "", "key": B_KEY(tmp_path)}
+        _written_run(store, tmp_path, [], deliveries=[old_a, own],
+                     when=NOW + timedelta(minutes=2))
+        rules = client.json("GET", "/api/jobs/alpha/outputs")[1]["rules"]
+        assert rules == [{"index": 0, "status": "delivered", "target": "T",
+                          "reason": ""}]
 
 
 def test_outputs_before_any_run(out_env):

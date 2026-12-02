@@ -17,7 +17,7 @@ from pathlib import Path
 from control_center.commands import build_command, inner_command
 from control_center.convert import ConversionResult, convert_if_needed
 from control_center.config import Config, ConfigError, load_config
-from control_center.delivery import redeliver
+from control_center.delivery import failed_rules, item_rules, redeliver
 from control_center.platform import Platform, current_platform, log_error
 from control_center.remind import remind
 from control_center.runner import run_job
@@ -211,18 +211,16 @@ def _deliver(cfg: Config, args, store: StateStore, platform: Platform) -> int:
     except FileNotFoundError:
         print(f"{args.job}: unknown run {args.run_id}")
         return 1
-    again = {d["rule"] for d in before.deliveries
-             if d.get("status") == "failed"}
+    again = set(failed_rules(job, before.deliveries))
     rec = redeliver(cfg, args.job, args.run_id, store, platform)
     if rec is None:
         return 1
-    for d in rec.deliveries:
-        if d["rule"] in again:
-            source = job.outputs[d["rule"]].source
-            line = f"{source}: {d['status']} -> {d['target']}"
+    current = item_rules(job, rec.deliveries)  # items of removed rules: none
+    for r, d in current:
+        if r in again:
+            line = f"{job.outputs[r].source}: {d['status']} -> {d['target']}"
             print(line + (f" ({d['reason']})" if d["reason"] else ""))
-    return 1 if any(d.get("status") == "failed"
-                    for d in rec.deliveries) else 0
+    return 1 if any(d.get("status") == "failed" for _, d in current) else 0
 
 
 def main(argv: list[str] | None = None, *, platform: Platform | None = None,

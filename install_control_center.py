@@ -37,7 +37,7 @@ from pathlib import Path
 from control_center.commands import build_command, inner_command
 from control_center.convert import ConversionResult, convert_if_needed
 from control_center.config import Config, ConfigError, load_config
-from control_center.delivery import redeliver
+from control_center.delivery import failed_rules, item_rules, redeliver
 from control_center.platform import Platform, current_platform, log_error
 from control_center.remind import remind
 from control_center.runner import run_job
@@ -231,18 +231,16 @@ def _deliver(cfg: Config, args, store: StateStore, platform: Platform) -> int:
     except FileNotFoundError:
         print(f"{args.job}: unknown run {args.run_id}")
         return 1
-    again = {d["rule"] for d in before.deliveries
-             if d.get("status") == "failed"}
+    again = set(failed_rules(job, before.deliveries))
     rec = redeliver(cfg, args.job, args.run_id, store, platform)
     if rec is None:
         return 1
-    for d in rec.deliveries:
-        if d["rule"] in again:
-            source = job.outputs[d["rule"]].source
-            line = f"{source}: {d['status']} -> {d['target']}"
+    current = item_rules(job, rec.deliveries)  # items of removed rules: none
+    for r, d in current:
+        if r in again:
+            line = f"{job.outputs[r].source}: {d['status']} -> {d['target']}"
             print(line + (f" ({d['reason']})" if d["reason"] else ""))
-    return 1 if any(d.get("status") == "failed"
-                    for d in rec.deliveries) else 0
+    return 1 if any(d.get("status") == "failed" for _, d in current) else 0
 
 
 def main(argv: list[str] | None = None, *, platform: Platform | None = None,
@@ -2194,7 +2192,9 @@ from pathlib import Path
 from typing import Callable
 
 from control_center.config import HOW_RE, Config, Job, OutputRule
-from control_center.outputs import DATE_MARK, match, target_folder, with_option
+from control_center.outputs import (
+    DATE_MARK, match, rule_key, target_folder, with_option,
+)
 from control_center.platform import Platform
 from control_center.script_scan import ScanResult
 from control_center.state import HEARTBEAT_EVERY, RunRecord, StateStore
@@ -2423,7 +2423,9 @@ def copy_into(src: Path, folder: Path, relative: Path,
 
 @dataclass
 class Delivery:
-    items: list[dict]  # {"rule", "status", "target", "files", "reason"}
+    # {"rule", "status", "target", "files", "reason", "key"}: "rule" is the
+    # rule's number at the time (for display), "key" its rule_key()
+    items: list[dict]
     missing_required: list[str]  # sources of required rules with nothing
 
 
@@ -2572,10 +2574,28 @@ def deliver(job: Job, written: Written, run_start: datetime,
             # Not seen is not proof of not written: never fail the run.
             item = _item(r, "failed", rule.deliver_to, reason=(
                 f"could not record what the run wrote ({blind})"))
+        item["key"] = rule_key(rule)
         items.append(item)
         if item["status"] == "not_produced" and rule.required:
             missing.append(rule.source)
     return Delivery(items, missing)
+
+
+def item_rules(job: Job, items: list[dict]) -> list[tuple[int, dict]]:
+    """(index of the job's current rule, item) for each delivery item whose
+    key names a current rule. Items of removed or changed rules, and items
+    written before items had a key, belong to no rule."""
+    index: dict[str, int] = {}
+    for r, rule in enumerate(job.outputs):
+        index.setdefault(rule_key(rule), r)
+    return [(index[d["key"]], d) for d in items
+            if isinstance(d.get("key"), str) and d["key"] in index]
+
+
+def failed_rules(job: Job, items: list[dict]) -> list[int]:
+    """The current rules whose item failed, each once, in rule order."""
+    return sorted({r for r, d in item_rules(job, items)
+                   if d.get("status") == "failed"})
 
 
 def _contains(folder, path) -> bool:
@@ -2635,9 +2655,7 @@ def redeliver(cfg: Config, job_id: str, run_id: str, store: StateStore,
             locks.append(group_lock)
         rec = store.get(job_id, run_id, now())
         written = store.read_written(job_id, run_id)
-        failed = [d["rule"] for d in rec.deliveries
-                  if d.get("status") == "failed"
-                  and 0 <= d.get("rule", -1) < len(job.outputs)]
+        failed = failed_rules(job, rec.deliveries)
         if written is None or not failed:
             return rec
         sub = replace(job, outputs=tuple(job.outputs[r] for r in failed))
@@ -2658,8 +2676,9 @@ def redeliver(cfg: Config, job_id: str, run_id: str, store: StateStore,
                       beat).items
         for item in new:
             item["rule"] = failed[item["rule"]]
-        by_rule = {item["rule"]: item for item in new}
-        rec.deliveries = [by_rule.get(d["rule"], d) for d in rec.deliveries]
+        by_key = {item["key"]: item for item in new}
+        rec.deliveries = [by_key.get(d.get("key"), d)
+                          for d in rec.deliveries]
         store.save(rec)
     finally:
         for lock in reversed(locks):
@@ -2784,6 +2803,14 @@ def match(rule: OutputRule, path: Path | str) -> Match | None:
     if rule.kind == "folder":
         return Match(m.group("rest"), when)
     return Match(text.rsplit("/", 1)[-1], when)
+
+
+def rule_key(rule: OutputRule) -> str:
+    """A rule's identity across edits of the job: a delivery item names the
+    rule it belongs to by this key, so a removed or moved rule never takes
+    over another rule's status. The source is the one loaded (placeholders
+    expanded, the date marker kept)."""
+    return f"{rule.kind}|{rule.source}|{rule.how}|{rule.deliver_to}"
 
 
 def shift_date(d: datetime, n: int, unit: str) -> datetime:
@@ -4748,8 +4775,8 @@ from control_center.config import (
 from control_center.config_doc import Doc, VersionConflict
 from control_center.checks import _resolve
 from control_center.delivery import (
-    _below, _contains, _parts, later_step_reads, propose_setting_folder,
-    watched_folders,
+    _below, _contains, _parts, failed_rules, item_rules, later_step_reads,
+    propose_setting_folder, watched_folders,
 )
 from control_center.outputs import date_width, generalize, match, target_folder
 from control_center.periods import next_attempt
@@ -5099,7 +5126,9 @@ class _Handler(BaseHTTPRequestHandler):
         job = self._require_job(job_id).job(job_id)
         scan = self._scan(job)
         rec, written = self._latest_written(job_id)
-        items = {d.get("rule"): d for d in rec.deliveries} if rec else {}
+        items: dict[int, dict] = {}
+        for r, d in item_rules(job, rec.deliveries if rec else []):
+            items.setdefault(r, d)
         rules = []
         for i in range(len(job.outputs)):
             d = items.get(i)
@@ -5270,7 +5299,7 @@ class _Handler(BaseHTTPRequestHandler):
             rec = srv.store.get(job_id, run_id, srv.now())
         except FileNotFoundError:
             raise _error(404, "unknown run")
-        if not any(d.get("status") == "failed" for d in rec.deliveries) \
+        if not failed_rules(job, rec.deliveries) \
                 or srv.store.read_written(job_id, run_id) is None:
             raise _error(400, "nothing to deliver again")
         self._probe_locks(job)
@@ -5772,7 +5801,8 @@ class RunRecord:
     # record from before this field, or a job without name_period).
     periods: list[str] | None = None
     # One item per output rule of the job: {"rule", "status", "target",
-    # "files", "reason"} (delivery.Delivery). Empty when nothing delivered.
+    # "files", "reason", "key"} (delivery.Delivery); "key" ties the item to
+    # its rule. Empty when nothing delivered.
     deliveries: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:

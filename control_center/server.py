@@ -21,8 +21,8 @@ from control_center.config import (
 from control_center.config_doc import Doc, VersionConflict
 from control_center.checks import _resolve
 from control_center.delivery import (
-    _below, _contains, _parts, later_step_reads, propose_setting_folder,
-    watched_folders,
+    _below, _contains, _parts, failed_rules, item_rules, later_step_reads,
+    propose_setting_folder, watched_folders,
 )
 from control_center.outputs import date_width, generalize, match, target_folder
 from control_center.periods import next_attempt
@@ -372,7 +372,9 @@ class _Handler(BaseHTTPRequestHandler):
         job = self._require_job(job_id).job(job_id)
         scan = self._scan(job)
         rec, written = self._latest_written(job_id)
-        items = {d.get("rule"): d for d in rec.deliveries} if rec else {}
+        items: dict[int, dict] = {}
+        for r, d in item_rules(job, rec.deliveries if rec else []):
+            items.setdefault(r, d)
         rules = []
         for i in range(len(job.outputs)):
             d = items.get(i)
@@ -543,7 +545,7 @@ class _Handler(BaseHTTPRequestHandler):
             rec = srv.store.get(job_id, run_id, srv.now())
         except FileNotFoundError:
             raise _error(404, "unknown run")
-        if not any(d.get("status") == "failed" for d in rec.deliveries) \
+        if not failed_rules(job, rec.deliveries) \
                 or srv.store.read_written(job_id, run_id) is None:
             raise _error(400, "nothing to deliver again")
         self._probe_locks(job)

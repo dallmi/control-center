@@ -164,7 +164,8 @@ class RunRecord:
     # record from before this field, or a job without name_period).
     periods: list[str] | None = None
     # One item per output rule of the job: {"rule", "status", "target",
-    # "files", "reason"} (delivery.Delivery). Empty when nothing delivered.
+    # "files", "reason", "key"} (delivery.Delivery); "key" ties the item to
+    # its rule. Empty when nothing delivered.
     deliveries: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:

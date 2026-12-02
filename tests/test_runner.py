@@ -15,6 +15,7 @@ from control_center.checks import content_hash, fingerprint
 from control_center.config import (
     Check, Config, Job, OutputRule, Schedule, Settings, Step,
 )
+from control_center.outputs import rule_key
 from control_center.runner import run_job
 from control_center.state import StateStore
 from tests.fakes import FakePlatform
@@ -1172,7 +1173,8 @@ def test_setting_rule_env_reaches_step(tmp_path, env):
     assert (tmp_path / "seen.txt").read_text() == str(target)
     assert rec.deliveries == [{"rule": 0, "status": "delivered",
                                "target": str(target), "files": 1,
-                               "reason": ""}]
+                               "reason": "",
+                               "key": rule_key(job.outputs[0])}]
     saved = store.get("j", rec.run_id, datetime.now())
     assert saved.deliveries == rec.deliveries
 

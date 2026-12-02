@@ -5,7 +5,8 @@ import pytest
 
 from control_center.config import OutputRule
 from control_center.outputs import (
-    PRESETS, date_width, generalize, match, shift_date, subfolder_name, target_folder,
+    PRESETS, date_width, generalize, match, rule_key, shift_date, subfolder_name,
+    target_folder,
     with_option,
 )
 
@@ -114,3 +115,17 @@ def test_date_width_is_the_widest_part():
     assert date_width(r"D:\R\2027\a_2027_02.csv") == "month"
     assert date_width(r"D:\R\a.csv") is None
     assert date_width(r"D:\R\report_2027_13.csv") is None
+
+
+def test_rule_key_names_kind_source_how_and_target():
+    r = rule(source=r"D:\R\<date>\a.csv", deliver_to=Path(r"D:\T"),
+             how="env:OUT", setting_folder=Path(r"D:\S"))
+    assert rule_key(r) == "file|" + r"D:\R\<date>\a.csv" + "|env:OUT|" \
+        + str(Path(r"D:\T"))
+    # versions, subfolder and the setting folder do not change the identity
+    assert rule_key(r) == rule_key(rule(
+        source=r"D:\R\<date>\a.csv", deliver_to=Path(r"D:\T"), how="env:OUT",
+        versions="history", subfolder="{YYYY}"))
+    assert rule_key(r) != rule_key(rule(source=r"D:\R\<date>\b.csv",
+                                        deliver_to=Path(r"D:\T"),
+                                        how="env:OUT"))

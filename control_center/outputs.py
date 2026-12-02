@@ -107,6 +107,14 @@ def match(rule: OutputRule, path: Path | str) -> Match | None:
     return Match(text.rsplit("/", 1)[-1], when)
 
 
+def rule_key(rule: OutputRule) -> str:
+    """A rule's identity across edits of the job: a delivery item names the
+    rule it belongs to by this key, so a removed or moved rule never takes
+    over another rule's status. The source is the one loaded (placeholders
+    expanded, the date marker kept)."""
+    return f"{rule.kind}|{rule.source}|{rule.how}|{rule.deliver_to}"
+
+
 def shift_date(d: datetime, n: int, unit: str) -> datetime:
     """Shift by n days, months or years; month and year shifts clamp to month end."""
     if unit == "day":
