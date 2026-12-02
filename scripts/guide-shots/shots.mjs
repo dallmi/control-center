@@ -2,7 +2,7 @@
 // Run: npm install && npx playwright install chromium && npm run shots
 // Output: ../../control_center/static/guide/img/shot-NN-slug.png
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { createServer } from "node:net";
@@ -43,6 +43,10 @@ function startStage(folder, port) {
 
 async function main() {
   mkdirSync(OUT, { recursive: true });
+  // a renamed or dropped shot must not linger from an earlier capture
+  for (const f of readdirSync(OUT)) {
+    if (/^shot-.*\.png$/.test(f)) rmSync(join(OUT, f));
+  }
   const folder = mkdtempSync(join(tmpdir(), "cc-guide-"));
   const port = await freePort();
   const stage = startStage(folder, port);
@@ -54,7 +58,8 @@ async function main() {
   process.on("SIGINT", () => { cleanup(); process.exit(1); });
   try {
     const url = await stage.ready;
-    browser = await chromium.launch();
+    // the "chromium" channel (new headless) honours --lang for 24-hour time inputs
+    browser = await chromium.launch({ channel: "chromium", args: ["--lang=en-GB"] });
     const ctx = await browser.newContext({
       viewport: { width: 1400, height: 900 }, deviceScaleFactor: 1,
       locale: "en-GB", timezoneId: "Europe/Zurich", colorScheme: "light",
@@ -74,6 +79,22 @@ async function main() {
       const width = Math.min(1400 - x, b.width + 2 * pad);
       const height = Math.min(900 - y, b.height + 2 * pad);
       await page.screenshot({ path: join(OUT, name), clip: { x, y, width, height } });
+      console.log("saved", name);
+    };
+    // the open job's panel from its title to the end of the log, taken
+    // beyond the viewport so title, buttons and log are all in the picture
+    const detailShot = async (name) => {
+      const b = await page.evaluate(() => {
+        const d = document.getElementById("d-title").getBoundingClientRect();
+        const r = document.getElementById("run-view").getBoundingClientRect();
+        const log = document.querySelector("#run-view pre, #run-view .log");
+        const l = (log || document.getElementById("run-view")).getBoundingClientRect();
+        return { top: d.top + scrollY, bottom: Math.max(l.bottom, r.bottom) + scrollY };
+      });
+      const x = 441;
+      const y = Math.max(0, b.top - 24);
+      await page.screenshot({ path: join(OUT, name), fullPage: true,
+        clip: { x, y, width: 1400 - x, height: Math.min(b.bottom - y + 12, 1100) } });
       console.log("saved", name);
     };
     const open = async (hash) => {
@@ -116,6 +137,7 @@ async function main() {
     await page.waitForSelector("#d-title:not(:empty)");
     await page.click("#d-edit");
     await page.waitForSelector("#sched-dialog[open]");
+    await page.waitForFunction(() => document.getElementById("s-preview").textContent.includes("Next scheduled"));
     await padded("shot-08-schedule-dialog.png", page.locator("#sched-dialog"), -2);
 
     // 09 settings
@@ -127,17 +149,13 @@ async function main() {
     // 10 running job with log
     await open("#job=campaign_performance");
     await page.waitForSelector("#d-title:not(:empty)");
-    await page.evaluate(() => window.scrollTo(0, document.getElementById("run-title").getBoundingClientRect().top + window.scrollY - 70));
-    await page.waitForTimeout(300);
-    await shot("shot-10-running.png");
+    await detailShot("shot-10-running.png");
 
     // 11 failed run
     await open("#job=search_trends_daily");
     await page.waitForSelector("#d-title:not(:empty)");
     await page.getByText("Jump to the error").click();
-    await page.evaluate(() => window.scrollTo(0, document.getElementById("run-title").getBoundingClientRect().top + window.scrollY - 70));
-    await page.waitForTimeout(500);
-    await shot("shot-11-failed.png");
+    await detailShot("shot-11-failed.png");
 
     // 12 add job
     await open();

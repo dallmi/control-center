@@ -166,3 +166,49 @@ def test_stage_can_restage_its_own_folder(tmp_path):
     _stage(tmp_path)
     _stage(tmp_path)
     assert (tmp_path / ".guide-stage").exists()
+
+
+def test_stage_refuses_state_only_folder_and_keeps_it(tmp_path):
+    import pytest
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "keep.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        guide_stage.stage(tmp_path, NOW, PID)
+    assert (tmp_path / "state" / "keep.txt").exists()
+    assert not (tmp_path / ".guide-stage").exists()
+
+
+def test_stage_refuses_non_empty_folder_with_unrelated_file(tmp_path):
+    import pytest
+    (tmp_path / "notes.txt").write_text("mine", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        guide_stage.stage(tmp_path, NOW, PID)
+    assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "mine"
+    assert not (tmp_path / ".guide-stage").exists()
+
+
+def test_log_timings_match_recorded_step_durations(tmp_path):
+    import re
+    folder = _stage(tmp_path)
+    store = StateStore(folder / "state", machine_id(
+        current_platform(folder / "state").computer_name()),
+        current_platform(folder / "state").pid_alive)
+    checked = 0
+    for p in (folder / "state" / "runs").glob("*/*.json"):
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        log = (p.parent / (p.stem + ".log"))
+        if not log.exists():
+            logs = list((folder / "state").rglob(p.stem + "*.log"))
+            if not logs:
+                continue
+            log = logs[0]
+        text = log.read_text(encoding="utf-8")
+        secs = [int(x) for x in re.findall(r"finished in (\d+) s", text)]
+        done = [s for s in rec["steps"] if s["status"] == "ok"
+                and s.get("started") and s.get("ended")]
+        for sec, st in zip(secs, done):
+            d = (datetime.fromisoformat(st["ended"])
+                 - datetime.fromisoformat(st["started"])).total_seconds()
+            assert d == sec
+            checked += 1
+    assert checked > 20

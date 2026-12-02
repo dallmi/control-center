@@ -123,7 +123,7 @@ SCRIPTS = {
 
 
 def _step_lines(rng: random.Random, folder: str, step: str,
-                day: str) -> list[str]:
+                day: str, seconds: int) -> list[str]:
     base = f"{PROJECTS}\\{folder}"
     script = f"{base}\\scripts\\{SCRIPTS[step]}"
     rows = rng.randint(18_000, 96_000)
@@ -140,7 +140,7 @@ def _step_lines(rng: random.Random, folder: str, step: str,
     else:
         lines += [f"Writing {base}\\output\\dashboard.html",
                   f"Rendered {rng.randint(6, 14)} charts"]
-    lines.append(f"{SCRIPTS[step]} finished in {rng.randint(3, 140)} s")
+    lines.append(f"{SCRIPTS[step]} finished in {seconds} s")
     return lines
 
 
@@ -188,17 +188,18 @@ class _Seeder:
             at = started
             for i, step in enumerate(rec.steps):
                 step.started = at.isoformat(timespec="seconds")
-                at += timedelta(seconds=share * self.rng.uniform(0.7, 1.3))
+                dur = max(1, round(share * self.rng.uniform(0.7, 1.3)))
+                at += timedelta(seconds=dur)
                 step.ended = at.isoformat(timespec="seconds")
                 log.append(f"=== {step.name} ===")
                 if fail_step == i:
-                    log += _step_lines(self.rng, folder, step.name, day)[:2]
+                    log += _step_lines(self.rng, folder, step.name, day, dur)[:2]
                     log += _traceback(folder, day)
                     step.status, step.exit_code = "failed", 1
                     reason = (f"step {i + 1}/{len(names)} '{step.name}' "
                               "exited with 1")
                     break
-                log += _step_lines(self.rng, folder, step.name, day)
+                log += _step_lines(self.rng, folder, step.name, day, dur)
                 step.status, step.exit_code = "ok", 0
             for step in rec.steps:
                 if step.status == "pending":
@@ -233,9 +234,9 @@ class _Seeder:
         self.store.save(rec)
         day = started.date().isoformat()
         log = [f"=== {first.name} ==="]
-        log += _step_lines(self.rng, folder, first.name, day)
+        log += _step_lines(self.rng, folder, first.name, day, 96)
         log.append(f"=== {second.name} ===")
-        log += _step_lines(self.rng, folder, second.name, day)[:2]
+        log += _step_lines(self.rng, folder, second.name, day, 0)[:2]
         path = self.store.log_path(job_id, rec.run_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(log) + "\n", encoding="utf-8", newline="\n")
@@ -245,12 +246,13 @@ def stage(folder: Path, now: datetime, running_pid: int) -> None:
     """Write jobs.toml and state/ into `folder` (never runs anything)."""
     folder = Path(folder).resolve()
     marker = folder / ".guide-stage"
-    if (folder == ROOT or (folder / "control_center").exists()
-            or ((folder / "jobs.toml").exists() and not marker.exists())):
+    foreign = (folder.exists() and not marker.exists()
+               and any(folder.iterdir()))
+    if folder == ROOT or (folder / "control_center").exists() or foreign:
         raise SystemExit(
             f"refusing to stage into {folder}: it is the repository, holds "
-            "control_center/ or holds a jobs.toml that is not a staged one. "
-            "Use a new, empty folder.")
+            "control_center/ or is a folder that is not empty and not a "
+            "previous stage. Use a new or empty folder.")
     folder.mkdir(parents=True, exist_ok=True)
     marker.write_text("staged by guide_stage.py\n", encoding="ascii")
     # a restage starts clean: only a previous stage's own files go
