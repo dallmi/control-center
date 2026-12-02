@@ -652,6 +652,14 @@ class PosixPlatform:
             os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # macOS answers EPERM for a group whose only member is a dead,
+            # not yet reaped process. Signal the leader itself: a zombie
+            # takes that without error, a real permission problem raises.
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
     def pid_alive(self, pid: int) -> bool:
         try:
