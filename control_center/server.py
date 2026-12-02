@@ -29,7 +29,7 @@ from control_center.status import (
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
 SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-GUIDE_IMG_RE = re.compile(r"^shot-[0-9]{2}-[a-z0-9-]+\.png$")
+GUIDE_IMG_RE = re.compile(r"shot-[0-9]{2}-[a-z0-9-]+\.png")
 CSRF_HEADER = "X-Control-Center"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CSS_MARKER = "/*__DS_CSS__*/"
@@ -208,7 +208,7 @@ class _Handler(BaseHTTPRequestHandler):
         return _Reply(200, text=html, ctype="text/html; charset=utf-8")
 
     def _guide_image(self, name: str) -> _Reply:
-        if not GUIDE_IMG_RE.match(name):
+        if not GUIDE_IMG_RE.fullmatch(name):
             raise _error(404, "not found")
         try:
             data = (STATIC_DIR / "guide" / "img" / name).read_bytes()

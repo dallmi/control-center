@@ -84,8 +84,8 @@ def main(argv):
     print()
     print("Next steps, in", target)
     print("  control-center.cmd init     (creates jobs.toml and the sign-in shortcut)")
-    print("  edit jobs.toml              (set 'projects' under [settings])")
     print("  control-center.cmd serve    (starts the UI and registers the schedules)")
+    print("  then set the Projects folder in Settings, in the page")
     return 0
 
 

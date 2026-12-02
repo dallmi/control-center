@@ -26,12 +26,13 @@ Python 3.11 or newer (standard library only).
    pins that interpreter.
 3. `control-center.cmd init` creates `jobs.toml` from the example and the
    Startup shortcut `Control Center sign-in`.
-4. Configure in the page, not in a file: see [Configuration](#configuration).
-   Open **Settings** and set `projects` to a drive-letter path such as
-   `X:\path\to\Projects`, then check the paths of the jobs and their checks.
-5. `control-center.cmd serve` (or just `control-center.cmd`, for example by
+4. `control-center.cmd serve` (or just `control-center.cmd`, for example by
    double-click) starts the UI at `http://127.0.0.1:8790/`, registers the
    schedules and opens the browser.
+5. Configure in the page, not in a file: see [Configuration](#configuration).
+   Open **Settings** and set the Projects folder (`projects`) to a drive-letter
+   path such as `X:\path\to\Projects`, then check the paths of the jobs and
+   their checks.
 
 The installer is generated. After changing the app, run
 `python scripts/build_installer.py` (`--check` fails when it is stale).
@@ -446,6 +447,9 @@ real one:
 cd scripts/guide-shots && npm install && npx playwright install chromium && npm run shots
 cd ../.. && python3 scripts/guide_reduce.py control_center/static/guide/img
 ```
+
+`guide_reduce.py` needs Pillow (`pip install pillow`). After new shots, run
+`python3 scripts/build_installer.py` so the installer carries them.
 
 `shots.mjs` stages into a temp folder, drives the page in Chromium at
 1400x900 and removes the folder afterwards; `guide_reduce.py` shrinks each

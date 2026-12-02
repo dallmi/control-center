@@ -149,7 +149,7 @@ def _init(platform: Platform, app_dir: Path, test_install: bool = False) -> int:
         print("kept existing jobs.toml")
     else:
         shutil.copyfile(app_dir / "jobs.example.toml", jobs)
-        print("created jobs.toml from jobs.example.toml - edit it before use")
+        print("created jobs.toml from jobs.example.toml - next: start serve and set the Projects folder in Settings")
     if test_install:
         print("test install: no startup shortcut created")
         return 0

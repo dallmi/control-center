@@ -169,7 +169,7 @@ def _init(platform: Platform, app_dir: Path, test_install: bool = False) -> int:
         print("kept existing jobs.toml")
     else:
         shutil.copyfile(app_dir / "jobs.example.toml", jobs)
-        print("created jobs.toml from jobs.example.toml - edit it before use")
+        print("created jobs.toml from jobs.example.toml - next: start serve and set the Projects folder in Settings")
     if test_install:
         print("test install: no startup shortcut created")
         return 0
@@ -3567,7 +3567,7 @@ from control_center.status import (
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
 SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
-GUIDE_IMG_RE = re.compile(r"^shot-[0-9]{2}-[a-z0-9-]+\.png$")
+GUIDE_IMG_RE = re.compile(r"shot-[0-9]{2}-[a-z0-9-]+\.png")
 CSRF_HEADER = "X-Control-Center"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CSS_MARKER = "/*__DS_CSS__*/"
@@ -3746,7 +3746,7 @@ class _Handler(BaseHTTPRequestHandler):
         return _Reply(200, text=html, ctype="text/html; charset=utf-8")
 
     def _guide_image(self, name: str) -> _Reply:
-        if not GUIDE_IMG_RE.match(name):
+        if not GUIDE_IMG_RE.fullmatch(name):
             raise _error(404, "not found")
         try:
             data = (STATIC_DIR / "guide" / "img" / name).read_bytes()
@@ -5753,8 +5753,10 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
       the error names, and save it as UTF-8. Before every change, the page keeps the previous version
       in <code>state\backup</code> (the newest 20), so you can also copy an earlier one back.</p>
       <div class="tip"><strong>Tip:</strong> for path and scheduling problems, the owner has small
-      helper scripts. One lists every folder and script of your jobs as OK or MISSING; another lists
-      every <code>CC-</code> task with its last result. Ask for them.</div>
+      helper scripts, kept in the Control Center's repository (the installer does not write them).
+      <code>tools/check_paths.py</code> lists every folder and script of your jobs as OK or MISSING;
+      <code>tools/task_status.cmd</code> lists every <code>CC-</code> task with its last result.
+      Ask the owner for them.</div>
     </div>
   </section>
 
@@ -6244,6 +6246,7 @@ dialog::backdrop { background: rgba(64, 64, 64, 0.4); }
 dialog[open] { animation: cc-rise 0.14s ease-out; }
 @keyframes cc-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 .dlg-head { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-4); padding: var(--sp-4) var(--sp-5) var(--sp-3); border-bottom: 1px solid var(--grey-1); }
+.dlg-title { display: flex; align-items: baseline; gap: var(--sp-2); }
 .dlg-head .ds-h2 { font-weight: 300; font-size: 1.35rem; }
 .dlg-body { padding: var(--sp-4) var(--sp-5); display: flex; flex-direction: column; gap: var(--sp-4); }
 .dlg-body p { white-space: pre-line; }
@@ -6599,7 +6602,7 @@ kbd {
           <option value="day">day</option>
           <option value="month">month</option>
         </select>
-        <a class="guide-link" href="/guide#period" target="_blank" rel="noopener" title="Guide: period">?</a>
+        <a class="guide-link" href="/guide#period" target="_blank" rel="noopener" title="Guide: period" aria-label="Guide: period">?</a>
         <span id="s-period-note" class="hint" hidden></span>
       </div>
       <div id="s-result" class="result" hidden></div>
@@ -6636,7 +6639,7 @@ kbd {
               <input id="j-cwd" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
               <button type="button" id="j-cwd-pick" class="ds-btn"><span class="lbl">Pick folder</span></button>
             </div>
-            <span class="hint"><a class="guide-link" href="/guide#folders" target="_blank" rel="noopener" title="Guide: folders">?</a> Paths may use the placeholders <code>{projects} {onedrive} {conda_python} %NAME%</code></span>
+            <span class="hint"><a class="guide-link" href="/guide#folders" target="_blank" rel="noopener" title="Guide: folders" aria-label="Guide: folders">?</a> Paths may use the placeholders <code>{projects} {onedrive} {conda_python} %NAME%</code></span>
           </div>
           <span>Schedule</span>
           <div class="ed-line">
@@ -6647,7 +6650,7 @@ kbd {
               <option value="day">day</option>
               <option value="month">month</option>
             </select>
-            <a class="guide-link" href="/guide#period" target="_blank" rel="noopener" title="Guide: period">?</a>
+            <a class="guide-link" href="/guide#period" target="_blank" rel="noopener" title="Guide: period" aria-label="Guide: period">?</a>
           </div>
         </div>
         <div id="j-picker-slot" class="ed-picker" hidden></div>
@@ -6730,7 +6733,10 @@ kbd {
 <dialog id="settings-dialog" aria-labelledby="set-title">
   <form id="settingsform" class="form" method="dialog">
     <div class="dlg-head">
-      <h2 id="set-title" class="ds-h2">Settings <a class="guide-link" href="/guide#settings" target="_blank" rel="noopener" title="Guide: settings">?</a></h2>
+      <div class="dlg-title">
+        <h2 id="set-title" class="ds-h2">Settings</h2>
+        <a class="guide-link" href="/guide#settings" target="_blank" rel="noopener" title="Guide: settings" aria-label="Guide: settings">?</a>
+      </div>
       <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
     </div>
     <div class="dlg-body">
@@ -8518,6 +8524,7 @@ kbd {
     $("set-readonly").hidden = writable;
     showResult("set-result", "");
     if (!$("settings-dialog").open) { $("settings-dialog").showModal(); }
+    if (writable) { $("set-projects").focus(); }
   }
 
   // The settings as the form holds them: every key as read, the form's
@@ -9558,7 +9565,7 @@ kbd {
   // A "?" link to the guide inside a check summary; it must not fold or unfold the section.
   ["pre", "post"].forEach(function (w) {
     $("j-" + w + "-sum").parentNode.appendChild(el("a", { className: "guide-link", href: "/guide#checks", target: "_blank",
-      rel: "noopener", title: "Guide: checks", text: "?", onclick: function (ev) { ev.stopPropagation(); } }));
+      rel: "noopener", title: "Guide: checks", "aria-label": "Guide: checks", text: "?", onclick: function (ev) { ev.stopPropagation(); } }));
   });
 
   $("refresh-now").addEventListener("click", refresh);
@@ -16008,8 +16015,8 @@ def main(argv):
     print()
     print("Next steps, in", target)
     print("  control-center.cmd init     (creates jobs.toml and the sign-in shortcut)")
-    print("  edit jobs.toml              (set 'projects' under [settings])")
     print("  control-center.cmd serve    (starts the UI and registers the schedules)")
+    print("  then set the Projects folder in Settings, in the page")
     return 0
 
 

@@ -1066,13 +1066,18 @@ def test_guide_image_refuses_other_names(env, tmp_path, monkeypatch):
     client, _, _, _ = env
     static = _guide_static(tmp_path, monkeypatch, b"png")
     (static / "guide" / "img" / "x.js").write_text("x")
+    # a file that really carries the trailing newline: only the name check
+    # (not a missing file) can refuse it
+    (static / "guide" / "img" / "shot-01-jobs.png\n").write_bytes(b"png")
     (static / "guide" / "img" / "shot-1-a.png").write_bytes(b"png")
     for name in ("x.js", "%2e%2e", "..%2findex.html", "shot-1-a.png",
-                 "shot-01-Jobs.png", "shot-02-missing.png"):
+                 "shot-01-Jobs.png", "shot-02-missing.png",
+                 "shot-01-jobs.png%0A"):
         status, _, _ = client.call("GET", f"/guide/img/{name}")
         assert status == 404, name
     assert client.call("GET", "/guide/img/../index.html")[0] == 404
     assert client.call("GET", "/guide/img")[0] == 404
+
 
 
 def test_guide_needs_good_host(env):
