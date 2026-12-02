@@ -543,8 +543,11 @@ class ControlCenterServer(ThreadingHTTPServer):
     allow_reuse_address = False  # a second serve on the port must fail
 
     def __init__(self, address, handler, app_dir: Path, platform: Platform,
-                 store: StateStore, now):
+                 store: StateStore, now, test_install: bool = False,
+                 conversion=None):
         super().__init__(address, handler)
+        self.test_install = test_install
+        self.conversion = conversion
         self.app_dir = app_dir
         self.platform = platform
         self.store = store
@@ -554,11 +557,12 @@ class ControlCenterServer(ThreadingHTTPServer):
 
 
 def make_server(app_dir: Path, platform: Platform, port: int | None = None,
-                now=datetime.now) -> ThreadingHTTPServer:
+                now=datetime.now, *, test_install: bool = False,
+                conversion=None) -> ThreadingHTTPServer:
     app_dir = Path(app_dir)
     store = StateStore(root=app_dir / "state",
                        machine=machine_id(platform.computer_name()),
                        pid_alive=platform.pid_alive)
     return ControlCenterServer(
         (HOST, DEFAULT_PORT if port is None else port), _Handler,
-        app_dir, platform, store, now)
+        app_dir, platform, store, now, test_install, conversion)

@@ -32,12 +32,14 @@ from datetime import datetime
 from pathlib import Path
 
 from control_center.commands import build_command, inner_command
+from control_center.convert import ConversionResult, convert_if_needed
 from control_center.config import Config, ConfigError, load_config
 from control_center.platform import Platform, current_platform, log_error
 from control_center.remind import remind
 from control_center.runner import run_job
 from control_center.scheduler import SyncResult, sync_schedules, task_python
 from control_center.state import StateStore, machine_id
+from control_center.testmode import NoTaskPlatform, is_test_install
 
 OK_OUTCOMES = ("succeeded", "no_new_data")
 SHORTCUT_NAME = "Control Center sign-in"
@@ -107,13 +109,44 @@ def _crashed(platform: Platform, state_root: Path, what: str,
     return 1
 
 
-def _init(platform: Platform, app_dir: Path) -> int:
+def _log_conversion(result: ConversionResult, state_root: Path) -> None:
+    """Append a conversion result that is not "done" to
+    state/conversion.log so a one-time message survives restarts.
+    A failure to write the log never stops the command."""
+    try:
+        state_root.mkdir(parents=True, exist_ok=True)
+        with open(state_root / "conversion.log", "a", encoding="utf-8") as f:
+            f.write(f"=== {datetime.now().isoformat(timespec='seconds')} "
+                    f"{result.state}\n{result.message}\n")
+            if result.backups:
+                f.write("backups: " + ", ".join(result.backups) + "\n")
+            f.write("\n")
+    except Exception:
+        pass
+
+
+def _convert(app_dir: Path, store: StateStore) -> ConversionResult | None:
+    """Convert a hand-written jobs.toml once, before the config is loaded.
+    Skipped when there is no jobs.toml yet (fresh install before init)."""
+    if not (app_dir / "jobs.toml").exists():
+        return None
+    result = convert_if_needed(app_dir, store, datetime.now())
+    if result.state != "done":
+        print(f"conversion {result.state}: {result.message}")
+        _log_conversion(result, app_dir / "state")
+    return result
+
+
+def _init(platform: Platform, app_dir: Path, test_install: bool = False) -> int:
     jobs = app_dir / "jobs.toml"
     if jobs.exists():
         print("kept existing jobs.toml")
     else:
         shutil.copyfile(app_dir / "jobs.example.toml", jobs)
         print("created jobs.toml from jobs.example.toml - edit it before use")
+    if test_install:
+        print("test install: no startup shortcut created")
+        return 0
     platform.create_startup_shortcut(
         name=SHORTCUT_NAME,
         target=str(task_python(Path(sys.executable))),
@@ -123,20 +156,26 @@ def _init(platform: Platform, app_dir: Path) -> int:
     return 0
 
 
-def _serve(args, platform: Platform, app_dir: Path) -> int:
+def _serve(args, platform: Platform, app_dir: Path, store: StateStore,
+           test_install: bool = False) -> int:
     port = 8790
+    conversion = _convert(app_dir, store)
     try:
         cfg = load_config(app_dir / "jobs.toml")
     except ConfigError as err:
         print(f"configuration error: {err}")  # the server shows it as well
     else:
         port = cfg.settings.port
-        try:
-            _sync(cfg, platform, app_dir)
-        except RuntimeError as err:
-            _scheduling_error(platform, err, app_dir / "state")
+        if not test_install:
+            try:
+                _sync(cfg, platform, app_dir)
+            except RuntimeError as err:
+                _scheduling_error(platform, err, app_dir / "state")
+    if test_install:
+        port += 1
     from control_center.server import make_server
-    server = make_server(app_dir, platform, port=port)
+    server = make_server(app_dir, platform, port=port,
+                         test_install=test_install, conversion=conversion)
     url = f"http://127.0.0.1:{server.server_address[1]}/"
     print(f"Control Center at {url}")
     if not args.no_browser:
@@ -157,16 +196,20 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
     app_dir = Path(app_dir) if app_dir else Path(__file__).resolve().parent.parent
     state_root = app_dir / "state"
     platform = platform or current_platform(state_root)
+    test_install = is_test_install(app_dir)
+    if test_install:
+        platform = NoTaskPlatform(platform)
     store = StateStore(root=state_root,
                        machine=machine_id(platform.computer_name()),
                        pid_alive=platform.pid_alive)
 
     if args.command == "init":
-        return _init(platform, app_dir)
+        return _init(platform, app_dir, test_install)
     if args.command == "serve":
-        return _serve(args, platform, app_dir)
+        return _serve(args, platform, app_dir, store, test_install)
 
     try:
+        _convert(app_dir, store)
         cfg = load_config(app_dir / "jobs.toml")
         if args.command == "run":
             rec = run_job(cfg, args.job, args.trigger, store, platform,
@@ -175,6 +218,9 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
                 return 0
             return 1
         if args.command == "remind":
+            if test_install:
+                print("test install: not scheduled")
+                return 0
             try:
                 _sync(cfg, platform, app_dir)
             except RuntimeError as err:
@@ -182,6 +228,9 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
             remind(cfg, store, platform, datetime.now())
             return 0
         # sync-schedules
+        if test_install:
+            print("test install: not scheduled")
+            return 0
         try:
             result = _sync(cfg, platform, app_dir)
         except RuntimeError as err:
@@ -3926,8 +3975,11 @@ class ControlCenterServer(ThreadingHTTPServer):
     allow_reuse_address = False  # a second serve on the port must fail
 
     def __init__(self, address, handler, app_dir: Path, platform: Platform,
-                 store: StateStore, now):
+                 store: StateStore, now, test_install: bool = False,
+                 conversion=None):
         super().__init__(address, handler)
+        self.test_install = test_install
+        self.conversion = conversion
         self.app_dir = app_dir
         self.platform = platform
         self.store = store
@@ -3937,14 +3989,15 @@ class ControlCenterServer(ThreadingHTTPServer):
 
 
 def make_server(app_dir: Path, platform: Platform, port: int | None = None,
-                now=datetime.now) -> ThreadingHTTPServer:
+                now=datetime.now, *, test_install: bool = False,
+                conversion=None) -> ThreadingHTTPServer:
     app_dir = Path(app_dir)
     store = StateStore(root=app_dir / "state",
                        machine=machine_id(platform.computer_name()),
                        pid_alive=platform.pid_alive)
     return ControlCenterServer(
         (HOST, DEFAULT_PORT if port is None else port), _Handler,
-        app_dir, platform, store, now)
+        app_dir, platform, store, now, test_install, conversion)
 '''
 
 FILES['control_center/state.py'] = r'''"""File-based state store: run records, logs, locks with heartbeat, seen
@@ -8001,6 +8054,46 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
     return out
 '''
 
+FILES['control_center/testmode.py'] = r'''"""Test install: a second copy of the app next to the live one.
+
+A file TEST_INSTALL in the app folder switches it on. The test install must
+never register, list or delete Task Scheduler tasks (the live install owns the
+CC- tasks and would lose them) and never create the startup shortcut.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+TEST_MARKER = "TEST_INSTALL"
+
+
+def is_test_install(app_dir: Path) -> bool:
+    return (Path(app_dir) / TEST_MARKER).is_file()
+
+
+class NoTaskPlatform:
+    """Wraps a Platform; task and shortcut calls do nothing, the rest
+    delegates."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def register_task(self, spec) -> None:
+        return None
+
+    def delete_task(self, name: str) -> None:
+        return None
+
+    def list_tasks(self, prefix: str) -> list[str]:
+        return []
+
+    def create_startup_shortcut(self, *args, **kwargs) -> None:
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+'''
+
 FILES['control_center/ui_jobs.py'] = r'''"""Jobs added on the page, kept in jobs.ui.toml: one Python script, or
 several that run one after another (each only when the one before succeeded).
 
@@ -8385,7 +8478,13 @@ steps = [
 NEVER_OVERWRITE = {"jobs.toml"}
 
 
+TEST_NOTE = ("Test install: never registers Task Scheduler tasks or the "
+             "startup shortcut. Delete this file to make it a live install.")
+
+
 def main(argv):
+    test = "--test" in argv
+    argv = [a for a in argv if a != "--test"]
     target = Path(argv[0]) if argv else Path(__file__).resolve().parent
     target.mkdir(parents=True, exist_ok=True)
     for key, text in sorted(FILES.items()):
@@ -8406,6 +8505,15 @@ def main(argv):
     launcher = target / "control-center.cmd"
     launcher.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii", "replace"))
     print("wrote", launcher)
+    if test:
+        (target / "TEST_INSTALL").write_text(TEST_NOTE + "\n", encoding="ascii")
+        print("wrote", target / "TEST_INSTALL")
+        print()
+        print("Test install, next steps, in", target)
+        print("  copy jobs.toml and jobs.ui.toml from the live folder here")
+        print("  control-center.cmd serve    (serves on the live port + 1; "
+              "schedules are off)")
+        return 0
     print()
     print("Next steps, in", target)
     print("  control-center.cmd init     (creates jobs.toml and the sign-in shortcut)")

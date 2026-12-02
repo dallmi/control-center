@@ -38,7 +38,13 @@ FOOTER = r'''
 NEVER_OVERWRITE = {"jobs.toml"}
 
 
+TEST_NOTE = ("Test install: never registers Task Scheduler tasks or the "
+             "startup shortcut. Delete this file to make it a live install.")
+
+
 def main(argv):
+    test = "--test" in argv
+    argv = [a for a in argv if a != "--test"]
     target = Path(argv[0]) if argv else Path(__file__).resolve().parent
     target.mkdir(parents=True, exist_ok=True)
     for key, text in sorted(FILES.items()):
@@ -59,6 +65,15 @@ def main(argv):
     launcher = target / "control-center.cmd"
     launcher.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii", "replace"))
     print("wrote", launcher)
+    if test:
+        (target / "TEST_INSTALL").write_text(TEST_NOTE + "\n", encoding="ascii")
+        print("wrote", target / "TEST_INSTALL")
+        print()
+        print("Test install, next steps, in", target)
+        print("  copy jobs.toml and jobs.ui.toml from the live folder here")
+        print("  control-center.cmd serve    (serves on the live port + 1; "
+              "schedules are off)")
+        return 0
     print()
     print("Next steps, in", target)
     print("  control-center.cmd init     (creates jobs.toml and the sign-in shortcut)")
