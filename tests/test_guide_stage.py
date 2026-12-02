@@ -94,3 +94,48 @@ def test_stage_is_deterministic(tmp_path):
     assert fa == fb
     for rel in fa:
         assert (a / rel).read_bytes() == (b / rel).read_bytes(), rel
+
+
+def test_run_button_spawns_nothing(tmp_path, monkeypatch):
+    import subprocess
+    import threading
+    import urllib.request
+
+    for k, v in guide_stage.ENV.items():
+        monkeypatch.setenv(k, v)
+    folder = _stage(tmp_path)
+    plat = guide_stage.staging_platform(folder / "state")
+    from control_center.server import make_server
+    server = make_server(folder, plat, port=0, now=lambda: NOW)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    before = len(_records(folder))
+
+    def no_popen(*a, **k):
+        raise AssertionError("a process was started")
+    monkeypatch.setattr(subprocess, "Popen", no_popen)
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{server.server_address[1]}"
+            "/api/jobs/newsletter_statistics/run", data=b"{}", method="POST")
+        req.add_header("X-Control-Center", "1")
+        with urllib.request.urlopen(req) as r:
+            assert r.status == 202
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(plat.spawned) == 1
+    assert len(_records(folder)) == before
+
+
+def test_restage_leaves_one_running_record(tmp_path):
+    guide_stage.stage(tmp_path, NOW, 111)
+    guide_stage.stage(tmp_path, NOW, PID)
+    running = [r for r in _records(tmp_path) if r["outcome"] == "running"]
+    assert len(running) == 1 and running[0]["pid"] == PID
+
+
+def test_every_job_has_a_last_run(tmp_path):
+    folder = _stage(tmp_path)
+    cfg = load_config(folder / "jobs.toml", env=ENV)
+    seen = {r["job_id"] for r in _records(folder)}
+    assert seen == {j.id for j in cfg.jobs}

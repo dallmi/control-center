@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import shutil
 import sys
 from datetime import datetime, time, timedelta
 from pathlib import Path
@@ -244,6 +245,9 @@ def stage(folder: Path, now: datetime, running_pid: int) -> None:
     """Write jobs.toml and state/ into `folder` (never runs anything)."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
+    # a restage starts clean: only a previous stage's own files go
+    shutil.rmtree(folder / "state", ignore_errors=True)
+    (folder / "jobs.toml").unlink(missing_ok=True)
     today = now.date()
     holiday = today + timedelta(days=23)
     while holiday.weekday() >= 5:
@@ -256,7 +260,7 @@ def stage(folder: Path, now: datetime, running_pid: int) -> None:
                        platform.pid_alive)
     s = _Seeder(store, cfg, now)
     hol = cfg.settings.holidays
-    for n in range(27, -1, -1):
+    for n in range(35, -1, -1):
         d = today - timedelta(days=n)
         business = is_business_day(d, hol)
         if business:
@@ -292,6 +296,23 @@ def stage(folder: Path, now: datetime, running_pid: int) -> None:
     s.running("campaign_performance", running_pid)
 
 
+def staging_platform(state_root: Path):
+    """The platform of the staging server: no tasks (NoTaskPlatform) and no
+    process is ever started, so the page's Run button does nothing."""
+    from control_center.testmode import NoTaskPlatform
+
+    class StagingPlatform(NoTaskPlatform):
+        def __init__(self, inner):
+            super().__init__(inner)
+            self.spawned = []
+
+        def spawn_detached(self, argv, cwd) -> int:
+            self.spawned.append((list(argv), cwd))
+            return 0
+
+    return StagingPlatform(current_platform(state_root))
+
+
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("folder")
@@ -313,8 +334,7 @@ def main(argv: list[str]) -> int:
     for k, v in ENV.items():
         os.environ.setdefault(k, v)
     from control_center.server import make_server
-    from control_center.testmode import NoTaskPlatform
-    platform = NoTaskPlatform(current_platform(folder / "state"))
+    platform = staging_platform(folder / "state")
     clock = (lambda: now) if args.now else datetime.now
     server = make_server(folder, platform, port=args.serve, now=clock)
     print(f"READY http://127.0.0.1:{server.server_address[1]}/", flush=True)
