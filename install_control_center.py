@@ -9,10 +9,12 @@ jobs should use (the Conda "Analytics" python):
 
 Safe to re-run to update: jobs.toml and state/ are never touched.
 """
+import base64
 import sys
 from pathlib import Path
 
 FILES = {}
+BINARY = {}
 
 FILES['control_center/__init__.py'] = r''''''
 
@@ -9250,6 +9252,11 @@ def main(argv):
         path = target.joinpath(*key.split("/"))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(text.encode("ascii"))
+        print("wrote", path)
+    for key, b64 in sorted(BINARY.items()):
+        path = target.joinpath(*key.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(base64.b64decode(b64))
         print("wrote", path)
     # The launcher pins the interpreter that ran this installer. cmd.exe needs
     # CRLF line endings.

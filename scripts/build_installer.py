@@ -27,10 +27,12 @@ jobs should use (the Conda "Analytics" python):
 
 Safe to re-run to update: jobs.toml and state/ are never touched.
 """
+import base64
 import sys
 from pathlib import Path
 
 FILES = {}
+BINARY = {}
 '''
 
 FOOTER = r'''
@@ -53,6 +55,11 @@ def main(argv):
         path = target.joinpath(*key.split("/"))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(text.encode("ascii"))
+        print("wrote", path)
+    for key, b64 in sorted(BINARY.items()):
+        path = target.joinpath(*key.split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(base64.b64decode(b64))
         print("wrote", path)
     # The launcher pins the interpreter that ran this installer. cmd.exe needs
     # CRLF line endings.
@@ -92,6 +99,7 @@ def bundled_files() -> dict[str, str]:
     Caches and dotfiles (.DS_Store and the like) are left out."""
     paths = [p for p in (ROOT / "control_center").rglob("*")
              if p.is_file() and "__pycache__" not in p.parts
+             and p.suffix != ".png"
              and not any(part.startswith(".")
                          for part in p.relative_to(ROOT).parts)]
     paths.append(ROOT / "jobs.example.toml")
@@ -105,8 +113,20 @@ def bundled_files() -> dict[str, str]:
     return dict(sorted(files.items()))
 
 
+def bundled_binaries() -> dict[str, bytes]:
+    """Installer key (posix path) -> bytes of every PNG under control_center/static
+    (dotfiles left out)."""
+    static = ROOT / "control_center" / "static"
+    paths = [p for p in static.rglob("*.png")
+             if p.is_file() and not any(part.startswith(".")
+                                        for part in p.relative_to(ROOT).parts)]
+    return {p.relative_to(ROOT).as_posix(): p.read_bytes()
+            for p in sorted(paths)}
+
+
 def render() -> str:
-    return render_installer(bundled_files(), HEADER, FOOTER)
+    return render_installer(bundled_files(), HEADER, FOOTER,
+                            bundled_binaries())
 
 
 def main(argv) -> int:
