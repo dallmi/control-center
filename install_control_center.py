@@ -5120,6 +5120,13 @@ button { font-family: var(--font-sans); }
 }
 .icon-btn:hover { background: var(--surface); color: var(--black); }
 #help-open { font-size: 0.95rem; font-weight: 600; }
+.guide-link {
+  display: inline-flex; align-items: center; justify-content: center; width: 1.1rem; height: 1.1rem; margin-left: 0.4rem;
+  border: 1px solid var(--grey-2); border-radius: 50%; font-size: 0.65rem; font-weight: 600; line-height: 1;
+  color: var(--grey-4); text-decoration: none; vertical-align: middle;
+}
+.guide-link:hover { background: var(--surface); color: var(--black); }
+#guide-open { text-decoration: none; }
 .icon-btn:disabled { color: var(--grey-1); cursor: default; background: var(--white); }
 .link-btn { background: none; border: 0; padding: 0; font-size: inherit; color: var(--info); cursor: pointer; }
 .link-btn:hover { text-decoration: underline; }
@@ -5571,6 +5578,7 @@ kbd {
     </span>
     <button type="button" id="refresh-now" class="icon-btn" title="Refresh now" aria-label="Refresh now"></button>
     <button type="button" id="settings-open" class="ds-btn" title="Settings of the Control Center">Settings</button>
+    <a id="guide-open" class="ds-btn" href="/guide" target="_blank" rel="noopener" title="The user guide, in a new tab">Guide</a>
     <button type="button" id="help-open" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
   </div>
 </header>
@@ -5744,6 +5752,7 @@ kbd {
           <option value="day">day</option>
           <option value="month">month</option>
         </select>
+        <a class="guide-link" href="/guide#period" target="_blank" rel="noopener" title="Guide: period">?</a>
         <span id="s-period-note" class="hint" hidden></span>
       </div>
       <div id="s-result" class="result" hidden></div>
@@ -5780,7 +5789,7 @@ kbd {
               <input id="j-cwd" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
               <button type="button" id="j-cwd-pick" class="ds-btn"><span class="lbl">Pick folder</span></button>
             </div>
-            <span class="hint">Paths may use the placeholders <code>{projects} {onedrive} {conda_python} %NAME%</code></span>
+            <span class="hint"><a class="guide-link" href="/guide#folders" target="_blank" rel="noopener" title="Guide: folders">?</a> Paths may use the placeholders <code>{projects} {onedrive} {conda_python} %NAME%</code></span>
           </div>
           <span>Schedule</span>
           <div class="ed-line">
@@ -5791,6 +5800,7 @@ kbd {
               <option value="day">day</option>
               <option value="month">month</option>
             </select>
+            <a class="guide-link" href="/guide#period" target="_blank" rel="noopener" title="Guide: period">?</a>
           </div>
         </div>
         <div id="j-picker-slot" class="ed-picker" hidden></div>
@@ -5808,12 +5818,12 @@ kbd {
         </div>
 
         <details id="j-pre-box" class="ed-fold">
-          <summary id="j-pre-sum">Checks before a run</summary>
+          <summary><span id="j-pre-sum">Checks before a run</span></summary>
           <ul id="j-pre" class="ed-checks"></ul>
           <button type="button" id="j-pre-add" class="ds-btn"><span class="lbl">Check</span></button>
         </details>
         <details id="j-post-box" class="ed-fold">
-          <summary id="j-post-sum">Checks after a run</summary>
+          <summary><span id="j-post-sum">Checks after a run</span></summary>
           <ul id="j-post" class="ed-checks"></ul>
           <button type="button" id="j-post-add" class="ds-btn"><span class="lbl">Check</span></button>
         </details>
@@ -5873,7 +5883,7 @@ kbd {
 <dialog id="settings-dialog" aria-labelledby="set-title">
   <form id="settingsform" class="form" method="dialog">
     <div class="dlg-head">
-      <h2 id="set-title" class="ds-h2">Settings</h2>
+      <h2 id="set-title" class="ds-h2">Settings <a class="guide-link" href="/guide#settings" target="_blank" rel="noopener" title="Guide: settings">?</a></h2>
       <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
     </div>
     <div class="dlg-body">
@@ -5924,6 +5934,7 @@ kbd {
       <span><kbd>D</kbd> <kbd>W</kbd> <kbd>M</kbd></span><span>Show a day, a week or a month</span>
       <span><kbd>T</kbd></span><span>Back to today</span>
       <span><kbd>?</kbd></span><span>Show this list</span>
+      <span>Guide</span><span>The full user guide: Guide (top right)</span>
     </div>
   </div>
 </dialog>
@@ -8695,6 +8706,12 @@ kbd {
   Array.prototype.forEach.call(document.querySelectorAll(".icon-btn.dlg-close"), function (b) { b.appendChild(icon("close")); });
   Array.prototype.forEach.call(document.querySelectorAll(".dlg-close"), function (b) {
     b.addEventListener("click", function () { b.closest("dialog").close(); });
+  });
+
+  // A "?" link to the guide inside a check summary; it must not fold or unfold the section.
+  ["pre", "post"].forEach(function (w) {
+    $("j-" + w + "-sum").parentNode.appendChild(el("a", { className: "guide-link", href: "/guide#checks", target: "_blank",
+      rel: "noopener", title: "Guide: checks", text: "?", onclick: function (ev) { ev.stopPropagation(); } }));
   });
 
   $("refresh-now").addEventListener("click", refresh);
