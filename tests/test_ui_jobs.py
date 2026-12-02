@@ -1,7 +1,5 @@
-import ntpath
 import os
 import tomllib
-import types
 
 import pytest
 
@@ -345,30 +343,6 @@ def test_validate_rejects_control_characters(tmp_path, bad):
 
 def test_validate_allows_tab(tmp_path):
     validate(_script(tmp_path, "x.py"), "A\tB", "--a\tb")
-
-
-@pytest.mark.parametrize("path, projects, expected", [
-    # drive letter and folder case differ
-    ("d:\\projects\\Rep\\x.py", "D:\\Projects",
-     "{projects}\\Rep\\x.py"),
-    # trailing separator in the setting: it is part of the expansion
-    ("D:\\Projects\\Rep\\x.py", "D:\\Projects\\",
-     "{projects}Rep\\x.py"),
-    ("D:\\Projects", "D:\\Projects\\", "{projects}"),
-    # a sibling folder sharing the prefix is outside
-    ("D:\\Projects2\\x.py", "D:\\Projects", "D:\\Projects2\\x.py"),
-    # UNC path in different case
-    ("\\\\SRV\\share\\proj\\a\\x.py", "\\\\srv\\Share\\Proj",
-     "{projects}\\a\\x.py"),
-    # another drive stays absolute
-    ("E:\\Projects\\x.py", "D:\\Projects", "E:\\Projects\\x.py"),
-])
-def test_projects_placeholder_windows_rules(monkeypatch, path, projects,
-                                            expected):
-    from control_center import ui_jobs
-    monkeypatch.setattr(ui_jobs, "os",
-                        types.SimpleNamespace(path=ntpath, sep="\\"))
-    assert ui_jobs._with_placeholder(path, projects) == expected
 
 
 def test_conflicts_are_ui_file_conflicts(tmp_path):

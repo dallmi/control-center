@@ -18,6 +18,7 @@ from control_center.config import (
     MAX_PAUSE_SECONDS, UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
     format_schedule, load_config,
 )
+from control_center.config_doc import _with_placeholder, make_id, toml_str
 from control_center.state import _write_atomic
 
 KEEP_BACKUPS = 20
@@ -77,18 +78,6 @@ def page_job(job: Job) -> PageJob:
                    tuple(scripts[1:]), job.pause_seconds)
 
 
-def make_id(stem: str, taken: set[str]) -> str:
-    """A job id from a file stem, unique among `taken`."""
-    base = re.sub(r"[^a-z0-9_-]", "_", stem.lower()).strip("_") or "job"
-    low = {t.lower() for t in taken}  # Task Scheduler/NTFS ignore case
-    if base not in low:
-        return base
-    n = 2
-    while f"{base}_{n}" in low:
-        n += 1
-    return f"{base}_{n}"
-
-
 def validate(script: str, name: str, args: str) -> None:
     """Raise ConfigError unless the page may save this one-script job."""
     validate_name(name)
@@ -134,44 +123,6 @@ def validate_script(script: str, args: str) -> None:
 
 # ---------------------------------------------------------------- render
 
-def _toml_str(s: str) -> str:
-    """A TOML string that tomllib reads back as exactly `s`."""
-    if not any(c == "'" or ord(c) < 0x20 or ord(c) == 0x7F for c in s):
-        return f"'{s}'"
-    out = []
-    for c in s:
-        if c in '"\\':
-            out.append("\\" + c)
-        elif c == "\t":
-            out.append("\\t")
-        elif c == "\n":
-            out.append("\\n")
-        elif c == "\r":
-            out.append("\\r")
-        elif ord(c) < 0x20 or ord(c) == 0x7F:
-            out.append(f"\\u{ord(c):04X}")
-        else:
-            out.append(c)
-    return '"' + "".join(out) + '"'
-
-
-def _with_placeholder(path: str, projects: str) -> str:
-    """`path` written as {projects}... when it lies in that folder."""
-    path = os.path.normpath(path)
-    proj = os.path.normpath(projects)
-    key, proj_key = os.path.normcase(path), os.path.normcase(proj)
-    if key == proj_key:
-        return "{projects}"
-    head = proj_key if proj_key.endswith(os.sep) else proj_key + os.sep
-    if not key.startswith(head):
-        return path
-    rest = path[len(head):]
-    # {projects} expands to the setting as written; add the separator only
-    # when the setting does not end with one.
-    sep = "" if projects.endswith(("\\", "/")) else os.sep
-    return "{projects}" + sep + rest
-
-
 def render(jobs: list[PageJob], projects: str) -> str:
     """The whole jobs.ui.toml for these jobs."""
     blocks = [HEADER]
@@ -194,17 +145,17 @@ def render(jobs: list[PageJob], projects: str) -> str:
             used.add(step_name)
             # Each script runs in its own folder, as a one-script job does.
             own = (f", cwd = "
-                   f"{_toml_str(_with_placeholder(os.path.dirname(s.path), projects))}"
+                   f"{toml_str(_with_placeholder(os.path.dirname(s.path), projects))}"
                    if several else "")
-            steps.append(f"  {{ name = {_toml_str(step_name)}, "
-                         f"cmd = {_toml_str(cmd)}{own} }},\n")
+            steps.append(f"  {{ name = {toml_str(step_name)}, "
+                         f"cmd = {toml_str(cmd)}{own} }},\n")
         pause = (f"pause_seconds = {j.pause_seconds}\n"
                  if several and j.pause_seconds else "")
         blocks.append(
             "\n[[job]]\n"
-            f"id       = {_toml_str(j.id)}\n"
-            f"name     = {_toml_str(j.name)}\n"
-            f"cwd      = {_toml_str(cwd)}\n"
+            f"id       = {toml_str(j.id)}\n"
+            f"name     = {toml_str(j.name)}\n"
+            f"cwd      = {toml_str(cwd)}\n"
             f"period   = '{period}'\n"
             f"schedule = {format_schedule(j.schedule)}\n"
             + pause +

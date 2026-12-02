@@ -1,0 +1,372 @@
+import copy
+import hashlib
+import ntpath
+import re
+import tomllib
+import types
+
+import pytest
+
+from control_center.config import PAGE_HEADER, ConfigError, load_config
+from control_center.config_doc import (
+    VersionConflict, add_job, delete_job, make_id, read_doc, render,
+    replace_job, replace_settings, save, set_schedule, toml_str,
+)
+
+ENV = {}  # hermetic: no OneDrive, no %NAME% from the machine
+
+
+def _doc():
+    return {
+        "settings": {
+            "projects": "D:\\Projects",
+            "conda_root": "%LOCALAPPDATA%\\Anaconda",
+            "conda_env": "Analytics",
+            "remind_at": "08:30",
+            "port": 8790,
+            "holidays": ["2026-12-25"],
+        },
+        "jobs": [
+            {"id": "a", "name": "A", "cwd": "{projects}\\a", "period": "day",
+             "schedule": "manual",
+             "steps": [{"name": "Go", "cmd": "echo a"}]},
+            {"id": "b", "name": "B", "group": "g", "cwd": "{projects}\\b",
+             "period": "month",
+             "schedule": {"business_day": 1, "times": ["16:55"]},
+             "remind_from_day": 5, "pause_seconds": 10,
+             "vars": {"KEY": "{conda_python}"},
+             "steps": [
+                 {"name": "One", "cmd": "python one.py",
+                  "expect_output": "OK"},
+                 {"name": "Two", "cmd": "python two.py", "cwd": "sub"},
+             ],
+             "pre": [{"check": "new_file", "glob": "in\\*.xlsx",
+                      "kind": "input",
+                      "name_period": "X_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})"}],
+             "post": [{"check": "modified", "path": "out\\x.parquet"}],
+             "follow_up": "Tell someone.",
+             "notes": "first line\nsecond line"},
+        ],
+    }
+
+
+def _write(tmp_path, doc=None):
+    path = tmp_path / "jobs.toml"
+    path.write_text(render(doc or _doc()), encoding="utf-8", newline="\n")
+    return path
+
+
+# ---------------------------------------------------------------- read/render
+
+def test_render_round_trip(tmp_path):
+    text = render(_doc())
+    assert text.startswith(PAGE_HEADER + "\n[settings]\n")
+    path = _write(tmp_path)
+    doc, _ = read_doc(path)
+    assert doc == _doc()
+    assert render(doc) == text
+    cfg = load_config(path, env=ENV)
+    assert [j.id for j in cfg.jobs] == ["a", "b"]
+
+
+def test_placeholders_kept_verbatim(tmp_path):
+    doc = _doc()
+    doc["jobs"][0]["cwd"] = "{projects}\\x"
+    doc["jobs"][0]["steps"][0]["cmd"] = "%APPDATA%\\y.ps1"
+    path = _write(tmp_path, doc)
+    text = path.read_text(encoding="utf-8")
+    assert "cwd      = '{projects}\\x'" in text
+    assert "cmd = '%APPDATA%\\y.ps1'" in text
+    back, _ = read_doc(path)
+    assert back["jobs"][0]["cwd"] == "{projects}\\x"
+    assert back["jobs"][0]["steps"][0]["cmd"] == "%APPDATA%\\y.ps1"
+    assert back["settings"]["conda_root"] == "%LOCALAPPDATA%\\Anaconda"
+
+
+def test_tricky_strings_round_trip(tmp_path):
+    notes = 'a\nb\\c"""d'
+    doc = _doc()
+    job = doc["jobs"][0]
+    job["name"] = "it's"
+    job["cwd"] = "C:\\dir\\"
+    job["notes"] = notes
+    job["follow_up"] = 'say "hi"\tnow'
+    job["steps"][0]["cmd"] = "it's C:\\dir\\"
+    path = _write(tmp_path, doc)
+    back, _ = read_doc(path)
+    assert back["jobs"][0]["name"] == "it's"
+    assert back["jobs"][0]["cwd"] == "C:\\dir\\"
+    assert back["jobs"][0]["notes"] == notes
+    assert back["jobs"][0]["follow_up"] == 'say "hi"\tnow'
+    assert back["jobs"][0]["steps"][0]["cmd"] == "it's C:\\dir\\"
+    assert render(back) == render(doc)
+
+
+@pytest.mark.parametrize("s", [
+    "", "plain", "it's", "C:\\dir\\", "a\nb", "\r\n", 'q"uote', "x\x01y",
+    "\x7f", "'''", '"""', "\u00e4\u00f6\u00fc",
+])
+def test_toml_str_reads_back(s):
+    assert tomllib.loads(f"v = {toml_str(s)}")["v"] == s
+
+
+@pytest.mark.parametrize("notes", [
+    "", "\n", "\nlead", "trail\n", 'end"', 'end""', '"""', "\\", "a\r\nb",
+    "tab\there", "x\x01y",
+])
+def test_notes_read_back(tmp_path, notes):
+    doc = _doc()
+    doc["jobs"][0]["notes"] = notes
+    back, _ = read_doc(_write(tmp_path, doc))
+    assert back["jobs"][0].get("notes", "") == notes
+
+
+def test_hand_file_bom_crlf_dates(tmp_path):
+    p = tmp_path / "jobs.toml"
+    text = ("[settings]\r\n"
+            "projects = 'D:\\Projects'\r\n"
+            "conda_root = 'D:\\Tools\\Anaconda'\r\n"
+            "conda_env = 'Analytics'\r\n"
+            "holidays = [2026-12-25]\r\n")
+    p.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+    doc, version = read_doc(p)
+    assert doc["settings"]["holidays"] == ["2026-12-25"]
+    assert "holidays   = ['2026-12-25']" in render(doc)
+    assert version == hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def test_read_doc_refuses_invalid_toml(tmp_path):
+    p = tmp_path / "jobs.toml"
+    p.write_text("[settings\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="invalid TOML"):
+        read_doc(p)
+    with pytest.raises(ConfigError, match="cannot read"):
+        read_doc(tmp_path / "missing.toml")
+
+
+def test_key_order_and_defaults_omitted():
+    job = {
+        "notes": "", "follow_up": "", "post": [], "pre": [], "vars": {},
+        "pause_seconds": 0, "steps": [{"cmd": "echo", "name": "S"}],
+        "schedule": {"times": ["07:30"], "days": "business"},
+        "period": "day", "cwd": "{projects}", "name": "N", "id": "n",
+        "remind_from_day": None,
+    }
+    doc = {"settings": _doc()["settings"], "jobs": [job]}
+    block = render(doc).split("[[job]]\n", 1)[1]
+    assert block.splitlines() == [
+        "id       = 'n'",
+        "name     = 'N'",
+        "cwd      = '{projects}'",
+        "period   = 'day'",
+        "schedule = { days = 'business', times = ['07:30'] }",
+        "steps = [",
+        "  { name = 'S', cmd = 'echo' },",
+        "]",
+    ]
+
+
+def test_key_order_full_job():
+    doc = _doc()
+    doc["jobs"][1]["vars"]["odd key"] = "w"
+    doc["jobs"][1]["post"][0]["kind"] = "blocking"
+    block = render(doc).split("[[job]]\n")[2]
+    assert block.splitlines() == [
+        "id       = 'b'",
+        "name     = 'B'",
+        "group    = 'g'",
+        "cwd      = '{projects}\\b'",
+        "period   = 'month'",
+        "schedule = { business_day = 1, times = ['16:55'] }",
+        "remind_from_day = 5",
+        "pause_seconds = 10",
+        "vars     = { KEY = '{conda_python}', 'odd key' = 'w' }",
+        "steps = [",
+        "  { name = 'One', cmd = 'python one.py', expect_output = 'OK' },",
+        "  { name = 'Two', cmd = 'python two.py', cwd = 'sub' },",
+        "]",
+        "pre = [",
+        "  { check = 'new_file', glob = 'in\\*.xlsx', kind = 'input', "
+        "name_period = 'X_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})' },",
+        "]",
+        "post = [",
+        "  { check = 'modified', path = 'out\\x.parquet' },",
+        "]",
+        "follow_up = 'Tell someone.'",
+        'notes = """',
+        'first line',
+        'second line"""',
+    ]
+
+
+def test_settings_layout():
+    head = render(_doc()).split("\n[[job]]")[0]
+    assert head.splitlines() == [
+        PAGE_HEADER.rstrip("\n"),
+        "",
+        "[settings]",
+        "projects   = 'D:\\Projects'",
+        "conda_root = '%LOCALAPPDATA%\\Anaconda'",
+        "conda_env  = 'Analytics'",
+        "remind_at  = '08:30'",
+        "port       = 8790",
+        "holidays   = ['2026-12-25']",
+    ]
+
+
+# ---------------------------------------------------------------- save
+
+def test_save_refuses_stale_version(tmp_path):
+    path = _write(tmp_path)
+    before = path.read_bytes()
+    doc, _ = read_doc(path)
+    with pytest.raises(VersionConflict):
+        save(path, doc, "0" * 64, tmp_path / "backup")
+    assert path.read_bytes() == before
+    assert not (tmp_path / "backup").exists()
+
+
+def test_save_refuses_invalid_doc(tmp_path):
+    path = _write(tmp_path)
+    before = path.read_bytes()
+    doc, version = read_doc(path)
+    doc["jobs"][0]["steps"] = []
+    with pytest.raises(ConfigError, match="steps must be a non-empty list"):
+        save(path, doc, version, tmp_path / "backup")
+    assert path.read_bytes() == before
+    assert not (tmp_path / "backup").exists()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["jobs.toml"]
+
+
+def test_save_backs_up_and_prunes(tmp_path):
+    path = _write(tmp_path)
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    keep = ["jobs-before-page-20261201-120000.toml",
+            "jobs.ui-before-page-20261201-120000.toml",
+            "jobs.ui-20261201-120000.toml", "notes.txt"]
+    for name in keep:
+        (backup / name).write_text("x", encoding="utf-8")
+    doc, version = read_doc(path)
+    for i in range(22):
+        doc = replace_settings(doc, {**doc["settings"], "port": 9000 + i})
+        version = save(path, doc, version, backup)
+    made = sorted(p.name for p in backup.glob("jobs-*.toml")
+                  if not p.name.startswith("jobs-before-page-"))
+    assert len(made) == 20
+    for name in keep:
+        assert (backup / name).exists()
+    # the newest backup holds the file as it was before the last save
+    def key(name):
+        m = re.fullmatch(r"jobs-(\d{8}-\d{6})(?:-(\d+))?\.toml", name)
+        assert m, name
+        return m.group(1), int(m.group(2) or 1)
+    newest = max(made, key=key)
+    assert "port       = 9020\n" in (backup / newest).read_text(
+        encoding="utf-8")
+
+
+def test_save_returns_new_version(tmp_path):
+    path = _write(tmp_path)
+    doc, version = read_doc(path)
+    doc["jobs"][0]["name"] = "Renamed"
+    new = save(path, doc, version, tmp_path / "backup")
+    assert new == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert new != version
+    assert read_doc(path) == (doc, new)
+    assert load_config(path, env=ENV).job("a").name == "Renamed"
+
+
+# ---------------------------------------------------------------- edits
+
+def test_add_job_refuses_case_clash():
+    doc = _doc()
+    doc["jobs"][0]["id"] = "cplan"
+    job = {"id": "CPLAN", "name": "C", "cwd": "{projects}", "period": "day",
+           "steps": [{"name": "S", "cmd": "echo"}]}
+    with pytest.raises(ConfigError, match="CPLAN"):
+        add_job(doc, job)
+
+
+def test_add_job_makes_id_and_leaves_doc_alone():
+    doc = _doc()
+    before = copy.deepcopy(doc)
+    job = {"name": "A", "cwd": "{projects}", "period": "day",
+           "steps": [{"name": "S", "cmd": "echo"}]}
+    new = add_job(doc, job)
+    assert doc == before
+    assert "id" not in job
+    assert new["jobs"][-1]["id"] == "a_2"
+    assert new["jobs"][:-1] == before["jobs"]
+
+
+def test_replace_job_keeps_id():
+    doc = _doc()
+    job = dict(doc["jobs"][0], name="New")
+    new = replace_job(doc, "a", job)
+    assert new["jobs"][0]["name"] == "New"
+    assert doc["jobs"][0]["name"] == "A"
+    with pytest.raises(ConfigError, match="id"):
+        replace_job(doc, "a", dict(job, id="z"))
+    with pytest.raises(KeyError):
+        replace_job(doc, "nope", job)
+
+
+def test_set_schedule_writes_period():
+    doc = _doc()
+    new = set_schedule(doc, "a", {"business_day": 1, "times": ["16:55"]},
+                       "month")
+    job = new["jobs"][0]
+    assert job["period"] == "month"
+    assert job["schedule"] == {"business_day": 1, "times": ["16:55"]}
+    assert doc["jobs"][0]["schedule"] == "manual"
+    assert "schedule = { business_day = 1, times = ['16:55'] }" in \
+        render(new).split("[[job]]")[1]
+    with pytest.raises(KeyError):
+        set_schedule(doc, "nope", "manual", "day")
+
+
+def test_delete_unknown_job_raises_keyerror():
+    doc = _doc()
+    with pytest.raises(KeyError):
+        delete_job(doc, "nope")
+    new = delete_job(doc, "a")
+    assert [j["id"] for j in new["jobs"]] == ["b"]
+    assert len(doc["jobs"]) == 2
+
+
+def test_replace_settings():
+    doc = _doc()
+    new = replace_settings(doc, {**doc["settings"], "remind_at": "09:00"})
+    assert new["settings"]["remind_at"] == "09:00"
+    assert doc["settings"]["remind_at"] == "08:30"
+    assert new["jobs"] == doc["jobs"]
+
+
+def test_make_id():
+    assert make_id("Export Report", set()) == "export_report"
+    assert make_id("report", {"Report"}) == "report_2"
+
+
+@pytest.mark.parametrize("path, projects, expected", [
+    # drive letter and folder case differ
+    ("d:\\projects\\Rep\\x.py", "D:\\Projects",
+     "{projects}\\Rep\\x.py"),
+    # trailing separator in the setting: it is part of the expansion
+    ("D:\\Projects\\Rep\\x.py", "D:\\Projects\\",
+     "{projects}Rep\\x.py"),
+    ("D:\\Projects", "D:\\Projects\\", "{projects}"),
+    # a sibling folder sharing the prefix is outside
+    ("D:\\Projects2\\x.py", "D:\\Projects", "D:\\Projects2\\x.py"),
+    # UNC path in different case
+    ("\\\\SRV\\share\\proj\\a\\x.py", "\\\\srv\\Share\\Proj",
+     "{projects}\\a\\x.py"),
+    # another drive stays absolute
+    ("E:\\Projects\\x.py", "D:\\Projects", "E:\\Projects\\x.py"),
+])
+def test_projects_placeholder_windows_rules(monkeypatch, path, projects,
+                                            expected):
+    from control_center import config_doc
+    monkeypatch.setattr(config_doc, "os",
+                        types.SimpleNamespace(path=ntpath, sep="\\"))
+    assert config_doc._with_placeholder(path, projects) == expected
