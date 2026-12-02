@@ -176,3 +176,98 @@ def test_page_links_to_the_guide():
     for a in ["checks", "period", "folders", "settings"]:
         assert f'/guide#{a}' in html
     assert html.count('class="guide-link"') + html.count('"guide-link"') >= 5
+
+
+# ---------------------------------------------------------------- outputs
+
+def _function_body(html: str, name: str) -> str:
+    start = html.index(f"function {name}(")
+    return html[start:html.index("\n  }\n", start)]
+
+
+def test_page_has_outputs_section_and_delivery_dialog():
+    html = PAGE.read_text(encoding="ascii")
+    assert '<div id="outputs" class="part"' in html
+    assert '<h3 class="ds-h3">Outputs</h3>' in html
+    assert '<dialog id="output-dialog"' in html
+    # the endpoints of the section and the dialog
+    for marker in ['"/outputs"', '"/outputs/preview"', '"/deliver"',
+                   "/api/pick-folder", "/api/config/jobs/"]:
+        assert marker in html
+
+
+def test_page_uses_the_exact_output_copy():
+    html = PAGE.read_text(encoding="ascii")
+    for label in ["Outputs", "Deliver to", "Versions", "Newest only",
+                  "Keep history", "Subfolder", "Date", "Run date",
+                  "Date from source folder", "How", "Copy",
+                  "Add folder to watch", "Deliver again"]:
+        assert f">{label}<" in html or f'"{label}"' in html, label
+    for text in [
+        "Run the job once to see what it produces.",
+        "From the next run, the script writes here directly; the files "
+        "will no longer appear in ",
+        "If a later step of this job reads these files from the old place, "
+        "choose Copy.",
+        "A later step reads from here, so this output is copied.",
+        "setting had no effect - copied instead",
+        '"Succeeded - "', '" not delivered"',
+        '"Written by the latest run ("',
+        '" files move too:"', '"This replaces the check: "',
+        '"written out in "', '", line "',
+    ]:
+        assert text in html, text
+
+
+def test_page_offers_the_subfolder_presets_and_statuses():
+    html = PAGE.read_text(encoding="ascii")
+    for preset in ['["Year_Month", "{YYYY}_{MM}"]', '["Date", "{YYYY}-{MM}-{DD}"]',
+                   '["Date and time", "{YYYY}-{MM}-{DD}_{hhmm}"]',
+                   '["Year", "{YYYY}"]']:
+        assert preset in html, preset
+    for status in ["delivered", "not_produced", "failed", "copied_instead"]:
+        assert f'"{status}"' in html, status
+
+
+def test_edit_job_keeps_outputs_and_watch():
+    # jobFromForm builds the job from the form; without carrying these over
+    # every Edit job save would drop the job's output rules.
+    html = PAGE.read_text(encoding="ascii")
+    body = _function_body(html, "jobFromForm")
+    assert "raw.outputs" in body and "raw.watch" in body
+    assert "raw: raw" in _function_body(html, "fillEditor")
+
+
+def test_saving_a_setting_rule_replaces_its_post_checks():
+    html = PAGE.read_text(encoding="ascii")
+    body = _function_body(html, "saveOutput")
+    assert "replaces_post" in body
+    assert "required = true" in body
+    assert "generalized" in body  # the source is saved with <date>
+
+
+def test_undelivered_outputs_are_cued_on_board_and_panel():
+    html = PAGE.read_text(encoding="ascii")
+    body = _function_body(html, "undeliveredText")
+    assert 'n === 1 ? "output" : "outputs"' in body
+    assert html.count("undeliveredText(") >= 3  # definition, board, panel
+
+
+def test_test_install_run_names_the_delivery_targets():
+    html = PAGE.read_text(encoding="ascii")
+    body = _function_body(html, "runJob")
+    assert "TEST_RUN_TEXT" in body
+    assert '" Outputs are delivered to: "' in body
+    assert '.join(", ") + "."' in body
+
+
+def test_page_adds_no_colour_literal():
+    # Colours come from the design-system tokens; the only literals are the
+    # favicon's canvas fills and the dialog and toast shadows.
+    import re
+    html = PAGE.read_text(encoding="ascii")
+    found = set(re.findall(
+        r"#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)", html))
+    assert found <= {"#404040", "#8E8D83", "#E60000", "#FFFFFF",
+                     "rgba(0, 0, 0, 0.2)", "rgba(0, 0, 0, 0.22)",
+                     "rgba(64, 64, 64, 0.4)"}

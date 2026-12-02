@@ -294,6 +294,40 @@ button { font-family: var(--font-sans); }
 .dur i { display: inline-block; height: 0.4rem; background: var(--grey-1); }
 .more { margin-top: var(--sp-3); }
 
+/* outputs: where a job's files are delivered, what its latest run wrote */
+.out.warn .ico { color: var(--bronze-2); }
+.outs { max-width: 64rem; }
+.outs td { vertical-align: top; }
+.outs tbody tr { cursor: pointer; }
+.outs tbody tr td { background: var(--white); }
+.outs tbody tr:hover td { background: var(--row-alt); }
+.outs .n { color: var(--grey-4); font-variant-numeric: tabular-nums; width: 1.5rem; }
+.outs .src, .o-source { color: var(--black); overflow-wrap: anywhere; }
+.outs .path, .outs .sub { font-size: 0.75rem; color: var(--grey-4); overflow-wrap: anywhere; }
+.outs .path { font-family: Consolas, "Cascadia Mono", Menlo, monospace; }
+.outs td.act { text-align: right; white-space: nowrap; }
+.outs-fold { margin-top: var(--sp-3); }
+.outs-fold > summary { cursor: pointer; color: var(--grey-6); }
+.outs-fold[open] > summary { margin-bottom: var(--sp-2); }
+.written { list-style: none; max-width: 64rem; }
+.written > li { padding: 0.3rem 0; border-top: 1px solid var(--surface); }
+.written ul { list-style: none; padding-left: 1.6rem; }
+.written label { display: flex; gap: 0.5rem; align-items: baseline; cursor: pointer; font-size: 0.8rem; }
+.written input { accent-color: var(--grey-6); margin: 0; align-self: center; flex: none; }
+.written .folder { color: var(--black); font-weight: 600; overflow-wrap: anywhere; }
+.written .file { color: var(--black); overflow-wrap: anywhere; }
+.written .size { color: var(--grey-4); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.watched { max-width: 64rem; }
+.watched td.origin { color: var(--grey-4); white-space: nowrap; }
+.watched + .row-f, .written + .row-f { margin-top: var(--sp-2); }
+.o-setting { display: flex; flex-direction: column; gap: var(--sp-2); border-left: 3px solid var(--grey-1); padding-left: var(--sp-4); }
+.o-setting code, .preview code { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.8rem; color: var(--black); overflow-wrap: anywhere; }
+.o-setting .ed-line select { max-width: 100%; }
+.o-moves { list-style: none; max-height: 8rem; overflow-y: auto; font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.75rem; color: var(--grey-5); }
+.o-moves li { overflow-wrap: anywhere; }
+.o-how-hint { display: block; margin-top: 0.25rem; }
+.form #o-how { max-width: 100%; }
+
 /* recent activity across all jobs */
 .activity { margin-top: 3rem; max-width: 76rem; }
 #activity-rows tr.day td { background: var(--white); color: var(--black); font-weight: 600; padding-top: 0.9rem; cursor: default; border-bottom: 1px solid var(--grey-1); }
@@ -578,6 +612,11 @@ kbd {
         <div id="run-view"></div>
       </div>
 
+      <div id="outputs" class="part">
+        <div class="part-head"><h3 class="ds-h3">Outputs</h3></div>
+        <div id="outputs-view"></div>
+      </div>
+
       <div class="part">
         <div class="part-head"><h3 class="ds-h3">Typical duration</h3><span id="durations-note" class="ds-muted"></span></div>
         <div id="durations"></div>
@@ -786,6 +825,79 @@ kbd {
   </form>
 </dialog>
 
+<dialog id="output-dialog" aria-labelledby="o-title">
+  <form id="outputform" class="form" method="dialog">
+    <div class="dlg-head">
+      <h2 id="o-title" class="ds-h2">Deliver an output</h2>
+      <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
+    </div>
+    <div class="dlg-body">
+      <div id="o-readonly" class="note blocked" hidden></div>
+      <fieldset id="o-fields" class="fields">
+        <div class="ed-grid">
+          <span>Output</span>
+          <div>
+            <code id="o-source" class="o-source"></code>
+            <span id="o-date-note" class="hint"></span>
+          </div>
+          <label for="o-to">Deliver to</label>
+          <div>
+            <div class="ed-line">
+              <input id="o-to" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
+              <button type="button" id="o-to-pick" class="ds-btn"><span class="lbl">Pick folder</span></button>
+            </div>
+            <span class="hint">The folder must exist; the Control Center never creates it.</span>
+          </div>
+          <label for="o-versions">Versions</label>
+          <div class="ed-line">
+            <select id="o-versions">
+              <option value="newest">Newest only</option>
+              <option value="history">Keep history</option>
+            </select>
+            <span id="o-versions-hint" class="hint"></span>
+          </div>
+          <label for="o-subfolder" class="o-hist">Subfolder</label>
+          <div class="ed-line o-hist">
+            <select id="o-subfolder"></select>
+            <input id="o-custom" class="mono" type="text" autocomplete="off" spellcheck="false" aria-label="Custom subfolder" hidden>
+            <span id="o-custom-hint" class="hint" hidden>Use <code>{YYYY}</code> <code>{MM}</code> <code>{DD}</code> <code>{hhmm}</code></span>
+          </div>
+          <label for="o-date" class="o-hist">Date</label>
+          <div class="ed-line o-hist">
+            <select id="o-date">
+              <option value="run">Run date</option>
+              <option value="source">Date from source folder</option>
+            </select>
+            <span id="o-shift-wrap" class="ed-line">
+              <label for="o-shift" class="ed-inline">shifted by</label>
+              <input id="o-shift" class="n" type="text" inputmode="numeric" autocomplete="off">
+              <select id="o-unit" aria-label="Shift unit">
+                <option value="day">days</option>
+                <option value="month">months</option>
+                <option value="year">years</option>
+              </select>
+            </span>
+          </div>
+          <label for="o-how">How</label>
+          <div>
+            <select id="o-how"></select>
+            <span id="o-how-hint" class="hint o-how-hint"></span>
+          </div>
+        </div>
+        <div id="o-setting" class="o-setting" hidden></div>
+      </fieldset>
+      <div id="o-preview" class="preview" aria-live="polite"></div>
+      <div id="o-result" class="result" hidden></div>
+    </div>
+    <div class="dlg-foot">
+      <button type="submit" id="o-save" class="ds-btn ds-btn-primary"><span class="lbl">Save output</span></button>
+      <button type="button" class="ds-btn dlg-close">Cancel</button>
+      <span class="grow"></span>
+      <button type="button" id="o-remove" class="ds-btn" hidden>Remove output</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="confirm-dialog" class="narrow" aria-labelledby="c-title">
   <div class="dlg-head"><h2 id="c-title" class="ds-h2"></h2></div>
   <div class="dlg-body"><p id="c-text"></p></div>
@@ -924,6 +1036,8 @@ kbd {
     history: [],
     historyAll: false,
     durations: null,      // typical durations from the job's permanent run history
+    outputs: null,        // {jobId, key, data, error, job} of the Outputs section
+    outputsOpen: {},      // which folds of the Outputs section are open
     fastUntil: 0,
     pollFailed: false,    // a poll step failed during the current refresh
     editing: null,        // job_id the job editor edits, or null = adding a job
@@ -1669,6 +1783,7 @@ kbd {
           el("span", { className: "ds-muted", text: statusNote(job) })]),
         progressBar(job),
         needs ? el("div", { className: "needs" + (needs.blocked ? " blocked" : ""), text: needs.text }) : null,
+        undeliveredLine(job.last),
         lastCheckLine(job)]),
       laneCell(job, range),
       el("div", { className: "cell next-cell" }, [
@@ -1899,6 +2014,8 @@ kbd {
     renderRunView(job);
     renderDurations();
     renderHistory(job);
+    await loadOutputs(job);
+    renderOutputs(job);
   }
 
   // What a successful run usually takes, in seconds: the average over the
@@ -2119,6 +2236,12 @@ kbd {
       view.appendChild(el("div", { className: "note" + (run.outcome === "failed" || run.outcome === "interrupted" ? " failed"
         : (run.outcome === "skipped" ? " blocked" : "")), text: reason }));
     }
+    var notDelivered = undelivered(run);
+    if (notDelivered.length) {
+      view.appendChild(el("div", { className: "note blocked follow" }, [
+        el("b", { text: undeliveredText(notDelivered.length) }),
+        notDelivered.map(function (d) { return "\nOutput " + (d.rule + 1) + ": " + (d.reason || "failed"); }).join("")]));
+    }
     if (run.outcome === "succeeded" && job.follow_up && run.run_id === latestRunId(job)) {
       view.appendChild(el("div", { className: "note follow" }, [el("b", { text: "Next: " }), job.follow_up]));
     }
@@ -2239,6 +2362,589 @@ kbd {
     more.textContent = state.historyAll ? "Show fewer" : "Show all " + runs.length + " runs";
   }
 
+  // ------------------------------------------------------------ outputs
+
+  var SUBFOLDER_PRESETS = [["Year_Month", "{YYYY}_{MM}"], ["Date", "{YYYY}-{MM}-{DD}"],
+    ["Date and time", "{YYYY}-{MM}-{DD}_{hhmm}"], ["Year", "{YYYY}"]];
+  var DELIVERY_TEXT = {
+    "delivered": "delivered", "not_produced": "not produced by this run", "failed": "not delivered",
+    "copied_instead": "setting had no effect - copied instead"
+  };
+  var DIRECT_WRITE = "From the next run, the script writes here directly; the files will no longer appear in ";
+  var FORCED_COPY = "A later step reads from here, so this output is copied.";
+  var LATER_READS = "If a later step of this job reads these files from the old place, choose Copy.";
+
+  // The deliveries of a succeeded run that failed; a run that did not
+  // succeed delivers nothing, so it has none.
+  function undelivered(run) {
+    if (!run || run.outcome !== "succeeded") { return []; }
+    return (run.deliveries || []).filter(function (d) { return d.status === "failed"; });
+  }
+
+  function undeliveredText(n) { return "Succeeded - " + n + " " + (n === 1 ? "output" : "outputs") + " not delivered"; }
+
+  function undeliveredLine(run) {
+    var failed = undelivered(run);
+    if (!failed.length) { return null; }
+    return el("div", { className: "needs blocked", text: undeliveredText(failed.length),
+      title: failed.map(function (d) { return d.reason; }).join("\n") });
+  }
+
+  // A folder written with the separator its path uses.
+  function asFolder(path) { return path + (/\//.test(path) && !/\\/.test(path) ? "/" : "\\"); }
+
+  // Paths compare as Windows does: case-insensitive, / equals \.
+  function normPath(path) { return String(path).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase(); }
+
+  function inside(folder, path) {
+    var f = normPath(folder), p = normPath(path);
+    return p === f || p.indexOf(f + "/") === 0;
+  }
+
+  // Does output `rule` cover `path` (a written file, or a folder when
+  // `kind` is "folder")? A setting covers everything below its folder.
+  function covers(rule, path, kind) {
+    if (rule.how && rule.how !== "copy" && rule.setting_folder && inside(rule.setting_folder, path)) { return true; }
+    var parts = normPath(rule.source || "").split("<date>").map(function (t) {
+      return t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    });
+    var re = new RegExp("^" + parts.join("\\d{4}(?:[_-]?\\d{2}){0,2}") + (rule.kind === "folder" ? "(?:/.*)?$" : "$"));
+    return (kind === "folder") === (rule.kind === "folder") && re.test(normPath(path));
+  }
+
+  function coveringRule(rules, path, kind) {
+    for (var i = 0; i < rules.length; i++) { if (covers(rules[i], path, kind)) { return i; } }
+    return -1;
+  }
+
+  // "copy", or "setting: NAME" for env:NAME and option:step:--flag.
+  function howText(how) { return !how || how === "copy" ? "copy" : "setting: " + how.slice(how.lastIndexOf(":") + 1); }
+
+  // Where a script names the folder of `source` in its code: it can only be copied.
+  function writtenOut(paths, source) {
+    var best = null;
+    (paths || []).forEach(function (p) {
+      if (inside(p.folder, source) && (!best || p.folder.length > best.folder.length)) { best = p; }
+    });
+    return best ? "written out in " + best.file + ", line " + best.line : "";
+  }
+
+  // A folder and the folders above it, up to the drive or share.
+  function folderLevels(path) {
+    var sep = path.indexOf("\\") >= 0 ? "\\" : "/";
+    var p = path.replace(/[\\\/]+$/, ""), out = [];
+    while (p) {
+      out.push(p);
+      var cut = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/"));
+      if (cut <= 0) { break; }
+      var up = p.slice(0, cut);
+      if (/^[A-Za-z]:$/.test(up)) { out.push(up + sep); break; }
+      if (/^[\\\/]{2}[^\\\/]+$/.test(up)) { break; }  // \\server alone is no folder
+      p = up;
+    }
+    return out;
+  }
+
+  function checkText(c) { return c ? c.check + " " + (c.glob || c.path || c.url || "") : "?"; }
+
+  function sizeText(bytes) {
+    if (bytes < 1024) { return bytes + " B"; }
+    if (bytes < 1048576) { return Math.round(bytes / 1024) + " KB"; }
+    return (bytes / 1048576).toFixed(1) + " MB";
+  }
+
+  function incompleteText(why) {
+    if (why === "time") { return "Looking for written files stopped after 30 seconds."; }
+    if (why === "cap") { return "Only the first 1000 written files are listed."; }
+    if (why.indexOf("unreachable: ") === 0) { return "These watched folders could not be read: " + why.slice(13) + "."; }
+    return "The written files could not all be listed: " + why;
+  }
+
+  // The Outputs section changes with the latest run and its deliveries.
+  function outputsKey(job) {
+    return historyKey(job) + "|" + JSON.stringify(job.last ? job.last.deliveries || [] : []);
+  }
+
+  // What the job's scripts offer and its latest run wrote, with the rules
+  // as jobs.toml holds them.
+  async function loadOutputs(job, force) {
+    var o = state.outputs, key = outputsKey(job);
+    if (!force && o && o.jobId === job.job_id && o.key === key) { return; }
+    var got = await Promise.all([api("GET", "/api/jobs/" + enc(job.job_id) + "/outputs"), api("GET", "/api/config")]);
+    if (state.selected !== job.job_id) { return; }
+    var res = got[0], cfg = got[1], raw = null;
+    if (cfg.ok && cfg.data) {
+      var at = indexOfJob(cfg.data.doc.jobs, job.job_id);
+      raw = at >= 0 ? cfg.data.doc.jobs[at] : null;
+    }
+    state.outputs = { jobId: job.job_id, key: key, data: res.ok ? res.data : null,
+                      error: res.ok ? "" : errorText(res), job: raw };
+  }
+
+  function deliveryNode(item) {
+    if (!item || !item.status) { return el("span", { className: "ds-muted", text: "no delivery yet" }); }
+    var text = DELIVERY_TEXT[item.status] || item.status;
+    if (item.status === "delivered") {
+      return el("span", { className: "out", title: item.target || null }, [icon("check"), text]);
+    }
+    if (item.status === "not_produced") { return el("span", { className: "out ds-muted" }, [icon("minus"), text]); }
+    return el("div", {}, [el("span", { className: "out warn", title: item.target || null },
+      [icon(item.status === "failed" ? "cross" : "minus"), text]),
+      item.status === "failed" && item.reason ? el("div", { className: "sub", text: item.reason }) : null]);
+  }
+
+  function outputRow(job, rule, i, d) {
+    var item = (d.rules || [])[i] || null;
+    var source = rule.source || "";
+    var name = rule.kind === "folder" ? asFolder(fileName(source)) : fileName(source);
+    var dest = rule.versions === "history" && rule.subfolder ? asFolder(rule.deliver_to || "") + rule.subfolder
+      : rule.deliver_to || "";
+    var out = !rule.how || rule.how === "copy" ? writtenOut(d.paths, source) : "";
+    var again = item && item.status === "failed" && d.run_id
+      ? el("button", { type: "button", className: "ds-btn", title: "Copy the files of that run again, without running the job",
+          onclick: function (ev) { ev.stopPropagation(); deliverAgain(job, d.run_id, ev.currentTarget); } },
+        [el("span", { className: "lbl", text: "Deliver again" })]) : null;
+    return el("tr", { tabindex: "0", title: "Change this output",
+      onclick: function () { openOutput(job.job_id, i); },
+      onkeydown: function (ev) { if (ev.key === "Enter" && ev.target === ev.currentTarget) { openOutput(job.job_id, i); } } }, [
+      el("td", { className: "n", text: String(i + 1) }),
+      el("td", {}, [el("div", { className: "src", text: name }), el("div", { className: "path", text: folderOf(source) }),
+        out ? el("div", { className: "sub", text: out }) : null]),
+      el("td", {}, [el("div", { className: "path", text: dest })]),
+      el("td", { className: "nowrap", text: howText(rule.how) }),
+      el("td", {}, [deliveryNode(item)]),
+      el("td", { className: "act" }, [again])
+    ]);
+  }
+
+  // The written files grouped by folder, each with a tick: a ticked one
+  // is delivered by a rule; ticking one opens the delivery dialog.
+  function writtenList(job, rules, entries) {
+    var groups = [], byFolder = {};
+    entries.forEach(function (e) {
+      var folder = folderOf(e.path), k = normPath(folder);
+      if (!byFolder[k]) { byFolder[k] = { folder: folder, files: [] }; groups.push(byFolder[k]); }
+      byFolder[k].files.push(e);
+    });
+    var tick = function (path, kind, children) {
+      var at = coveringRule(rules, path, kind);
+      var box = el("input", { type: "checkbox", checked: at >= 0,
+        "aria-label": (at >= 0 ? "Delivered by output " + (at + 1) + ": " : "Deliver ") + path,
+        onclick: function (ev) {
+          ev.preventDefault();  // ticked once the rule is saved
+          if (at >= 0) { openOutput(job.job_id, at); } else { openOutput(job.job_id, null, path, kind); }
+        } });
+      return el("label", { title: at >= 0 ? "Delivered by output " + (at + 1) : "Deliver this " + kind }, [box].concat(children));
+    };
+    return el("ul", { className: "written" }, groups.map(function (g) {
+      return el("li", {}, [
+        tick(g.folder, "folder", [el("span", { className: "folder", text: asFolder(g.folder) })]),
+        el("ul", {}, g.files.map(function (e) {
+          return el("li", {}, [tick(e.path, "file", [el("span", { className: "file", text: fileName(e.path) }),
+            el("span", { className: "size", text: sizeText(e.size) })])]);
+        }))]);
+    }));
+  }
+
+  function foldBox(key, summary, children) {
+    var box = el("details", { className: "outs-fold", open: !!state.outputsOpen[key] }, [el("summary", { text: summary })].concat(children));
+    box.addEventListener("toggle", function () { state.outputsOpen[key] = box.open; });
+    return box;
+  }
+
+  function renderOutputs(job) {
+    var o = state.outputs && state.outputs.jobId === job.job_id ? state.outputs : null;
+    var sig = JSON.stringify(o ? [o.key, o.data, o.error, o.job && o.job.outputs, o.job && o.job.watch] : null);
+    paint($("outputs-view"), sig, function (view) {
+      if (!o) { return; }
+      if (!o.data) {
+        view.appendChild(el("div", { className: "ds-muted", text: "Outputs cannot be shown: " + o.error }));
+        return;
+      }
+      var d = o.data, rules = (o.job && o.job.outputs) || [];
+      if (rules.length) {
+        view.appendChild(el("div", { className: "ds-table-wrap" }, [el("table", { className: "ds-table plain outs" }, [
+          el("thead", {}, [el("tr", {}, [el("th", { text: "#" }), el("th", { text: "Output" }), el("th", { text: "Deliver to" }),
+            el("th", { text: "How" }), el("th", { text: "Last delivery" }), el("th", {})])]),
+          el("tbody", {}, rules.map(function (r, i) { return outputRow(job, r, i, d); }))])]));
+      }
+      if (!d.run_id) {
+        view.appendChild(el("p", { className: "ds-muted", text: "Run the job once to see what it produces." }));
+      } else {
+        if (d.incomplete) {
+          view.appendChild(el("div", { className: "note blocked" }, [el("b", { text: "The list may be incomplete. " }),
+            incompleteText(d.incomplete)]));
+        }
+        var n = d.written.length;
+        view.appendChild(foldBox("written", "Written by the latest run (" + n + (n === 1 ? " file)" : " files)"), n
+          ? [el("p", { className: "hint", text: "Tick a file or a folder to deliver it somewhere else after each run." }),
+             writtenList(job, rules, d.written)]
+          : [el("p", { className: "ds-muted", text: "The latest run wrote no files in the watched folders." })]));
+      }
+      var add = el("button", { type: "button", className: "ds-btn", onclick: function () { addWatchFolder(job, add); } },
+        [icon("plus"), el("span", { className: "lbl", text: "Add folder to watch" })]);
+      add.disabled = picking;
+      view.appendChild(foldBox("watched", "Watched folders (" + d.watched.length + ")", [
+        el("p", { className: "hint", text: "After a run, the files it wrote are looked for in these folders. " +
+          "If an output is missing from the list, add the folder it is written to." }),
+        el("table", { className: "ds-table plain watched" }, [el("tbody", {}, d.watched.map(function (w) {
+          return el("tr", {}, [el("td", { className: "mono", text: w.folder }), el("td", { className: "origin", text: w.origin })]);
+        }))]),
+        el("div", { className: "row-f" }, [add])]));
+    });
+  }
+
+  // Write the job back as jobs.toml holds it, if jobs.toml is still at
+  // `version`. Resolves to the response.
+  function putJob(jobId, version, job) {
+    return api("PUT", "/api/config/jobs/" + enc(jobId), { version: version, job: job });
+  }
+
+  async function addWatchFolder(job, button) {
+    var data = await pickOnMachine(button, "/api/pick-folder", undefined, null);
+    if (!data) { return; }
+    var folder = data.written || data.path, res;
+    try {
+      res = await api("GET", "/api/config");
+      if (res.ok && res.data) {
+        var at = indexOfJob(res.data.doc.jobs, job.job_id);
+        if (at < 0) { toast("Job " + job.name + " is no longer in jobs.toml.", "error"); return; }
+        var raw = JSON.parse(JSON.stringify(res.data.doc.jobs[at]));
+        var watch = raw.watch || [];
+        if (watch.some(function (w) { return normPath(w) === normPath(folder); })) {
+          toast(folder + " is watched already.");
+          return;
+        }
+        raw.watch = watch.concat([folder]);
+        res = await putJob(job.job_id, res.data.version, raw);
+      }
+    } catch (e) { toast("Folder not added, could not reach the server: " + e.message, "error"); return; }
+    if (!res.ok) { toast("Folder not added: " + errorText(res), "error"); return; }
+    toast(savedText("Watching " + folder + ". The next run lists the files written there.", res.data), savedKind(res.data));
+    state.outputsOpen.watched = true;
+    await refreshOutputs(job.job_id);
+  }
+
+  async function refreshOutputs(jobId) {
+    var job = jobById(jobId);
+    if (!job || state.selected !== jobId) { return; }
+    await loadOutputs(job, true);
+    renderOutputs(job);
+  }
+
+  async function deliverAgain(job, runId, button) {
+    button.disabled = true;
+    var res;
+    try { res = await api("POST", "/api/runs/" + enc(job.job_id) + "/" + enc(runId) + "/deliver"); }
+    catch (e) { button.disabled = false; toast("Deliver again: could not reach the server: " + e.message, "error"); return; }
+    if (!res.ok) { button.disabled = false; toast("Deliver again: " + errorText(res), "error"); return; }
+    toast("Delivering the outputs of " + job.name + " again.");
+    state.fastUntil = Date.now() + START_GRACE_MS;
+    refresh();
+  }
+
+  // Names of the folders the job's outputs go to, for the test install's
+  // Run confirmation; none when jobs.toml cannot be read.
+  async function deliveryTargets(jobId) {
+    try {
+      var res = await api("GET", "/api/config");
+      var jobs = res.ok && res.data ? res.data.doc.jobs : [], at = indexOfJob(jobs, jobId), seen = {};
+      return (at >= 0 ? jobs[at].outputs || [] : []).map(function (r) { return r.deliver_to; })
+        .filter(function (t) { var k = normPath(t || ""); if (!t || seen[k]) { return false; } seen[k] = true; return true; });
+    } catch (e) { return []; }
+  }
+
+  // ---- the delivery dialog
+
+  // {jobId, index, version, job, base, source, kind, writable, preview,
+  //  pending, seq, settingFolder, levels, howTouched, howChanged, told, forced}
+  var outEdit = null;
+  var outTimer = null;
+
+  // Open the dialog for output `index` of the job, or (index null) for a
+  // new output of the written `source` (a file or a folder).
+  async function openOutput(jobId, index, source, kind) {
+    var res;
+    try { res = await api("GET", "/api/config"); }
+    catch (e) { toast("The output cannot open: the server does not answer (" + e.message + ").", "error"); return; }
+    if (!res.ok || !res.data) { toast("The output cannot open: " + errorText(res), "error"); return; }
+    var at = indexOfJob(res.data.doc.jobs, jobId);
+    if (at < 0) { toast("Job " + jobId + " is no longer in jobs.toml.", "error"); refresh(); return; }
+    var job = res.data.doc.jobs[at], rules = job.outputs || [];
+    if (index !== null && !rules[index]) { toast("This output is no longer in jobs.toml.", "error"); refreshOutputs(jobId); return; }
+    var base = index === null ? { source: source, kind: kind } : JSON.parse(JSON.stringify(rules[index]));
+    var writable = !!res.data.writable;
+    outEdit = { jobId: jobId, index: index, version: res.data.version, job: job, base: base,
+                source: base.source || "", kind: base.kind === "folder" ? "folder" : "file", writable: writable,
+                preview: null, pending: false, seq: 0, settingFolder: base.setting_folder || null, levels: null,
+                howTouched: index !== null, howChanged: false, told: {}, forced: null };
+    var o = state.outputs && state.outputs.jobId === jobId ? state.outputs.data : null;
+
+    $("o-title").textContent = index === null ? "Deliver an output" : "Output " + (index + 1);
+    $("o-source").textContent = outEdit.kind === "folder" ? asFolder(outEdit.source) : outEdit.source;
+    $("o-date-note").textContent = "";
+    $("o-to").value = base.deliver_to || "";
+    $("o-versions").value = base.versions === "history" ? "history" : "newest";
+    var sub = $("o-subfolder");
+    clear(sub);
+    SUBFOLDER_PRESETS.concat([["Custom", ""]]).forEach(function (p) {
+      sub.appendChild(el("option", { value: p[1], text: p[0], title: p[1] || null }));
+    });
+    var preset = SUBFOLDER_PRESETS.filter(function (p) { return p[1] === base.subfolder; })[0];
+    sub.value = base.subfolder ? (preset ? preset[1] : "") : SUBFOLDER_PRESETS[0][1];
+    $("o-custom").value = base.subfolder && !preset ? base.subfolder : "";
+    $("o-date").value = base.date === "source" ? "source" : "run";
+    $("o-shift").value = base.shift ? String(base.shift) : "0";
+    $("o-unit").value = base.shift_unit || "month";
+    var how = $("o-how");
+    clear(how);
+    how.appendChild(el("option", { value: "copy", text: "Copy" }));
+    var settings = (o && o.settings) || [];
+    if (base.how && base.how !== "copy" && !settings.some(function (s) { return s.how === base.how; })) {
+      how.appendChild(el("option", { value: base.how, text: howText(base.how) }));
+    }
+    settings.forEach(function (s) {
+      how.appendChild(el("option", { value: s.how, text: "setting: " + s.name + " (" + s.file + ", line " + s.line + ")" }));
+    });
+    how.value = base.how || "copy";
+    $("o-fields").disabled = !writable;
+    $("o-readonly").textContent = writable ? "" : "Read only: " + (res.data.reason || "the page cannot write jobs.toml.");
+    $("o-readonly").hidden = writable;
+    $("o-remove").hidden = index === null || !writable;
+    $("o-setting").hidden = true;
+    showResult("o-result", "");
+    syncOutputForm();
+    if (!$("output-dialog").open) { $("output-dialog").showModal(); }
+    queueOutputPreview(0);
+  }
+
+  function syncOutputForm() {
+    var history = $("o-versions").value === "history";
+    Array.prototype.forEach.call(document.querySelectorAll(".o-hist"), function (n) { n.hidden = !history; });
+    var custom = $("o-subfolder").value === "";
+    $("o-custom").hidden = !custom;
+    $("o-custom-hint").hidden = !custom;
+    var p = outEdit && outEdit.preview;
+    var bySource = $("o-how").value === "copy" && !!p && p.generalized.indexOf("<date>") >= 0;
+    var opt = $("o-date").querySelector('option[value="source"]');
+    opt.disabled = !bySource;
+    opt.hidden = !bySource;
+    if (!bySource && $("o-date").value === "source" && p) { $("o-date").value = "run"; }
+    $("o-shift-wrap").hidden = $("o-date").value !== "run";
+    $("o-versions-hint").textContent = history ? "Each delivery goes into its own dated subfolder."
+      : "Each delivery replaces the file of the same name.";
+  }
+
+  // The rule as jobs.toml would hold it, from the dialog. Fields the
+  // dialog does not show (required) stay as they were.
+  function outputFromForm() {
+    var e = outEdit, r = {};
+    Object.keys(e.base).forEach(function (k) { r[k] = e.base[k]; });
+    ["kind", "versions", "subfolder", "date", "shift", "shift_unit", "setting_folder"].forEach(function (k) { delete r[k]; });
+    r.source = e.source;
+    if (e.kind === "folder") { r.kind = "folder"; }
+    r.deliver_to = $("o-to").value.trim();
+    if ($("o-versions").value === "history") {
+      r.versions = "history";
+      r.subfolder = $("o-subfolder").value || $("o-custom").value.trim();
+      if ($("o-date").value === "source") { r.date = "source"; }
+      else {
+        var shift = $("o-shift").value.trim();
+        if (shift && shift !== "0") { r.shift = /^-?\d+$/.test(shift) ? parseInt(shift, 10) : shift; r.shift_unit = $("o-unit").value; }
+      }
+    }
+    r.how = $("o-how").value;
+    if (r.how !== "copy" && e.settingFolder) { r.setting_folder = e.settingFolder; }
+    return r;
+  }
+
+  function queueOutputPreview(wait) {
+    if (!outEdit) { return; }
+    outEdit.pending = true;
+    syncOutputSave();
+    clearTimeout(outTimer);
+    outTimer = setTimeout(loadOutputPreview, wait === undefined ? PREVIEW_WAIT_MS : wait);
+  }
+
+  function syncOutputSave() {
+    var e = outEdit, p = e && e.preview;
+    $("o-save").disabled = !e || !e.writable || e.pending || !p || !!p.conflict || !$("o-to").value.trim()
+      || ($("o-how").value !== "copy" && !p.setting_folder);
+  }
+
+  async function loadOutputPreview() {
+    var e = outEdit;
+    if (!e) { return; }
+    var seq = ++e.seq, rule = outputFromForm();
+    if (!rule.deliver_to) { rule.deliver_to = "."; }  // the target waits for a folder; the rest can be shown
+    var res;
+    try { res = await api("POST", "/api/jobs/" + enc(e.jobId) + "/outputs/preview", { rule: rule, index: e.index }); }
+    catch (err) { res = { ok: false, status: 0, data: null, text: err.message }; }
+    if (outEdit !== e || seq !== e.seq) { return; }
+    e.pending = false;
+    e.preview = res.ok ? res.data : null;
+    if (res.ok) {
+      var p = res.data, how = $("o-how").value;
+      // a new output starts the way the scripts suggest
+      if (!e.howTouched) {
+        e.howTouched = true;
+        if (p.suggested_how !== "copy" && how === "copy" && $("o-how").querySelector('option[value="' + p.suggested_how + '"]')) {
+          $("o-how").value = p.suggested_how;
+          e.settingFolder = null;
+          return queueOutputPreview(0);
+        }
+      }
+      // a later step reads the old place: copy, once; choosing the setting again keeps it
+      if (e.howChanged && how !== "copy" && p.later_step_reads && !e.told[how]) {
+        e.told[how] = true;
+        e.forced = how;
+        e.howChanged = false;
+        $("o-how").value = "copy";
+        return queueOutputPreview(0);
+      }
+      e.howChanged = false;
+      if (how !== "copy" && !e.settingFolder && p.setting_folder) {
+        e.levels = folderLevels(p.setting_folder);  // the proposal and its parents to choose from
+      } else if (how !== "copy" && e.settingFolder && !e.levels) {
+        e.levels = folderLevels(e.settingFolder);
+      }
+    }
+    renderOutputPreview(res);
+  }
+
+  function renderOutputPreview(res) {
+    var e = outEdit, p = e.preview, how = $("o-how").value, box = $("o-preview");
+    syncOutputForm();
+    clear(box);
+    box.classList.toggle("bad", !res.ok);
+    if (!res.ok) {
+      box.textContent = "This output cannot be saved like this: " + errorText(res);
+      $("o-setting").hidden = true;
+      $("o-how-hint").textContent = "";
+      syncOutputSave();
+      return;
+    }
+    $("o-source").textContent = e.kind === "folder" ? asFolder(p.generalized) : p.generalized;
+    $("o-date-note").textContent = p.date_note || "";
+    var o = state.outputs && state.outputs.jobId === e.jobId ? state.outputs.data : null;
+    $("o-how-hint").textContent = how !== "copy" ? ""
+      : (e.forced ? FORCED_COPY : writtenOut(o && o.paths, p.generalized));
+
+    var setting = $("o-setting");
+    clear(setting);
+    setting.hidden = how === "copy";
+    if (how !== "copy") {
+      var name = how.slice(how.lastIndexOf(":") + 1);
+      (p.replaces_post || []).forEach(function (i) {
+        setting.appendChild(el("div", { className: "note" }, ["This replaces the check: ",
+          el("code", { text: checkText((e.job.post || [])[i]) }),
+          ". It is removed, and this output must then be written by every run."]));
+      });
+      if (p.conflict) {
+        var other = parseInt(p.conflict.replace(/^.*output /, ""), 10) - 1;
+        setting.appendChild(el("div", { className: "note blocked" }, [p.conflict + ". One setting moves everything it controls, " +
+          "so it can serve one output only. ",
+          el("button", { type: "button", className: "link-btn", text: "Change output " + (other + 1),
+            onclick: function () { openOutput(e.jobId, other); } })]));
+      }
+      if (p.setting_folder) {
+        var levels = e.levels || folderLevels(p.setting_folder);
+        if (levels.indexOf(p.setting_folder) < 0) { levels = [p.setting_folder].concat(levels); }
+        var pick = el("select", { "aria-label": "Folder " + name + " points to today",
+          onchange: function () { e.settingFolder = pick.value; queueOutputPreview(0); } },
+          levels.map(function (f) { return el("option", { value: f, text: f }); }));
+        pick.value = p.setting_folder;
+        setting.appendChild(el("div", { className: "ed-line" }, [el("code", { text: name }), "points to", pick, "today"]));
+        setting.appendChild(el("div", {}, [DIRECT_WRITE, el("code", { text: p.setting_folder }), "."]));
+        var moves = p.moves || [];
+        if (moves.length) {
+          setting.appendChild(el("div", { text: moves.length === 1 ? "This file moves too:" : "These " + moves.length + " files move too:" }));
+          setting.appendChild(el("ul", { className: "o-moves" }, moves.map(function (m) { return el("li", { text: m }); })));
+        }
+      } else {
+        setting.appendChild(el("div", { className: "note blocked", text: "Where " + name + " points today is not known. " +
+          "Run the job once, so the files it writes are seen, or choose Copy." }));
+      }
+      setting.appendChild(el("div", { className: "hint", text: LATER_READS }));
+    }
+
+    if (!$("o-to").value.trim()) {
+      box.appendChild(el("span", { text: "Choose the folder to deliver to." }));
+    } else if (p.target === null) {
+      box.appendChild(el("span", { text: "Each file goes into the subfolder of the date in its source folder." }));
+    } else {
+      var adds = how !== "copy" && p.setting_folder && (p.moves || []).some(function (m) {
+        return normPath(folderOf(m)) !== normPath(p.setting_folder);
+      });
+      box.appendChild(el("b", { text: "Next delivery: " }));
+      box.appendChild(el("code", { text: p.target }));
+      if (adds) { box.appendChild(document.createTextNode(" (the script adds its own subfolders)")); }
+    }
+    syncOutputSave();
+  }
+
+  async function pickOutputFolder() {
+    var data = await pickOnMachine($("o-to-pick"), "/api/pick-folder", undefined, "o-result");
+    if (!data || !outEdit) { return; }
+    showResult("o-result", "");
+    $("o-to").value = data.written || data.path;
+    queueOutputPreview(0);
+  }
+
+  async function saveOutput(ev) {
+    ev.preventDefault();
+    var e = outEdit;
+    if (!e || !e.preview || !e.writable || e.pending) { return; }
+    var p = e.preview, rule = outputFromForm();
+    rule.source = p.generalized;  // dates in the path match any date
+    var job = JSON.parse(JSON.stringify(e.job));
+    if (rule.how !== "copy") {
+      rule.setting_folder = p.setting_folder;
+      var drop = p.replaces_post || [];
+      if (drop.length) {  // the rule checks the output from now on
+        job.post = (job.post || []).filter(function (c, i) { return drop.indexOf(i) < 0; });
+        if (!job.post.length) { delete job.post; }
+        rule.required = true;
+      }
+    }
+    var outputs = (job.outputs || []).slice();
+    if (e.index === null) { outputs.push(rule); } else { outputs[e.index] = rule; }
+    job.outputs = outputs;
+    var number = e.index === null ? outputs.length : e.index + 1, res;
+    try { res = await busy($("o-save"), function () { return putJob(e.jobId, e.version, job); }); }
+    catch (err) { formError("output-dialog", "o-result", "Output not saved, could not reach the server: " + err.message); return; }
+    if (!res.ok) {
+      if (res.status === 409 && errorText(res).indexOf(STALE_HINT) >= 0 && $("output-dialog").open) {
+        staleBox("o-result", "Output", errorText(res), function () { openOutput(e.jobId, e.index, e.base.source, e.kind); });
+        return;
+      }
+      formError("output-dialog", "o-result", "Output not saved: " + errorText(res));
+      return;
+    }
+    $("output-dialog").close();
+    toast(savedText("Saved output " + number + ". It is delivered from the next run.", res.data), savedKind(res.data));
+    await refreshOutputs(e.jobId);
+    refresh();
+  }
+
+  async function removeOutput() {
+    var e = outEdit;
+    if (!e || e.index === null) { return; }
+    var yes = await ask({ title: "Remove output " + (e.index + 1) + "?",
+      text: "From the next run, " + (e.base.source || "this output") + " is no longer delivered. " +
+        "Files delivered so far stay where they are.", confirm: "Remove output", danger: true });
+    if (!yes) { return; }
+    var job = JSON.parse(JSON.stringify(e.job)), res;
+    job.outputs.splice(e.index, 1);
+    if (!job.outputs.length) { delete job.outputs; }
+    try { res = await putJob(e.jobId, e.version, job); }
+    catch (err) { formError("output-dialog", "o-result", "Output not removed, could not reach the server: " + err.message); return; }
+    if (!res.ok) { formError("output-dialog", "o-result", "Output not removed: " + errorText(res)); return; }
+    $("output-dialog").close();
+    toast(savedText("Removed output " + (e.index + 1) + ".", res.data), savedKind(res.data));
+    await refreshOutputs(e.jobId);
+  }
+
   // ------------------------------------------------------------ actions
 
   var TEST_RUN_TEXT = "This runs the real commands against the real project folders. " +
@@ -2247,9 +2953,10 @@ kbd {
   // Run from a click or a key: a test install asks first, as its commands are real.
   async function runJob(jobId) {
     if (state.testInstall) {
-      var job = jobById(jobId);
+      var job = jobById(jobId), text = TEST_RUN_TEXT, targets = await deliveryTargets(jobId);
+      if (targets.length) { text += " Outputs are delivered to: " + targets.join(", ") + "."; }
       var yes = await ask({ title: "Run " + (job ? job.name : jobId) + " in the test install?",
-        text: TEST_RUN_TEXT, confirm: "Run" });
+        text: text, confirm: "Run" });
       if (!yes) { return; }
     }
     return startRun(jobId);
@@ -3098,7 +3805,7 @@ kbd {
   // ---- file and folder dialogs on the machine
 
   function syncPickButtons() {
-    ["j-cwd-pick", "j-add-py", "j-add-ps1"].forEach(function (id) { $(id).disabled = picking; });
+    ["j-cwd-pick", "j-add-py", "j-add-ps1", "o-to-pick"].forEach(function (id) { $(id).disabled = picking; });
     $("add-job").disabled = addBlocked || picking;
     $("add-any-job").disabled = addBlocked;
   }
@@ -3119,7 +3826,7 @@ kbd {
     syncPickButtons();
     if (res && !res.ok) { problem = "Dialog: " + errorText(res); }
     if (problem) {
-      if (failId) { formError("job-dialog", failId, problem); } else { toast(problem, "error"); }
+      if (failId) { formError($(failId).closest("dialog").id, failId, problem); } else { toast(problem, "error"); }
       return null;
     }
     return res.data && !res.data.cancelled ? res.data : null;
@@ -3346,7 +4053,7 @@ kbd {
     state.editing = jobId;
     optionCache = {};  // the scripts may have changed since the editor was last open
     editor = { id: jobId, schedule: raw.schedule === undefined ? "manual" : raw.schedule, schedOpen: false,
-               monthly: null, idTouched: false };
+               monthly: null, idTouched: false, raw: raw };
     $("j-title").textContent = jobId ? "Edit " + (raw.name || jobId) : "Add job";
     $("j-name").value = raw.name || "";
     $("j-id").hidden = !!jobId;
@@ -3434,6 +4141,10 @@ kbd {
     if (text) { job.follow_up = text; }
     text = $("j-notes").value.replace(/\s+$/, "");
     if (text.trim()) { job.notes = text; }
+    // set on the page's Outputs section, not in this form: keep them
+    var raw = editor.raw || {};
+    if (raw.outputs) { job.outputs = raw.outputs; }
+    if (raw.watch) { job.watch = raw.watch; }
     return job;
   }
 
@@ -3693,6 +4404,24 @@ kbd {
   });
   $("job-dialog").addEventListener("close", function () { state.editing = null; editor = null; formSteps = []; });
   $("jobform").addEventListener("submit", saveJob);
+  $("outputform").addEventListener("submit", saveOutput);
+  $("output-dialog").addEventListener("close", function () { outEdit = null; clearTimeout(outTimer); });
+  $("o-to").addEventListener("input", function () { queueOutputPreview(); });
+  $("o-to-pick").addEventListener("click", pickOutputFolder);
+  ["o-versions", "o-subfolder", "o-date", "o-unit"].forEach(function (id) {
+    $(id).addEventListener("change", function () { syncOutputForm(); queueOutputPreview(0); });
+  });
+  ["o-custom", "o-shift"].forEach(function (id) { $(id).addEventListener("input", function () { queueOutputPreview(); }); });
+  $("o-how").addEventListener("change", function () {
+    var e = outEdit, how = $("o-how").value;
+    if (!e) { return; }
+    e.howChanged = true;
+    e.forced = null;
+    e.settingFolder = how === e.base.how ? e.base.setting_folder || null : null;
+    e.levels = null;
+    queueOutputPreview(0);
+  });
+  $("o-remove").addEventListener("click", removeOutput);
   $("c-ok").addEventListener("click", function () { $("confirm-dialog").close("ok"); });
   $("c-cancel").addEventListener("click", function () { $("confirm-dialog").close(""); });
   $("confirm-dialog").addEventListener("close", function () {
