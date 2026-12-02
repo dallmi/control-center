@@ -38,8 +38,8 @@ def test_page_shows_last_check_line():
 def test_page_has_picker_and_job_form():
     html = PAGE.read_text(encoding="ascii")
     for marker in ['id="s-wd-mon"', 'id="s-wd-sun"', 'type="time"', 'id="s-time-add"',
-                   'id="add-job"', 'id="jobform"', 'id="j-pick"', 'id="d-edit-job"',
-                   'id="d-delete-job"', "/api/pick-file", "/api/ui-jobs", "ui_error",
+                   'id="add-job"', 'id="jobform"', 'id="d-edit-job"',
+                   'id="d-delete-job"', "/api/pick-file", "ui_error",
                    "addBlocked"]:
         assert marker in html
 
@@ -97,8 +97,8 @@ def test_page_shows_typical_durations():
 
 def test_page_has_script_sequences_and_argument_forms():
     html = PAGE.read_text(encoding="ascii")
-    for marker in ['id="j-scripts"', 'id="j-pause"', "/api/pick-file?multiple=1",
-                   "/api/script-options", "job.scripts", "pause_seconds",
+    for marker in ['id="j-steps"', 'id="j-pause"', "/api/pick-file?multiple=1",
+                   "/api/script-options", "pause_seconds",
                    "function dragScript(", "function readArgs(",
                    "function writeArgs("]:
         assert marker in html
@@ -118,3 +118,12 @@ def test_page_previews_the_configured_steps():
     for marker in ['id="plan-view"', "job.steps", "job.steps_changed",
                    "function renderPlan("]:
         assert marker in html
+
+
+def test_page_has_general_job_editor():
+    html = PAGE.read_text(encoding="ascii")
+    for marker in ['id="j-steps"', 'id="j-pre"', 'id="j-post"', 'id="j-notes"',
+                   'id="j-period"', 'id="j-cwd-pick"', 'id="add-any-job"',
+                   "/api/config", "function splitCommand(", "function jobFromForm("]:
+        assert marker in html
+    assert "/api/ui-jobs" not in html and "added in page" not in html

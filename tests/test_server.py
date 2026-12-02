@@ -564,6 +564,23 @@ def test_script_options_resolves_relative_path(conv_env):
     assert status == 400 and "unknown placeholder" in data["error"]
 
 
+def test_script_options_expands_placeholders_in_the_path(conv_env):
+    # Steps hold paths as the page writes them: {projects}\... when the
+    # script lies in the projects folder (projects is tmp_path here).
+    client, _, _, tmp_path = conv_env
+    job = tmp_path / "jobdir"
+    job.mkdir()
+    (job / "run.py").write_text(
+        "import argparse\np = argparse.ArgumentParser()\n"
+        "p.add_argument('--full', action='store_true')\n", encoding="utf-8")
+    path = "{projects}" + os.sep + "jobdir" + os.sep + "run.py"
+    status, data = client.json("POST", "/api/script-options", {"path": path})
+    assert status == 200 and data["options"][0]["name"] == "--full"
+    status, data = client.json("POST", "/api/script-options",
+                               {"path": "{nope}" + os.sep + "run.py"})
+    assert status == 400 and "unknown placeholder" in data["error"]
+
+
 # ------------------------------------------------------------ config API
 
 NOT_CONVERTED = ("jobs.toml has not been converted yet - restart serve to "

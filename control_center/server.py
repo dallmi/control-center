@@ -588,14 +588,21 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _script_options(self) -> dict:
         """The argparse options of a script, read from its text (it is not
-        run). A relative path is resolved against the expanded `cwd`. An
-        unreadable script has none; the page then offers free text only."""
+        run). Placeholders in the path are expanded ({projects}\\...); a
+        relative path is resolved against the expanded `cwd`. An unreadable
+        script has none; the page then offers free text only."""
         body = self._body_json()
         path, raw_cwd = body.get("path"), body.get("cwd")
         if not isinstance(path, str) or not path:
             raise _error(400, "path must be text")
         if not path.lower().endswith(".py"):
             raise _error(400, "path must be a .py path")
+        if "{" in path or "%" in path:
+            try:
+                ctx = placeholder_context(self._config().settings)
+                path = expand(path, ctx, os.environ, "path")
+            except ConfigError as e:
+                raise _error(400, str(e))
         if not Path(path).is_absolute():
             if not isinstance(raw_cwd, str) or not raw_cwd:
                 raise _error(400, "a relative path needs cwd")
