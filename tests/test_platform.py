@@ -108,6 +108,46 @@ def test_posix_misc(tmp_path, capsys):
     p.kill_tree(pid)  # already gone: no error
 
 
+def test_kill_tree_of_a_dead_unreaped_process_is_no_error(tmp_path):
+    # macOS answers killpg on a group that holds only a zombie with EPERM,
+    # not ESRCH; that is "already gone", not a failure (was flaky above).
+    import os
+    import signal
+    import time
+    if os.name == "nt":
+        return
+    p = PosixPlatform(tmp_path)
+    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    os.killpg(proc.pid, signal.SIGKILL)
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(proc.pid)],
+                               capture_output=True, text=True).stdout.strip()
+        if state.startswith("Z"):
+            break
+        time.sleep(0.01)
+    try:
+        p.kill_tree(proc.pid)
+    finally:
+        proc.wait()
+
+
+def test_kill_tree_still_reports_a_real_permission_error(tmp_path,
+                                                         monkeypatch):
+    import os
+    if os.name == "nt":
+        return
+
+    def denied(*a):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", denied)
+    monkeypatch.setattr(os, "kill", denied)
+    import pytest
+    with pytest.raises(PermissionError):
+        PosixPlatform(tmp_path).kill_tree(4242)
+
+
 def test_current_platform_is_posix_here(tmp_path):
     import os
     if os.name != "nt":
