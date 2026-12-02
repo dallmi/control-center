@@ -90,3 +90,11 @@ def test_watched_folders_origins(tmp_path):
         (tmp_path / "setf", "delivery target"),
         (tmp_path / "added", "added"),
     ]
+
+
+def test_relative_post_check_is_watched_in_the_job_folder(tmp_path):
+    job = Job(id="j", name="Job", cwd=tmp_path, period="day", schedule=DAILY,
+              steps=(), pre=(), post=(Check("new_file", "out/*.csv"),),
+              vars={}, group=None, follow_up="", remind_from_day=None)
+    got = watched_folders(job, ScanResult(settings=(), paths=()))
+    assert (tmp_path / "out", "post-check") in got

@@ -2187,7 +2187,10 @@ def watched_folders(job: Job, scan: ScanResult) -> list[tuple[Path, str]]:
         if step.cwd is not None:
             add(step.cwd, "step folder")
     for check in job.post:
-        add(_check_folder(check.target), "post-check")
+        folder = _check_folder(check.target)
+        if folder is not None and not folder.is_absolute():
+            folder = Path(job.cwd) / folder  # as checks.py resolves targets
+        add(folder, "post-check")
     for s in scan.settings:
         if s.folder_like and s.default and _ABS.match(s.default):
             add(Path(s.default), "setting default")
