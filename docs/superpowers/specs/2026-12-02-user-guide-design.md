@@ -97,7 +97,7 @@ the error; the conversion/test-install header cues if useful.
   secrets-like file as an example (the demo today has an "exists" check on
   `token.json` for one job; the screenshot demo must not show such a file).
 - The installer stops being pure ASCII, or becomes too large to paste
-  comfortably (budget: the whole installer at most 1.6 MB, enforced by a test).
+  comfortably (budget: the whole installer at most 2.5 MB, enforced by a test).
 - The guide prints to a blank or broken PDF (the `html-guide` pitfalls).
 - An image is committed that no guide page references, or a referenced image
   is missing.
@@ -150,9 +150,10 @@ app itself may not.
   (served with the CSS injected, or linked - builder's call, no network).
 - `control_center/static/guide/img/shot-NN-slug.png` - the screenshots, at
   most 1400 px wide (this wins over the skill's 1500 px capture size) and at
-  most 60 KB each after palette reduction; 8 to 12 of them. **The installer
+  most 80 KB each after palette reduction; 10 to 14 of them. **The installer
   budget is hard** (controller's call, 2026-12-02): the whole installer stays
-  at or below 1.6 MB, enforced by a test that fails the build. If the shots
+  at or below 2.5 MB (raised from 1.6 MB by the owner on approval,
+  2026-12-02), enforced by a test that fails the build. If the shots
   do not fit, the set shrinks or the crops get tighter; the budget does not
   move. (Fallback, only if the owner later wants more shots: a second
   installer for the guide alone.)
