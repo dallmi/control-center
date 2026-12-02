@@ -5,7 +5,7 @@ import pytest
 
 from control_center.config import OutputRule
 from control_center.outputs import (
-    PRESETS, generalize, match, shift_date, subfolder_name, target_folder,
+    PRESETS, date_width, generalize, match, shift_date, subfolder_name, target_folder,
     with_option,
 )
 
@@ -105,3 +105,12 @@ def test_rule_with_several_date_parts_matches():
     m = match(r, Path(r"d:\r\2027\2027_01\A.csv"))
     assert m and m.when == date(2027, 1, 1)
     assert match(r, Path(r"d:\r\2027\2027_13\A.csv")) is None
+
+
+def test_date_width_is_the_widest_part():
+    assert date_width(r"D:\R\2027_02\a_2027_02_03.csv") == "day"
+    assert date_width(r"D:\R\a_202702.csv") == "month"
+    assert date_width(r"D:\R\2027\a.csv") == "year"
+    assert date_width(r"D:\R\2027\a_2027_02.csv") == "month"
+    assert date_width(r"D:\R\a.csv") is None
+    assert date_width(r"D:\R\report_2027_13.csv") is None

@@ -258,75 +258,89 @@ def _load_outputs(raw: object, jid: str, step_names: frozenset, ctx,
         w = f"job '{jid}': outputs[{i}]"
         if not isinstance(r, dict):
             raise ConfigError(f"{w}: must be a table")
-        _no_unknown_keys(r, OUTPUT_KEYS, w)
+        out.append(_output_rule(r, w, step_names, ctx, env, settings, i))
+    return tuple(out)
 
-        def choice(key, allowed, default):
-            v = r.get(key, default)
-            if v not in allowed:
-                raise ConfigError(
-                    f"{w}: {key} '{v}' must be one of {', '.join(allowed)}")
-            return v
 
-        kind = choice("kind", OUTPUT_KINDS, "file")
-        versions = choice("versions", OUTPUT_VERSIONS, "newest")
-        date_from = choice("date", OUTPUT_DATES, "run")
-        unit = choice("shift_unit", SHIFT_UNITS, "month")
-        shift = r.get("shift", 0)
-        if (isinstance(shift, bool) or not isinstance(shift, int)
-                or not -MAX_SHIFT <= shift <= MAX_SHIFT):
+def load_output_rule(raw: dict, step_names: frozenset, ctx, env) -> OutputRule:
+    """One raw rule as the page would save it, validated and expanded like
+    the loader does. A setting rule may leave `setting_folder` out (the
+    preview proposes one); a repeated `how` is not checked here."""
+    if not isinstance(raw, dict):
+        raise ConfigError("output rule: must be a table")
+    return _output_rule(raw, "output rule", step_names, ctx, env, {}, 0,
+                        partial=True)
+
+
+def _output_rule(r: dict, w: str, step_names: frozenset, ctx, env,
+                 settings: dict, i: int, partial: bool = False) -> OutputRule:
+    _no_unknown_keys(r, OUTPUT_KEYS, w)
+
+    def choice(key, allowed, default):
+        v = r.get(key, default)
+        if v not in allowed:
             raise ConfigError(
-                f"{w}: shift must be an integer {-MAX_SHIFT}..{MAX_SHIFT}")
-        required = r.get("required", False)
-        if not isinstance(required, bool):
-            raise ConfigError(f"{w}: required must be true or false")
-        subfolder = _str(r, "subfolder", w, "")
-        if versions == "history" and not subfolder:
-            raise ConfigError(f"{w}: versions = 'history' needs a subfolder")
-        rest = subfolder
-        for t in SUBFOLDER_TOKENS:
-            rest = rest.replace(t, "")
-        if (".." in subfolder or SUBFOLDER_BAD_RE.search(rest)
-                or "{" in rest or "}" in rest):
+                f"{w}: {key} '{v}' must be one of {', '.join(allowed)}")
+        return v
+
+    kind = choice("kind", OUTPUT_KINDS, "file")
+    versions = choice("versions", OUTPUT_VERSIONS, "newest")
+    date_from = choice("date", OUTPUT_DATES, "run")
+    unit = choice("shift_unit", SHIFT_UNITS, "month")
+    shift = r.get("shift", 0)
+    if (isinstance(shift, bool) or not isinstance(shift, int)
+            or not -MAX_SHIFT <= shift <= MAX_SHIFT):
+        raise ConfigError(
+            f"{w}: shift must be an integer {-MAX_SHIFT}..{MAX_SHIFT}")
+    required = r.get("required", False)
+    if not isinstance(required, bool):
+        raise ConfigError(f"{w}: required must be true or false")
+    subfolder = _str(r, "subfolder", w, "")
+    if versions == "history" and not subfolder:
+        raise ConfigError(f"{w}: versions = 'history' needs a subfolder")
+    rest = subfolder
+    for t in SUBFOLDER_TOKENS:
+        rest = rest.replace(t, "")
+    if (".." in subfolder or SUBFOLDER_BAD_RE.search(rest)
+            or "{" in rest or "}" in rest):
+        raise ConfigError(
+            f"{w}: subfolder '{subfolder}' may only use a plain name "
+            f"and the tokens {', '.join(SUBFOLDER_TOKENS)}")
+    how = _str(r, "how", w, "copy")
+    m = HOW_RE.fullmatch(how)
+    if not m:
+        raise ConfigError(
+            f"{w}: how '{how}' must be copy, env:NAME or "
+            "option:STEP:--flag")
+    if how.startswith("option:") and m.group(1) not in step_names:
+        raise ConfigError(
+            f"{w}: how names step '{m.group(1)}', which the job "
+            "does not have")
+    source = _expand(_str(r, "source", w), ctx, env, f"{w}.source")
+    deliver_to = Path(_expand(_str(r, "deliver_to", w), ctx, env,
+                              f"{w}.deliver_to"))
+    setting = None
+    if how == "copy":
+        if "setting_folder" in r:
             raise ConfigError(
-                f"{w}: subfolder '{subfolder}' may only use a plain name "
-                f"and the tokens {', '.join(SUBFOLDER_TOKENS)}")
-        how = _str(r, "how", w, "copy")
-        m = HOW_RE.fullmatch(how)
-        if not m:
-            raise ConfigError(
-                f"{w}: how '{how}' must be copy, env:NAME or "
-                "option:STEP:--flag")
-        if how.startswith("option:") and m.group(1) not in step_names:
-            raise ConfigError(
-                f"{w}: how names step '{m.group(1)}', which the job "
-                "does not have")
-        source = _expand(_str(r, "source", w), ctx, env, f"{w}.source")
-        deliver_to = Path(_expand(_str(r, "deliver_to", w), ctx, env,
-                                  f"{w}.deliver_to"))
-        setting = None
-        if how == "copy":
-            if "setting_folder" in r:
-                raise ConfigError(
-                    f"{w}: setting_folder only goes with env: or option:")
-        else:
-            if "setting_folder" not in r:
-                raise ConfigError(f"{w}: how '{how}' needs a setting_folder")
+                f"{w}: setting_folder only goes with env: or option:")
+    else:
+        if "setting_folder" in r:
             setting = Path(_expand(_str(r, "setting_folder", w), ctx, env,
                                    f"{w}.setting_folder"))
-            if how in settings:
-                raise ConfigError(
-                    f"{w}: how '{how}' is already used by outputs"
-                    f"[{settings[how]}]")
-            settings[how] = i
-        if date_from == "source" and (setting is not None
-                                      or DATE_MARK not in source):
+        elif not partial:
+            raise ConfigError(f"{w}: how '{how}' needs a setting_folder")
+        if how in settings:
             raise ConfigError(
-                f"{w}: date = 'source' needs a {DATE_MARK} in source and "
-                "how = 'copy'")
-        out.append(OutputRule(source, kind, deliver_to, versions, subfolder,
-                              date_from, shift, unit, how, setting,
-                              required))
-    return tuple(out)
+                f"{w}: how '{how}' is already used by outputs"
+                f"[{settings[how]}]")
+        settings[how] = i
+    if date_from == "source" and (how != "copy" or DATE_MARK not in source):
+        raise ConfigError(
+            f"{w}: date = 'source' needs a {DATE_MARK} in source and "
+            "how = 'copy'")
+    return OutputRule(source, kind, deliver_to, versions, subfolder,
+                      date_from, shift, unit, how, setting, required)
 
 
 def _load_watch(raw: object, jid: str, ctx, env) -> tuple[Path, ...]:

@@ -1146,3 +1146,242 @@ def test_deliver_again_needs_good_host(env):
     assert client.call("POST", path, host=f"evil.example:{port}")[0] == 403
     assert client.call("POST", path, header=False)[0] == 403
     assert plat.spawned == []
+
+
+# ------------------------------------------------------- outputs API
+
+OUT_JOB = (
+    "[[job]]\n"
+    "id = 'alpha'\n"
+    "name = 'Alpha'\n"
+    "cwd = '{projects}'\n"
+    "period = 'day'\n"
+    "schedule = 'manual'\n"
+    "steps = [{ name = 'Make', cmd = 'a.py' }, { name = 'Pub', cmd = 'b.py' }]\n"
+    "post = [{ check = 'modified', glob = '{projects}/set/*.csv' }]\n"
+    "[job.vars]\n"
+    "KEPT = 'x'\n"
+    "[[job.outputs]]\n"
+    "source = '{projects}/out/Report_2027_02.csv'\n"
+    "deliver_to = '{projects}/deliver'\n"
+    "[[job.outputs]]\n"
+    "source = '{projects}/out/b.csv'\n"
+    "deliver_to = '{projects}/deliver'\n"
+    "how = 'env:REPORT_DIR'\n"
+    "setting_folder = '{projects}/set'\n"
+)
+
+A_PY = ("import os\n"
+        "n = os.environ.get('NAME_X')\n"
+        "d = os.environ.get('REPORT_DIR', r'D:\\Tools\\Reports')\n"
+        "o = os.environ['OUT_DIR']\n")
+B_PY = "x = r'D:\\Tools\\Reports\\final.csv'\n"
+
+
+@pytest.fixture
+def out_env(tmp_path):
+    (tmp_path / "a.py").write_text(A_PY, encoding="utf-8")
+    (tmp_path / "b.py").write_text(B_PY, encoding="utf-8")
+    yield from _serve(tmp_path, FakePlatform(), job=OUT_JOB)
+
+
+def _written_run(store, tmp_path, paths, when=NOW, deliveries=()):
+    from control_center.delivery import Written
+    rec = store.new_run("alpha", "manual", ["Make", "Pub"], 1, when)
+    rec.outcome = "succeeded"
+    rec.deliveries = list(deliveries)
+    store.save(rec)
+    store.write_written("alpha", rec.run_id, Written(
+        [{"path": str(p), "size": 1, "mtime": "2026-11-30T09:00:00"}
+         for p in paths], "cap"))
+    return rec
+
+
+def test_outputs_lists_latest_written_and_watched(out_env):
+    client, plat, store, tmp_path = out_env
+    old = _written_run(store, tmp_path, [tmp_path / "old.csv"],
+                       when=NOW - timedelta(days=2))
+    new = _written_run(store, tmp_path, [tmp_path / "out" / "b.csv"],
+                       deliveries=[{"rule": 1, "status": "delivered",
+                                    "target": "T", "files": 1,
+                                    "reason": ""}])
+    bare = store.new_run("alpha", "manual", ["Make", "Pub"], 1,
+                         NOW + timedelta(hours=1))  # newest, no written list
+    status, data = client.json("GET", "/api/jobs/alpha/outputs")
+    assert status == 200
+    assert data["run_id"] == new.run_id != old.run_id != bare.run_id
+    assert [e["path"] for e in data["written"]] == [
+        str(tmp_path / "out" / "b.csv")]
+    assert data["incomplete"] == "cap"
+    assert {"folder": str(tmp_path), "origin": "job folder"} in data["watched"]
+    assert [s["how"] for s in data["settings"]] == [
+        "env:REPORT_DIR", "env:OUT_DIR", "env:NAME_X"]
+    assert data["settings"][0] == {
+        "how": "env:REPORT_DIR", "name": "REPORT_DIR",
+        "default": "D:\\Tools\\Reports", "file": "a.py", "line": 3,
+        "folder_like": True}
+    assert {"folder": "D:\\Tools\\Reports", "file": "b.py", "line": 1} \
+        in data["paths"]
+    assert data["rules"] == [
+        {"index": 0, "status": None, "target": None, "reason": None},
+        {"index": 1, "status": "delivered", "target": "T", "reason": ""}]
+
+
+def test_outputs_before_any_run(out_env):
+    client, *_ = out_env
+    status, data = client.json("GET", "/api/jobs/alpha/outputs")
+    assert status == 200
+    assert data["run_id"] is None and data["written"] == []
+    assert data["incomplete"] is None
+    assert [r["status"] for r in data["rules"]] == [None, None]
+    assert client.json("GET", "/api/jobs/nope/outputs")[0] == 404
+
+
+def _preview(client, rule, index=None):
+    return client.json("POST", "/api/jobs/alpha/outputs/preview",
+                       {"rule": rule, "index": index})
+
+
+def test_preview_target_and_date_note(out_env):
+    client, plat, store, tmp_path = out_env
+    rule = {"source": "{projects}/out/Report_2027_02.csv",
+            "deliver_to": "{projects}/deliver", "versions": "history",
+            "subfolder": "{YYYY}_{MM}"}
+    status, data = _preview(client, rule)
+    assert status == 200
+    assert data["target"] == str(tmp_path / "deliver" / "2026_11")  # NOW
+    assert data["generalized"] == f"{tmp_path}/out/Report_<date>.csv"
+    assert data["date_note"] == "matches each month's folder"
+    assert (data["setting_folder"], data["moves"], data["later_step_reads"],
+            data["replaces_post"], data["conflict"]) == (None, [], False, [],
+                                                         None)
+    assert data["suggested_how"] == "copy"
+    # the run date follows the file's own date when asked, null without one
+    src = dict(rule, date="source")
+    assert _preview(client, src)[1]["target"] is None
+    _written_run(store, tmp_path, [tmp_path / "out" / "Other.csv"])
+    assert _preview(client, src)[1]["target"] is None  # no file matches
+    _written_run(store, tmp_path, [tmp_path / "out" / "Report_2027_03.csv"],
+                 when=NOW + timedelta(seconds=30))
+    assert _preview(client, src)[1]["target"] == str(
+        tmp_path / "deliver" / "2027_03")
+    _written_run(store, tmp_path, [tmp_path / "out" / "Report_2027_02.csv"],
+                 when=NOW + timedelta(minutes=1))
+    assert _preview(client, src)[1]["target"] == str(
+        tmp_path / "deliver" / "2027_02")
+    plain = _preview(client, {"source": "{projects}/out/a.csv",
+                              "deliver_to": "{projects}/deliver"})[1]
+    assert plain["date_note"] is None
+    assert plain["target"] == str(tmp_path / "deliver")
+
+
+def test_preview_date_note_by_widest_part(out_env):
+    client, _, _, tmp_path = out_env
+    base = {"deliver_to": "{projects}/deliver"}
+    for source, note in [
+            ("{projects}/2027/a_2027_02_03.csv", "matches each day's folder"),
+            ("{projects}/2027/a.csv", "matches each year's folder")]:
+        assert _preview(client, dict(base, source=source))[1]["date_note"] \
+            == note
+
+
+def test_preview_rejects_an_invalid_rule(out_env):
+    client, *_ = out_env
+    status, data = _preview(client, {"source": "x", "deliver_to": "y",
+                                     "how": "nonsense"})
+    assert status == 400 and "how 'nonsense'" in data["error"]
+    assert client.json("POST", "/api/jobs/alpha/outputs/preview",
+                       {"rule": "x"})[0] == 400
+    assert client.json("POST", "/api/jobs/alpha/outputs/preview",
+                       {"rule": {}, "index": "a"})[0] == 400
+
+
+def test_preview_proposes_common_folder(out_env):
+    client, plat, store, tmp_path = out_env
+    a = tmp_path / "_Reports" / "A" / "2027_02" / "a.csv"
+    b = tmp_path / "_Reports" / "B" / "2027_02" / "b.csv"
+    rule = {"source": str(a), "deliver_to": "{projects}/deliver",
+            "how": "env:OUT_DIR"}  # no default, no setting_folder
+    # without a run there is nothing to propose from
+    assert _preview(client, rule)[1]["setting_folder"] is None
+    _written_run(store, tmp_path, [a, b])
+    status, data = _preview(client, rule)
+    assert status == 200
+    assert data["setting_folder"] == str(tmp_path / "_Reports")
+    assert data["moves"] == [str(a), str(b)]
+
+
+def test_preview_setting_folder_prefers_given_then_default(out_env):
+    client, plat, store, tmp_path = out_env
+    rule = {"source": "{projects}/out/x.csv", "deliver_to": "{projects}/d",
+            "how": "env:REPORT_DIR"}
+    assert _preview(client, rule)[1]["setting_folder"] == "D:\\Tools\\Reports"
+    rule["setting_folder"] = "{projects}/mine"
+    assert _preview(client, rule)[1]["setting_folder"] == str(
+        tmp_path / "mine")
+
+
+def test_preview_later_step_reads(out_env):
+    client, *_ = out_env
+    rule = {"source": "{projects}/out/x.csv", "deliver_to": "{projects}/d",
+            "how": "env:REPORT_DIR", "setting_folder": "D:\\Tools\\Reports"}
+    data = _preview(client, rule)[1]
+    assert data["later_step_reads"] is True  # step Pub names that folder
+    assert data["suggested_how"] == "copy"
+    rule["setting_folder"] = "D:\\Tools\\Elsewhere"
+    assert _preview(client, rule)[1]["later_step_reads"] is False
+
+
+def test_preview_suggests_a_setting_that_holds_the_source(out_env):
+    client, *_ = out_env
+    rule = {"source": "D:\\Tools\\Reports\\x.csv",
+            "deliver_to": "{projects}/d"}
+    data = _preview(client, rule)[1]
+    # the default folder is read by a later step, so copy stays the answer
+    assert data["suggested_how"] == "copy"
+    rule["source"] = "{projects}/elsewhere/x.csv"
+    assert _preview(client, rule)[1]["suggested_how"] == "copy"
+
+
+def test_preview_suggests_setting_when_nobody_reads_the_folder(tmp_path):
+    (tmp_path / "a.py").write_text(
+        "import os\nd = os.environ.get('REPORT_DIR', r'D:\\Tools\\R')\n",
+        encoding="utf-8")
+    job = OUT_JOB.replace("cmd = 'b.py'", "cmd = 'echo hi'")
+    for client, *_ in _serve(tmp_path, FakePlatform(), job=job):
+        rule = {"source": "D:\\Tools\\R\\x.csv",
+                "deliver_to": "{projects}/d"}
+        assert _preview(client, rule)[1]["suggested_how"] == "env:REPORT_DIR"
+
+
+def test_preview_replaces_post_check(out_env):
+    client, *_ = out_env
+    rule = {"source": "{projects}/out/x.csv", "deliver_to": "{projects}/d",
+            "how": "env:REPORT_DIR", "setting_folder": "{projects}/set"}
+    assert _preview(client, rule)[1]["replaces_post"] == [0]
+    rule["setting_folder"] = "D:\\Tools\\Elsewhere"
+    assert _preview(client, rule)[1]["replaces_post"] == []
+    rule.update(how="copy")
+    del rule["setting_folder"]
+    assert _preview(client, rule)[1]["replaces_post"] == []
+
+
+def test_preview_conflict(out_env):
+    client, *_ = out_env
+    rule = {"source": "{projects}/out/x.csv", "deliver_to": "{projects}/d",
+            "how": "env:REPORT_DIR", "setting_folder": "{projects}/s"}
+    assert _preview(client, rule)[1]["conflict"] == \
+        "env:REPORT_DIR is already used by output 2"
+    assert _preview(client, rule, index=1)[1]["conflict"] is None
+    assert _preview(client, dict(rule, how="env:OTHER"))[1]["conflict"] is None
+
+
+def test_outputs_needs_good_host(out_env):
+    client, *_ = out_env
+    port = client.base.rsplit(":", 1)[1]
+    host = f"evil.example:{port}"
+    assert client.call("GET", "/api/jobs/alpha/outputs", host=host)[0] == 403
+    assert client.call("POST", "/api/jobs/alpha/outputs/preview",
+                       {"rule": {}}, host=host)[0] == 403
+    assert client.call("POST", "/api/jobs/alpha/outputs/preview",
+                       {"rule": {}}, header=False)[0] == 403

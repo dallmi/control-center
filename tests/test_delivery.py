@@ -9,8 +9,8 @@ from control_center.config import (
     Check, Config, Job, OutputRule, Schedule, Settings, Step,
 )
 from control_center.delivery import (
-    Written, copy_into, deliver, plan_settings, record_written, redeliver,
-    watched_folders,
+    Written, copy_into, deliver, later_step_reads, plan_settings,
+    propose_setting_folder, record_written, redeliver, watched_folders,
 )
 from control_center.state import StateStore
 from tests.fakes import FakePlatform
@@ -568,3 +568,36 @@ def test_redeliver_busy_lock_returns_none(tmp_path):
     assert held is not None
     assert redeliver(cfg, "j", rec.run_id, store, plat) is None
     assert plat.notifications == []
+
+
+# --------------------------------------------- setting folder and readers
+
+def test_propose_setting_folder_is_the_common_folder(tmp_path):
+    a = tmp_path / "_Reports" / "A" / "2027_02" / "a.csv"
+    b = tmp_path / "_Reports" / "B" / "2027_02" / "b.csv"
+    elsewhere = tmp_path.parent / "other" / "c.csv"
+    for p in (a, b):
+        put(p)
+    w = Written([{"path": str(p), "size": 1, "mtime": "x"}
+                 for p in (a, b, elsewhere)])
+    assert propose_setting_folder(w, tmp_path) == tmp_path / "_Reports"
+    one = Written([{"path": str(a), "size": 1, "mtime": "x"}])
+    assert propose_setting_folder(one, tmp_path) == a.parent
+    assert propose_setting_folder(Written([]), tmp_path) == tmp_path
+
+
+def test_propose_setting_folder_ignores_letter_case():
+    w = Written([{"path": r"D:\Tools\Out\A\a.csv", "size": 1, "mtime": "x"},
+                 {"path": r"d:\tools\out\B\b.csv", "size": 1, "mtime": "x"}])
+    assert str(propose_setting_folder(w, Path(r"D:\Tools"))).replace(
+        "\\", "/").lower().endswith("out")
+
+
+def test_later_step_reads_counts_only_later_steps_at_or_below():
+    scan = ScanResult((), (PathLiteral(r"D:\Tools\Reports\Sub", "a.py", 3, 1),
+                           PathLiteral(r"D:\Tools\Reports", "b.py", 4, 0)))
+    job = job_with(Path("."))
+    assert later_step_reads(job, scan, 0, Path(r"d:\tools\reports"))
+    assert not later_step_reads(job, scan, 1, Path(r"D:\Tools\Reports"))
+    assert not later_step_reads(job, scan, 0, Path(r"D:\Tools\Reports\Sub\X"))
+    assert not later_step_reads(job, scan, 0, Path(r"D:\Tools\Other"))

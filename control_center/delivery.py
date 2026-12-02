@@ -405,6 +405,40 @@ def deliver(job: Job, written: Written, run_start: datetime,
     return Delivery(items, missing)
 
 
+def _contains(folder, path) -> bool:
+    """`path` is `folder` itself or below it (case-insensitive)."""
+    return _below(path, folder) is not None or (
+        [x.casefold() for x in _parts(path)]
+        == [x.casefold() for x in _parts(folder)])
+
+
+def propose_setting_folder(written: Written, found_in: Path) -> Path:
+    """The deepest folder holding every entry written below the watched
+    folder `found_in` (`found_in` itself when there is none)."""
+    common: list[str] | None = None
+    for e in written.entries:
+        rest = _below(e["path"], found_in)
+        if not rest:
+            continue
+        dirs = rest[:-1]
+        if common is None:
+            common = list(dirs)
+            continue
+        n = 0
+        while (n < min(len(common), len(dirs))
+               and common[n].casefold() == dirs[n].casefold()):
+            n += 1
+        del common[n:]
+    return found_in.joinpath(*(common or []))
+
+
+def later_step_reads(job: Job, scan: ScanResult, setting_step: int,
+                     folder: Path) -> bool:
+    """Does a step after `setting_step` name a path at or below `folder`?"""
+    return any(p.step > setting_step and _contains(folder, p.folder)
+               for p in scan.paths)
+
+
 def redeliver(cfg: Config, job_id: str, run_id: str, store: StateStore,
               platform: Platform,
               now: Callable[[], datetime] = datetime.now) -> RunRecord | None:

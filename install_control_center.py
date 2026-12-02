@@ -1064,75 +1064,89 @@ def _load_outputs(raw: object, jid: str, step_names: frozenset, ctx,
         w = f"job '{jid}': outputs[{i}]"
         if not isinstance(r, dict):
             raise ConfigError(f"{w}: must be a table")
-        _no_unknown_keys(r, OUTPUT_KEYS, w)
+        out.append(_output_rule(r, w, step_names, ctx, env, settings, i))
+    return tuple(out)
 
-        def choice(key, allowed, default):
-            v = r.get(key, default)
-            if v not in allowed:
-                raise ConfigError(
-                    f"{w}: {key} '{v}' must be one of {', '.join(allowed)}")
-            return v
 
-        kind = choice("kind", OUTPUT_KINDS, "file")
-        versions = choice("versions", OUTPUT_VERSIONS, "newest")
-        date_from = choice("date", OUTPUT_DATES, "run")
-        unit = choice("shift_unit", SHIFT_UNITS, "month")
-        shift = r.get("shift", 0)
-        if (isinstance(shift, bool) or not isinstance(shift, int)
-                or not -MAX_SHIFT <= shift <= MAX_SHIFT):
+def load_output_rule(raw: dict, step_names: frozenset, ctx, env) -> OutputRule:
+    """One raw rule as the page would save it, validated and expanded like
+    the loader does. A setting rule may leave `setting_folder` out (the
+    preview proposes one); a repeated `how` is not checked here."""
+    if not isinstance(raw, dict):
+        raise ConfigError("output rule: must be a table")
+    return _output_rule(raw, "output rule", step_names, ctx, env, {}, 0,
+                        partial=True)
+
+
+def _output_rule(r: dict, w: str, step_names: frozenset, ctx, env,
+                 settings: dict, i: int, partial: bool = False) -> OutputRule:
+    _no_unknown_keys(r, OUTPUT_KEYS, w)
+
+    def choice(key, allowed, default):
+        v = r.get(key, default)
+        if v not in allowed:
             raise ConfigError(
-                f"{w}: shift must be an integer {-MAX_SHIFT}..{MAX_SHIFT}")
-        required = r.get("required", False)
-        if not isinstance(required, bool):
-            raise ConfigError(f"{w}: required must be true or false")
-        subfolder = _str(r, "subfolder", w, "")
-        if versions == "history" and not subfolder:
-            raise ConfigError(f"{w}: versions = 'history' needs a subfolder")
-        rest = subfolder
-        for t in SUBFOLDER_TOKENS:
-            rest = rest.replace(t, "")
-        if (".." in subfolder or SUBFOLDER_BAD_RE.search(rest)
-                or "{" in rest or "}" in rest):
+                f"{w}: {key} '{v}' must be one of {', '.join(allowed)}")
+        return v
+
+    kind = choice("kind", OUTPUT_KINDS, "file")
+    versions = choice("versions", OUTPUT_VERSIONS, "newest")
+    date_from = choice("date", OUTPUT_DATES, "run")
+    unit = choice("shift_unit", SHIFT_UNITS, "month")
+    shift = r.get("shift", 0)
+    if (isinstance(shift, bool) or not isinstance(shift, int)
+            or not -MAX_SHIFT <= shift <= MAX_SHIFT):
+        raise ConfigError(
+            f"{w}: shift must be an integer {-MAX_SHIFT}..{MAX_SHIFT}")
+    required = r.get("required", False)
+    if not isinstance(required, bool):
+        raise ConfigError(f"{w}: required must be true or false")
+    subfolder = _str(r, "subfolder", w, "")
+    if versions == "history" and not subfolder:
+        raise ConfigError(f"{w}: versions = 'history' needs a subfolder")
+    rest = subfolder
+    for t in SUBFOLDER_TOKENS:
+        rest = rest.replace(t, "")
+    if (".." in subfolder or SUBFOLDER_BAD_RE.search(rest)
+            or "{" in rest or "}" in rest):
+        raise ConfigError(
+            f"{w}: subfolder '{subfolder}' may only use a plain name "
+            f"and the tokens {', '.join(SUBFOLDER_TOKENS)}")
+    how = _str(r, "how", w, "copy")
+    m = HOW_RE.fullmatch(how)
+    if not m:
+        raise ConfigError(
+            f"{w}: how '{how}' must be copy, env:NAME or "
+            "option:STEP:--flag")
+    if how.startswith("option:") and m.group(1) not in step_names:
+        raise ConfigError(
+            f"{w}: how names step '{m.group(1)}', which the job "
+            "does not have")
+    source = _expand(_str(r, "source", w), ctx, env, f"{w}.source")
+    deliver_to = Path(_expand(_str(r, "deliver_to", w), ctx, env,
+                              f"{w}.deliver_to"))
+    setting = None
+    if how == "copy":
+        if "setting_folder" in r:
             raise ConfigError(
-                f"{w}: subfolder '{subfolder}' may only use a plain name "
-                f"and the tokens {', '.join(SUBFOLDER_TOKENS)}")
-        how = _str(r, "how", w, "copy")
-        m = HOW_RE.fullmatch(how)
-        if not m:
-            raise ConfigError(
-                f"{w}: how '{how}' must be copy, env:NAME or "
-                "option:STEP:--flag")
-        if how.startswith("option:") and m.group(1) not in step_names:
-            raise ConfigError(
-                f"{w}: how names step '{m.group(1)}', which the job "
-                "does not have")
-        source = _expand(_str(r, "source", w), ctx, env, f"{w}.source")
-        deliver_to = Path(_expand(_str(r, "deliver_to", w), ctx, env,
-                                  f"{w}.deliver_to"))
-        setting = None
-        if how == "copy":
-            if "setting_folder" in r:
-                raise ConfigError(
-                    f"{w}: setting_folder only goes with env: or option:")
-        else:
-            if "setting_folder" not in r:
-                raise ConfigError(f"{w}: how '{how}' needs a setting_folder")
+                f"{w}: setting_folder only goes with env: or option:")
+    else:
+        if "setting_folder" in r:
             setting = Path(_expand(_str(r, "setting_folder", w), ctx, env,
                                    f"{w}.setting_folder"))
-            if how in settings:
-                raise ConfigError(
-                    f"{w}: how '{how}' is already used by outputs"
-                    f"[{settings[how]}]")
-            settings[how] = i
-        if date_from == "source" and (setting is not None
-                                      or DATE_MARK not in source):
+        elif not partial:
+            raise ConfigError(f"{w}: how '{how}' needs a setting_folder")
+        if how in settings:
             raise ConfigError(
-                f"{w}: date = 'source' needs a {DATE_MARK} in source and "
-                "how = 'copy'")
-        out.append(OutputRule(source, kind, deliver_to, versions, subfolder,
-                              date_from, shift, unit, how, setting,
-                              required))
-    return tuple(out)
+                f"{w}: how '{how}' is already used by outputs"
+                f"[{settings[how]}]")
+        settings[how] = i
+    if date_from == "source" and (how != "copy" or DATE_MARK not in source):
+        raise ConfigError(
+            f"{w}: date = 'source' needs a {DATE_MARK} in source and "
+            "how = 'copy'")
+    return OutputRule(source, kind, deliver_to, versions, subfolder,
+                      date_from, shift, unit, how, setting, required)
 
 
 def _load_watch(raw: object, jid: str, ctx, env) -> tuple[Path, ...]:
@@ -2564,6 +2578,40 @@ def deliver(job: Job, written: Written, run_start: datetime,
     return Delivery(items, missing)
 
 
+def _contains(folder, path) -> bool:
+    """`path` is `folder` itself or below it (case-insensitive)."""
+    return _below(path, folder) is not None or (
+        [x.casefold() for x in _parts(path)]
+        == [x.casefold() for x in _parts(folder)])
+
+
+def propose_setting_folder(written: Written, found_in: Path) -> Path:
+    """The deepest folder holding every entry written below the watched
+    folder `found_in` (`found_in` itself when there is none)."""
+    common: list[str] | None = None
+    for e in written.entries:
+        rest = _below(e["path"], found_in)
+        if not rest:
+            continue
+        dirs = rest[:-1]
+        if common is None:
+            common = list(dirs)
+            continue
+        n = 0
+        while (n < min(len(common), len(dirs))
+               and common[n].casefold() == dirs[n].casefold()):
+            n += 1
+        del common[n:]
+    return found_in.joinpath(*(common or []))
+
+
+def later_step_reads(job: Job, scan: ScanResult, setting_step: int,
+                     folder: Path) -> bool:
+    """Does a step after `setting_step` name a path at or below `folder`?"""
+    return any(p.step > setting_step and _contains(folder, p.folder)
+               for p in scan.paths)
+
+
 def redeliver(cfg: Config, job_id: str, run_id: str, store: StateStore,
               platform: Platform,
               now: Callable[[], datetime] = datetime.now) -> RunRecord | None:
@@ -2680,6 +2728,23 @@ def generalize(path: str) -> str:
     def repl(m: re.Match) -> str:
         return DATE_MARK if _parse_parts(_digits(m.group(0))) else m.group(0)
     return _DATE_RE.sub(repl, path)
+
+
+def date_width(source: str) -> str | None:
+    """The widest date part in a source: "day", "month" or "year"; None
+    when it holds none. Parts already written as the marker count as month."""
+    found = []
+    for m in _DATE_RE.finditer(source):
+        if _parse_parts(_digits(m.group(0))) is None:
+            continue
+        found.append("day" if m.group("ymd") or m.group("ymd8")
+                     else "year" if m.group("y") else "month")
+    if not found and DATE_MARK in source:
+        return "month"
+    for w in ("day", "month", "year"):
+        if w in found:
+            return w
+    return None
 
 
 @dataclass(frozen=True)
@@ -4676,13 +4741,21 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from control_center import config_doc, script_args
 from control_center.config import (
-    Config, ConfigError, Schedule, _decode, _schedule_table, expand,
-    is_page_owned, load_config, parse_schedule, placeholder_context,
+    HOW_RE, Config, ConfigError, Schedule, _decode, _schedule_table, expand,
+    is_page_owned, load_config, load_output_rule, parse_schedule,
+    placeholder_context,
 )
 from control_center.config_doc import Doc, VersionConflict
+from control_center.checks import _resolve
+from control_center.delivery import (
+    _contains, _parts, later_step_reads, propose_setting_folder,
+    watched_folders,
+)
+from control_center.outputs import date_width, generalize, match, target_folder
 from control_center.periods import next_attempt
 from control_center.platform import PICK_FILTERS, Platform
 from control_center.scheduler import sync_job, sync_remind
+from control_center.script_scan import ScanResult, scan_job
 from control_center.state import StateStore, machine_id
 from control_center.status import (
     UPCOMING_DAYS, duration_stats, job_statuses, schedule_text,
@@ -4909,6 +4982,9 @@ class _Handler(BaseHTTPRequestHandler):
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "runs":
                 return self._job_runs(segs[2])
+            if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
+                    and segs[3] == "outputs":
+                return self._outputs(segs[2])
             if len(segs) == 4 and segs[:2] == ["api", "runs"]:
                 return self._run_detail(segs[2], segs[3], query)
             if len(segs) == 5 and segs[:2] == ["api", "runs"] \
@@ -4918,6 +4994,9 @@ class _Handler(BaseHTTPRequestHandler):
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "run":
                 return self._start(segs[2])
+            if len(segs) == 5 and segs[:2] == ["api", "jobs"] \
+                    and segs[3:] == ["outputs", "preview"]:
+                return self._outputs_preview(segs[2])
             if len(segs) == 5 and segs[:2] == ["api", "runs"] \
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
@@ -4997,6 +5076,141 @@ class _Handler(BaseHTTPRequestHandler):
         runs = store.runs(job_id, self.server.now())[:MAX_RUNS]
         return {"runs": [r.to_dict() for r in runs],
                 "durations": duration_stats(store.history(job_id))}
+
+    def _scan(self, job) -> ScanResult:
+        """What the job's scripts offer; an unreadable scan offers nothing."""
+        try:
+            return scan_job(job)
+        except Exception:
+            return ScanResult((), ())
+
+    def _latest_written(self, job_id: str):
+        """(run, written) of the newest run that kept a written list."""
+        store = self.server.store
+        for rec in store.runs(job_id, self.server.now()):
+            written = store.read_written(job_id, rec.run_id)
+            if written is not None:
+                return rec, written
+        return None, None
+
+    def _outputs(self, job_id: str) -> dict:
+        """What the job's scripts offer and what its latest run wrote, for
+        the delivery dialog."""
+        job = self._require_job(job_id).job(job_id)
+        scan = self._scan(job)
+        rec, written = self._latest_written(job_id)
+        items = {d.get("rule"): d for d in rec.deliveries} if rec else {}
+        rules = []
+        for i in range(len(job.outputs)):
+            d = items.get(i)
+            rules.append({"index": i,
+                          "status": d.get("status") if d else None,
+                          "target": d.get("target") if d else None,
+                          "reason": d.get("reason") if d else None})
+        settings = sorted(scan.settings, key=lambda s: not s.folder_like)
+        return {
+            "run_id": rec.run_id if rec else None,
+            "written": written.entries if written else [],
+            "incomplete": written.incomplete if written else None,
+            "watched": [{"folder": str(f), "origin": o}
+                        for f, o in watched_folders(job, scan)],
+            "settings": [{"how": s.how, "name": s.name, "default": s.default,
+                          "file": s.file, "line": s.line,
+                          "folder_like": s.folder_like} for s in settings],
+            "paths": [{"folder": p.folder, "file": p.file, "line": p.line}
+                      for p in scan.paths],
+            "rules": rules,
+        }
+
+    def _outputs_preview(self, job_id: str) -> dict:
+        """What a rule, as the page would save it, would do: its target,
+        what a setting would move, and what it would disturb."""
+        cfg = self._require_job(job_id)
+        job = cfg.job(job_id)
+        body = self._body_json()
+        raw, index = body.get("rule"), body.get("index")
+        if not isinstance(raw, dict):
+            raise _error(400, "rule must be an object")
+        if index is not None and (isinstance(index, bool)
+                                  or not isinstance(index, int)):
+            raise _error(400, "index must be a number or null")
+        if isinstance(raw.get("source"), str):  # as the page would save it
+            raw = dict(raw, source=generalize(raw["source"]))
+        try:
+            rule = load_output_rule(raw, frozenset(s.name for s in job.steps),
+                                    placeholder_context(cfg.settings),
+                                    os.environ)
+        except ConfigError as e:
+            raise _error(400, str(e))
+        scan = self._scan(job)
+        _, written = self._latest_written(job_id)
+        entries = written.entries if written else []
+        setting = next((s for s in scan.settings if s.how == rule.how), None)
+
+        def value_of(s) -> str | None:
+            if s.how.startswith("env:") and job.vars.get(s.name):
+                return job.vars[s.name]
+            return s.default or None
+
+        folder = step = None
+        if rule.how != "copy":
+            folder = rule.setting_folder
+            if folder is None and setting is not None and value_of(setting):
+                folder = Path(value_of(setting))
+            if folder is None and entries:
+                inside = [f for f, _ in watched_folders(job, scan)
+                          if _contains(f, rule.source)]
+                if inside:
+                    found_in = max(inside, key=lambda f: len(_parts(f)))
+                    proposed = propose_setting_folder(written, found_in)
+                    if proposed != found_in:
+                        folder = proposed
+            m = HOW_RE.fullmatch(rule.how)
+            if rule.how.startswith("option:"):
+                step = next((i for i, s in enumerate(job.steps)
+                             if s.name == m.group(1)), None)
+            elif setting is not None:
+                step = setting.step
+        reads = (folder is not None and step is not None
+                 and later_step_reads(job, scan, step, folder))
+        moves = ([e["path"] for e in entries if _contains(folder, e["path"])
+                  and _parts(e["path"]) != _parts(folder)]
+                 if folder is not None else [])
+        replaces = ([i for i, c in enumerate(job.post)
+                     if _contains(folder, _resolve(c.target, job.cwd))]
+                    if folder is not None else [])
+        conflict = None
+        if rule.how != "copy":
+            other = next((i for i, o in enumerate(job.outputs)
+                          if i != index and o.how == rule.how), None)
+            if other is not None:
+                conflict = f"{rule.how} is already used by output {other + 1}"
+        target = None
+        if rule.versions == "history" and rule.date == "source":
+            whens = [mt.when for e in entries
+                     if (mt := match(rule, e["path"])) and mt.when]
+            if whens:
+                target = target_folder(rule, self.server.now(), max(whens))
+        else:
+            target = target_folder(rule, self.server.now(), None)
+        suggested = "copy"
+        if not reads:
+            for s in scan.settings:
+                value = value_of(s)
+                if not (value and _contains(value, rule.source)):
+                    continue
+                if not later_step_reads(job, scan, s.step, Path(value)):
+                    suggested = s.how
+                break
+        return {"target": str(target) if target is not None else None,
+                "generalized": generalize(rule.source),
+                "date_note": (f"matches each {w}'s folder"
+                              if (w := date_width(body["rule"]["source"]))
+                              else None),
+                "setting_folder": str(folder) if folder is not None else None,
+                "moves": moves, "later_step_reads": reads,
+                "replaces_post": replaces, "conflict": conflict,
+                "suggested_how": suggested}
 
     def _run_detail(self, job_id: str, run_id: str, query: dict) -> dict:
         store = self.server.store

@@ -51,6 +51,23 @@ def generalize(path: str) -> str:
     return _DATE_RE.sub(repl, path)
 
 
+def date_width(source: str) -> str | None:
+    """The widest date part in a source: "day", "month" or "year"; None
+    when it holds none. Parts already written as the marker count as month."""
+    found = []
+    for m in _DATE_RE.finditer(source):
+        if _parse_parts(_digits(m.group(0))) is None:
+            continue
+        found.append("day" if m.group("ymd") or m.group("ymd8")
+                     else "year" if m.group("y") else "month")
+    if not found and DATE_MARK in source:
+        return "month"
+    for w in ("day", "month", "year"):
+        if w in found:
+            return w
+    return None
+
+
 @dataclass(frozen=True)
 class Match:
     relative: str  # "/"-separated: a file rule's name, or the path below the folder
