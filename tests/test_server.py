@@ -1020,3 +1020,65 @@ def test_any_sync_failure_still_answers_with_the_new_version(conv_env, fail):
     assert status == 200, data
     if fail == "register_task":
         assert "unexpected answer" in data["sync_error"]
+
+
+# ----------------------------------------------------------------- guide
+
+def _guide_static(tmp_path, monkeypatch, png=None):
+    """A temp copy of the real static files; optionally one screenshot."""
+    import shutil
+    from control_center import server as srv
+    static = tmp_path / "static_copy"
+    static.mkdir()
+    for name in ("index.html", "design-system.css", "guide.html"):
+        shutil.copy(srv.STATIC_DIR / name, static / name)
+    if png is not None:
+        img = static / "guide" / "img"
+        img.mkdir(parents=True)
+        (img / "shot-01-jobs.png").write_bytes(png)
+    monkeypatch.setattr(srv, "STATIC_DIR", static)
+    return static
+
+
+def test_guide_is_served_with_css(env):
+    client, _, _, _ = env
+    status, headers, raw = client.call("GET", "/guide")
+    assert status == 200
+    assert headers["Content-Type"] == "text/html; charset=utf-8"
+    text = raw.decode()
+    assert "--grey-1" in text
+    assert "__DS_CSS__" not in text
+    assert 'id="checks"' in text
+
+
+def test_guide_image_is_served(env, tmp_path, monkeypatch):
+    client, _, _, _ = env
+    png = b"\x89PNG\r\n\x1a\n\x00\xff\r\n\r\nrest"
+    _guide_static(tmp_path, monkeypatch, png)
+    status, headers, raw = client.call("GET", "/guide/img/shot-01-jobs.png")
+    assert status == 200
+    assert headers["Content-Type"] == "image/png"
+    assert headers["Cache-Control"] == "no-cache"
+    assert raw == png
+
+
+def test_guide_image_refuses_other_names(env, tmp_path, monkeypatch):
+    client, _, _, _ = env
+    static = _guide_static(tmp_path, monkeypatch, b"png")
+    (static / "guide" / "img" / "x.js").write_text("x")
+    (static / "guide" / "img" / "shot-1-a.png").write_bytes(b"png")
+    for name in ("x.js", "%2e%2e", "..%2findex.html", "shot-1-a.png",
+                 "shot-01-Jobs.png", "shot-02-missing.png"):
+        status, _, _ = client.call("GET", f"/guide/img/{name}")
+        assert status == 404, name
+    assert client.call("GET", "/guide/img/../index.html")[0] == 404
+    assert client.call("GET", "/guide/img")[0] == 404
+
+
+def test_guide_needs_good_host(env):
+    client, _, _, _ = env
+    port = client.base.rsplit(":", 1)[1]
+    assert client.call("GET", "/guide", host=f"evil.example:{port}")[0] \
+        == 403
+    assert client.call("GET", "/guide/img/shot-01-a.png",
+                       host=f"evil.example:{port}")[0] == 403

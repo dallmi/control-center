@@ -3567,6 +3567,7 @@ from control_center.status import (
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8790
 SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+GUIDE_IMG_RE = re.compile(r"^shot-[0-9]{2}-[a-z0-9-]+\.png$")
 CSRF_HEADER = "X-Control-Center"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CSS_MARKER = "/*__DS_CSS__*/"
@@ -3587,12 +3588,14 @@ class _Reply(Exception):
     """Raised inside a route to answer with a fixed status and payload."""
 
     def __init__(self, status: int, payload=None, text: str | None = None,
-                 ctype: str = "text/plain; charset=utf-8"):
+                 ctype: str = "text/plain; charset=utf-8",
+                 data: bytes | None = None):
         super().__init__(status)
         self.status = status
         self.payload = payload
         self.text = text
         self.ctype = ctype
+        self.data = data
 
 
 def _error(status: int, message: str) -> _Reply:
@@ -3640,11 +3643,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------ plumbing
 
-    def _send(self, status: int, body: bytes, ctype: str) -> None:
+    def _send(self, status: int, body: bytes, ctype: str,
+              cache: str = "no-store") -> None:
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
@@ -3693,7 +3697,9 @@ class _Handler(BaseHTTPRequestHandler):
             payload = self._route(method, segs, query)
             raise _Reply(200, payload)
         except _Reply as r:
-            if r.text is not None:
+            if r.data is not None:
+                self._send(r.status, r.data, r.ctype, cache="no-cache")
+            elif r.text is not None:
                 self._send(r.status, r.text.encode("utf-8"), r.ctype)
             else:
                 self._send_json(r.status, r.payload)
@@ -3728,9 +3734,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     # --------------------------------------------------------------- pages
 
-    def _page(self) -> _Reply:
+    def _page(self, name: str = "index.html") -> _Reply:
         try:
-            html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+            html = (STATIC_DIR / name).read_text(encoding="utf-8")
             css = (STATIC_DIR / "design-system.css").read_text(
                 encoding="utf-8")
         except OSError:
@@ -3738,6 +3744,15 @@ class _Handler(BaseHTTPRequestHandler):
                                     "installer")
         html = html.replace(CSS_MARKER, css)
         return _Reply(200, text=html, ctype="text/html; charset=utf-8")
+
+    def _guide_image(self, name: str) -> _Reply:
+        if not GUIDE_IMG_RE.match(name):
+            raise _error(404, "not found")
+        try:
+            data = (STATIC_DIR / "guide" / "img" / name).read_bytes()
+        except OSError:
+            raise _error(404, "not found")
+        return _Reply(200, data=data, ctype="image/png")
 
     # ---------------------------------------------------------------- API
 
@@ -3759,6 +3774,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _route(self, method: str, segs: list[str], query: dict):
         if method == "GET":
+            if segs == ["guide"]:
+                raise self._page("guide.html")
+            if len(segs) == 3 and segs[:2] == ["guide", "img"]:
+                raise self._guide_image(segs[2])
             if segs == ["api", "jobs"]:
                 return self._jobs()
             if segs == ["api", "config"]:
@@ -5040,6 +5059,29 @@ a:hover { color: #07476F; text-decoration: underline; }
 
 .text-right { text-align: right; }
 .text-center { text-align: center; }
+'''
+
+FILES['control_center/static/guide.html'] = r'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Control Center - User guide</title>
+<style>/*__DS_CSS__*/</style>
+</head>
+<body>
+<main>
+<section id="what-it-does"></section>
+<section id="folders"></section>
+<section id="add-a-job"></section>
+<section id="checks"></section>
+<section id="schedules"><div id="period"></div></section>
+<section id="running"></section>
+<section id="failures"></section>
+<section id="setup"><div id="settings"></div></section>
+</main>
+</body>
+</html>
 '''
 
 FILES['control_center/static/index.html'] = r'''<!doctype html>
