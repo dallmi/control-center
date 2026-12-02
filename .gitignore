@@ -24,3 +24,6 @@ state/
 
 # browser test output (screenshots carry local paths)
 .playwright-mcp/
+
+# guide screenshot tool
+scripts/guide-shots/node_modules/

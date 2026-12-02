@@ -1,0 +1,870 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Control Center - User guide</title>
+<style>/*__DS_CSS__*/</style>
+<style>
+  /* The design-system CSS above brings the colours, the font and the reset.
+     This block is the html-guide pattern on top of it. */
+  body { background: var(--bg); color: var(--grey-6); font-size: 16px; line-height: 1.5; }
+
+  /* position:sticky is screen-only: Safari's "Save as PDF" can emit an empty
+     document when a sticky element exists anywhere in the DOM. */
+  .top {
+    display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+    background: var(--white); border-bottom: 2px solid var(--primary);
+    padding: 0.7rem 1.25rem;
+  }
+  @media screen {
+    .top { position: sticky; top: 0; z-index: 10; }
+    [id] { scroll-margin-top: 4.5rem; }
+  }
+  .top .brand { display: flex; align-items: center; gap: 0.6rem; font-size: 1.05rem; color: var(--black); text-decoration: none; }
+  .top .brand::before { content: ""; display: block; width: 4px; height: 1.5rem; background: var(--primary); }
+  .top .brand:hover { text-decoration: none; color: var(--black); }
+  .top .brand b { font-weight: 600; }
+  .top .brand span { color: var(--grey-4); font-weight: 400; }
+  .top-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+  .btn {
+    display: inline-block; padding: 0.45rem 0.95rem; font-family: var(--font-sans); font-size: 0.85rem; font-weight: 600;
+    border: 1px solid var(--grey-1); border-radius: var(--radius); background: var(--white); color: var(--grey-6);
+    text-decoration: none; cursor: pointer;
+  }
+  .btn:hover { border-color: var(--grey-4); color: var(--grey-6); text-decoration: none; }
+  .btn-primary { background: var(--primary); border-color: var(--primary); color: var(--white); }
+  .btn-primary:hover { background: var(--primary-dark); border-color: var(--primary-dark); color: var(--white); }
+
+  main { background: var(--white); }
+  /* left-aligned like the app header: centring strands the column on wide monitors */
+  .guide { max-width: 920px; margin: 0; padding: 2rem 1.5rem 4rem 2rem; }
+
+  .guide-cover { padding: 1.25rem 0 1.9rem; border-bottom: 2px solid var(--primary); margin-bottom: 2rem; }
+  .kicker { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--primary); }
+  .guide-cover h1 { font-size: 2.4rem; font-weight: 300; line-height: 1.12; color: var(--black); margin: 0.4rem 0 0.8rem; letter-spacing: -0.01em; }
+  .guide-cover p { font-size: 1rem; color: var(--grey-5); max-width: 48rem; margin-bottom: 0.6rem; }
+  .guide-meta { margin-top: 1rem; font-size: 0.85rem; color: var(--grey-4); }
+
+  .toc { margin: 0 0 2.75rem; padding: 1rem 1.25rem; background: var(--bg); border-left: 3px solid var(--grey-1); }
+  .toc h2 { font-size: 1rem; font-weight: 600; color: var(--black); margin-bottom: 0.4rem; }
+  .toc ol { padding-left: 1.4rem; }
+  .toc li { font-size: 0.95rem; margin: 0.15rem 0; }
+  .toc p { font-size: 0.85rem; color: var(--grey-4); margin-top: 0.5rem; }
+
+  .step { display: grid; grid-template-columns: 2.4rem 1fr; gap: 0 1.1rem; margin-bottom: 3rem; align-items: start; }
+  .step-num {
+    width: 2.4rem; height: 2.4rem; display: flex; align-items: center; justify-content: center;
+    background: var(--primary); color: var(--white); border-radius: var(--radius);
+    font-size: 1.15rem; font-weight: 700; font-variant-numeric: tabular-nums;
+  }
+  .step-body { min-width: 0; }
+  .step-body h2 { font-size: 1.45rem; font-weight: 600; color: var(--black); margin: 0.15rem 0 0.7rem; line-height: 1.25; }
+  .step-body h3 { font-size: 1.08rem; font-weight: 600; color: var(--black); margin: 1.6rem 0 0.45rem; line-height: 1.3; }
+  .step-body p { font-size: 0.95rem; color: var(--grey-6); margin: 0 0 0.6rem; }
+  .step-body ul, .step-body ol { margin: 0.2rem 0 0.8rem; padding-left: 1.3rem; }
+  .step-body li { font-size: 0.93rem; color: var(--grey-6); margin-bottom: 0.3rem; }
+  .step-body b, .step-body strong { color: var(--black); font-weight: 600; }
+  .step-body em { font-style: normal; color: var(--black); }
+  code, pre { font-family: Consolas, "Courier New", monospace; }
+  code { font-size: 0.88em; color: var(--black); background: var(--bg); border: 1px solid var(--surface); padding: 0 0.25em; border-radius: var(--radius); }
+  pre {
+    font-size: 0.85rem; line-height: 1.45; background: var(--bg); border-left: 3px solid var(--grey-1);
+    padding: 0.7rem 1rem; margin: 0.3rem 0 0.9rem; overflow-x: auto; white-space: pre; color: var(--black);
+  }
+  table.facts { border-collapse: collapse; width: 100%; margin: 0.3rem 0 1rem; font-size: 0.9rem; }
+  table.facts th { text-align: left; font-weight: 600; color: var(--black); border-bottom: 1px solid var(--black); padding: 0.35rem 0.6rem 0.35rem 0; }
+  table.facts td { vertical-align: top; border-bottom: 1px solid var(--grey-1); padding: 0.4rem 0.6rem 0.4rem 0; color: var(--grey-6); }
+  table.facts td:first-child { white-space: nowrap; }
+
+  .shot { width: fit-content; max-width: 100%; margin-top: 0.6rem; border: 1px solid var(--grey-1); border-radius: var(--radius); overflow: hidden; background: var(--white); box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+  .shot img { display: block; max-width: 100%; height: auto; }
+  .cap { font-size: 0.8rem; color: var(--grey-4); margin: 0.45rem 0 1.2rem; }
+
+  .tip { background: var(--surface-alt); border-left: 3px solid var(--bronze-1); border-radius: var(--radius); padding: 0.85rem 1.1rem; margin: 1.2rem 0; font-size: 0.9rem; color: var(--grey-6); }
+  .tip strong { color: var(--black); }
+
+  footer { font-size: 0.82rem; color: var(--grey-4); padding: 1.25rem 2rem 2rem; background: var(--bg); }
+  footer a { color: var(--grey-5); }
+
+  @media (max-width: 700px) {
+    .guide { padding: 1.5rem 1rem 3rem; }
+    .guide-cover h1 { font-size: 1.8rem; }
+    .step { display: block; }
+    .step-num { margin-bottom: 0.5rem; }
+    .top { flex-wrap: wrap; }
+    table.facts td:first-child { white-space: normal; overflow-wrap: anywhere; }
+  }
+  @media print {
+    .no-print { display: none !important; }
+    body, main { background: var(--white); }
+    .guide { max-width: none; padding: 0; }
+    /* CSS Grid + break-inside:avoid is a known Chromium print bug (blank pages):
+       chapters fall back to plain block flow for print only. */
+    .step { display: block; }
+    /* the badge is a block in print, so it stays on the page of its heading */
+    .step-num { display: flex; margin-bottom: 0.5rem; break-after: avoid; page-break-after: avoid; }
+    /* chapters are NOT atomic (that leaves large blank gaps); screenshots,
+       tips and code blocks are, and headings stay with what follows. */
+    .shot, .tip, pre, tr { break-inside: avoid; page-break-inside: avoid; }
+    .guide-cover { break-after: page; page-break-after: always; border-bottom: 0; }
+    h2, h3 { break-after: avoid; page-break-after: avoid; }
+    pre { overflow: visible; white-space: pre-wrap; }
+    a { color: inherit; text-decoration: none; }
+    /* set once on html, not !important on every node (another Safari
+       blank-PDF trigger) */
+    html { -webkit-print-color-adjust: exact; color-adjust: exact; print-color-adjust: exact; }
+    @page { margin: 12mm 12mm 14mm; }
+  }
+</style>
+</head>
+<body>
+
+<header class="top no-print">
+  <a class="brand" href="/"><b>Control Center</b> <span>User guide</span></a>
+  <div class="top-actions">
+    <button type="button" class="btn btn-primary" onclick="window.print()">Print / PDF</button>
+    <a class="btn" href="/">Open the Control Center</a>
+  </div>
+</header>
+
+<main>
+<div class="guide">
+
+  <section class="guide-cover">
+    <div class="kicker">Control Center</div>
+    <h1>Your recurring data jobs run on time, and one page shows which ones need you.</h1>
+    <p>The Control Center runs your Python scripts, PowerShell scripts and other commands on a
+    schedule, through Windows Task Scheduler, on your own work machine. A page in your browser
+    shows what ran, what failed and what is due. You set up and change every job on that page.</p>
+    <p>This guide explains jobs, folders, checks and schedules, what to do when a run fails, and
+    how to set up a Control Center of your own.</p>
+    <div class="guide-meta">New here? Start with chapter 8, Set up your own Control Center.
+    To keep this guide as a PDF, use "Print / PDF" at the top of the page.</div>
+  </section>
+
+  <nav class="toc" aria-label="Contents">
+    <h2>Contents</h2>
+    <ol>
+      <li><a href="#what-it-does">See what the Control Center does</a></li>
+      <li><a href="#folders">Lay out your project folders</a></li>
+      <li><a href="#add-a-job">Add a job</a></li>
+      <li><a href="#checks">Check before and after a run</a></li>
+      <li><a href="#schedules">Set schedules and periods</a></li>
+      <li><a href="#running">Run jobs and read the board</a></li>
+      <li><a href="#failures">Fix a failed run</a></li>
+      <li><a href="#setup">Set up your own Control Center</a></li>
+    </ol>
+    <p>The screenshots show invented example jobs, such as "Web analytics monthly" and
+    "Search trends daily", with example paths under <code>D:\Projects</code>.</p>
+  </nav>
+
+  <!-- 1 -->
+  <section class="step" id="what-it-does">
+    <div class="step-num">1</div>
+    <div class="step-body">
+      <h2>See what the Control Center does</h2>
+      <p>A <em>job</em> is one piece of recurring work, for example "Web analytics monthly".
+      Each job has four parts:</p>
+      <ul>
+        <li><em>Steps</em>: what the job runs, one after another. A step is a Python script, a
+        PowerShell script or any command.</li>
+        <li><em>Checks</em>: what is looked at before a run (is the new export there?) and after it
+        (was the output written?).</li>
+        <li><em>A schedule</em>: the days and times the job starts by itself, or Manual.</li>
+        <li><em>A period</em>: day or month. One successful run per period is enough.</li>
+      </ul>
+      <p>Two parts work together. Windows Task Scheduler starts each scheduled job at its times,
+      also when the page is closed. The page is where you watch the jobs, start a run by hand and
+      change the setup.</p>
+      <p>Everything stays on your machine. The file <code>jobs.toml</code> next to the program holds
+      your settings and jobs. The page writes that file for you. Run records and logs are kept in the
+      folder <code>state</code> next to it.</p>
+
+      <h3>Read the board</h3>
+      <p>The line at the top answers one question first: does anything need you? It says, for
+      example, "1 job needs attention" and names the job.</p>
+      <p>Below it, the board shows one row per job, with a lane of time beside it:</p>
+      <ul>
+        <li>A filled square is a run. Dark: succeeded. Red: failed or interrupted. Bronze: skipped,
+        because a check before the run was not met. Grey: cancelled.</li>
+        <li>A hollow square is an attempt that found no new input ("checked, no new data").</li>
+        <li>A thin tick right of the "now" line is a scheduled time that will really run.</li>
+        <li>The left edge of a row is red when the job needs you, and bronze when it is due.</li>
+      </ul>
+      <div class="shot"><img src="/guide/img/shot-01-board.png" alt="The board with six example jobs: one overdue after a failed run, one running, two waiting for input"></div>
+      <div class="cap">The board on a Wednesday at 10:30. Search trends daily failed and is overdue (red edge).
+      Campaign performance is running. Two jobs wait for their input file.</div>
+
+      <h3>Know the status words</h3>
+      <p>Each row says where the job stands in its current period:</p>
+      <table class="facts">
+        <tr><th>Status</th><th>Meaning</th></tr>
+        <tr><td><b>Scheduled</b>, <b>Manual</b></td><td>Nothing is due right now. A manual job only runs when you start it.</td></tr>
+        <tr><td><b>Due today</b>, <b>Due this month</b></td><td>The period has started and no run has succeeded in it yet.</td></tr>
+        <tr><td><b>Done today</b>, <b>Done this month</b></td><td>A run succeeded in this period. The remaining scheduled times of the period are skipped.</td></tr>
+        <tr><td><b>Overdue</b></td><td>The last scheduled time of the period has passed and no run succeeded. Chapter 5 says when exactly.</td></tr>
+        <tr><td><b>Failed</b>, <b>Interrupted</b></td><td>The last run failed, or stopped without finishing.</td></tr>
+        <tr><td><b>Blocked</b></td><td>The job is due, but a blocking check is not met, so it cannot run.</td></tr>
+        <tr><td><b>No export today</b></td><td>Today's scheduled attempts found no new input.</td></tr>
+      </table>
+      <p>A grey line under the status can add more. <b>Waiting for input</b> means a check is
+      waiting for a new file, for example "Waiting for input: no new file for input\*.csv". That is
+      not an error: the job runs once the file is there.</p>
+      <p>The filter <b>Needs attention</b> collects the jobs that are overdue, failed or blocked.</p>
+
+      <h3>Open a job</h3>
+      <p>Click a job to open it beside the list. The top shows its <b>Status</b>, <b>Next run</b>,
+      <b>Last success</b>, <b>Typical duration</b> and how many runs <b>Succeeded</b>. Below that
+      come the <b>Steps</b> the next run does, the <b>Latest run</b> with its output, and the
+      <b>History</b>.</p>
+      <p>The buttons <b>Run</b>, <b>Edit schedule</b>, <b>Edit job</b> and <b>Delete job</b> act on
+      this job. The address now carries the job, so a reload or a bookmark returns to it.</p>
+      <div class="shot"><img src="/guide/img/shot-02-job-panel.png" alt="Web analytics monthly opened beside the job list, with its facts, steps, latest run and output"></div>
+      <div class="cap">Web analytics monthly, opened. It waits for this month's CSV export; its latest run succeeded in November.</div>
+    </div>
+  </section>
+
+  <!-- 2 -->
+  <section class="step" id="folders">
+    <div class="step-num">2</div>
+    <div class="step-body">
+      <h2>Lay out your project folders</h2>
+      <p>The Control Center works best when every project has the same layout. The recommended
+      layout puts each project in its own folder, under one common parent folder:</p>
+<pre>D:\Projects\                 the parent folder: Projects folder in Settings
+  web-analytics\             one project = the job's folder
+    scripts\                 the scripts the steps run
+    input\                   exports that arrive (checks before a run look here)
+    output\                  what the scripts write (checks after a run look here)
+    data\                    data the scripts keep between runs
+    docs\                    notes and the project's README
+    dashboard\               the dashboard, where the project has one</pre>
+
+      <h3>Map the layout onto the Control Center</h3>
+      <ol>
+        <li>Set the parent folder once, as <b>Projects folder</b> in <b>Settings</b>, for example
+        <code>D:\Projects</code>. In a job you then write it as <code>{projects}</code>.</li>
+        <li>Make the project folder the job's <b>Folder</b>, for example
+        <code>{projects}\web-analytics</code>. Every step runs in that folder. Start such a job with
+        <b>Add job</b> and <b>Pick folder</b>, not with <b>Add Python job</b> (chapter 3 says why).</li>
+        <li>Call the scripts with paths relative to the project folder, for example
+        <code>python scripts\1_extract.py</code>.</li>
+        <li>Point the checks at the project's folders. A check before a run usually looks in
+        <code>input\</code> (for example <code>input\*.csv</code>). A check after a run usually looks
+        in <code>output\</code>. Relative paths in checks also start at the job's folder.</li>
+      </ol>
+      <p>A single step can run in another folder. Open its "..." details and fill in
+      <b>Folder for this step</b> (see chapter 3).</p>
+      <div class="shot"><img src="/guide/img/shot-03-editor-top.png" alt="The job editor of Web analytics monthly: folder {projects}\web-analytics and three steps calling python scripts\..."></div>
+      <div class="cap">The editor of Web analytics monthly. The folder is <code>{projects}\web-analytics</code>;
+      the steps call <code>python scripts\...</code> relative to it.</div>
+
+      <h3>Use placeholders in paths</h3>
+      <p>The job's folder, the step commands, a step's folder, the check targets and the variables
+      may use these placeholders:</p>
+      <table class="facts">
+        <tr><th>Placeholder</th><th>Stands for</th></tr>
+        <tr><td><code>{projects}</code></td><td>The <b>Projects folder</b> from the settings.</td></tr>
+        <tr><td><code>{onedrive}</code></td><td>Your OneDrive folder (the business one if there is one, otherwise the personal one).</td></tr>
+        <tr><td><code>{conda_python}</code></td><td>The Python of your conda environment: <code>&lt;Conda root&gt;\envs\&lt;Conda environment&gt;\python.exe</code>.</td></tr>
+        <tr><td><code>%NAME%</code></td><td>Any Windows environment variable, for example <code>%LOCALAPPDATA%</code>.</td></tr>
+      </table>
+      <p>With placeholders, a colleague can copy your job and only change the settings.</p>
+
+      <h3>Use drive letters, not network paths</h3>
+      <p>Write every path with a drive letter, such as <code>D:\Projects</code> or
+      <code>X:\Team\Projects</code>. Do not use a network path that starts with
+      <code>\\server\share</code>. The steps run through the Windows command prompt, which cannot
+      work in such a folder.</p>
+      <div class="tip"><strong>Tip:</strong> if your projects live on a network share, open it under
+      its drive letter. In Explorer, "Map network drive" gives a share a letter.</div>
+    </div>
+  </section>
+
+  <!-- 3 -->
+  <section class="step" id="add-a-job">
+    <div class="step-num">3</div>
+    <div class="step-body">
+      <h2>Add a job</h2>
+      <p>There are two ways to start:</p>
+      <ul>
+        <li><b>Add job</b> opens an empty editor. Use it for a project in the layout of chapter 2,
+        and for PowerShell scripts, other commands or a mix.</li>
+        <li><b>Add Python job</b> is a shortcut for a script that does not live in such a layout. A
+        file dialog opens on your machine, starting in your projects folder. Choose one script, or
+        several with Ctrl or Shift. The editor then opens with the job filled in: a name, one step per
+        script, and the script's own folder as the job's <b>Folder</b>.</li>
+      </ul>
+      <p>That last point matters. If you pick <code>D:\Projects\web-analytics\scripts\1_extract.py</code>
+      with <b>Add Python job</b>, the job's folder becomes <code>{projects}\web-analytics\scripts</code>
+      and the step reads <code>python "1_extract.py"</code>. A check on <code>input\*.csv</code> would
+      then look in <code>scripts\input</code> and never be met.</p>
+
+      <h3>Fill in the editor</h3>
+      <ol>
+        <li>Click <b>Add job</b>.</li>
+        <li>Type a <b>Name</b>. The page proposes an <b>id</b> from it. The id names the job's task in
+        Task Scheduler (<code>CC-&lt;id&gt;</code>) and stays fixed once the job is saved.</li>
+        <li>Set the <b>Folder</b> to the project folder first: click <b>Pick folder</b> and choose,
+        for example, <code>D:\Projects\web-analytics</code>. The page writes it as
+        <code>{projects}\web-analytics</code>. You can also type it.</li>
+        <li>Next to <b>Schedule</b>, click <b>Change</b> to set when the job runs, and choose the
+        <b>Period</b>. Chapter 5 explains both.</li>
+        <li>Add the steps (see below). Because the folder is set, scripts you pick in
+        <code>scripts</code> are written relative to it.</li>
+        <li>Click <b>Save job</b>.</li>
+      </ol>
+      <div class="shot"><img src="/guide/img/shot-12-add-job.png" alt="The empty Add job editor with Name, id, Folder, Schedule, Period, Steps and the folded sections"></div>
+      <div class="cap">The empty editor after <b>Add job</b>. A new job starts as Manual, with period day.</div>
+      <p>Saving writes the job to <code>jobs.toml</code> and registers its task in Task Scheduler at
+      once. To change the job later, open it and click <b>Edit job</b>.</p>
+
+      <h3>Add steps</h3>
+      <p>Under <b>Steps</b>, three buttons add a step:</p>
+      <ul>
+        <li><b>Python script</b> opens a file dialog. You can choose several scripts at once; each
+        becomes a step. A script inside the job's folder is written relative to it: with the folder
+        <code>{projects}\web-analytics</code>, the command reads
+        <code>python "scripts\1_extract.py"</code>. Without a folder, the first script's folder
+        becomes the job's folder, as with <b>Add Python job</b>.</li>
+        <li><b>PowerShell script</b> does the same for <code>.ps1</code> files. They run with
+        PowerShell.</li>
+        <li><b>Command</b> adds an empty step. Type any command, as you would in the command
+        prompt.</li>
+      </ul>
+      <p>Each step has a name and a command. Before each step, the conda environment from the
+      settings is activated, so <code>python</code> is the Python of that environment.</p>
+      <p>The steps run from top to bottom. A step starts only when the one before succeeded, that is,
+      exited with code 0. When a step fails, the run ends there and the steps after it do not run.</p>
+      <div class="shot"><img src="/guide/img/shot-04-steps.png" alt="Three steps Extract, Transform and Build dashboard with grips, numbers, commands, the ... button and the remove cross"></div>
+      <div class="cap">Three steps. The grip on the left moves a step; the cross removes it.</div>
+      <ul>
+        <li><em>Change the order:</em> drag a step by its grip. Or click the grip and press the up or
+        down arrow key.</li>
+        <li><em>Remove a step:</em> click the cross at its end.</li>
+        <li><em>Rename a step:</em> type the new name. The page warns "Renamed: starts a new line in
+        Typical duration", because durations are kept per step name.</li>
+      </ul>
+
+      <h3>Set a step's folder, expected output and arguments</h3>
+      <p>Click "..." next to a step to open its details:</p>
+      <ul>
+        <li><b>Folder for this step</b>: leave it empty to run in the job's folder. Fill it in to run
+        this one step somewhere else.</li>
+        <li><b>Expected output</b>: a text the step's output must contain. If the text is missing,
+        the step fails, even when the script exited with code 0. Leave it empty if you do not need
+        it.</li>
+        <li><b>Arguments</b> for a Python script. The page reads the options the script defines with
+        <code>argparse</code> (it reads the file, it does not run it). It offers them as a small form:
+        a tick box for a switch, a list for fixed choices, a field for a value, with the script's
+        help text. <b>Other arguments</b> takes anything else. A script without such options gets
+        one plain field.</li>
+      </ul>
+      <p>The arguments are saved with the job, so they apply to every run, scheduled ones too.</p>
+      <div class="shot"><img src="/guide/img/shot-05-step-details.png" alt="The details of the step Extract: Folder for this step, Expected output, and Arguments (optional) with --month 2026-11"></div>
+      <div class="cap">The details of a step. Here the plain arguments field, with <code>--month 2026-11</code>
+      typed in; the command line follows.</div>
+
+      <h3>Use the More section and the notes</h3>
+      <p>The folded section <b>More:</b> holds settings most jobs do not need:</p>
+      <ul>
+        <li><b>Group</b>: jobs of one group never run at the same time. If one is running, the other
+        does not start.</li>
+        <li><b>Follow-up</b>: a reminder shown after a successful run, for what is left to do by
+        hand.</li>
+        <li><b>Remind from day</b>: for a monthly job, the day from which it counts as overdue
+        (chapter 5).</li>
+        <li><b>Wait between steps</b>: seconds to wait before each step after the first, so a network
+        drive can show the files the step before wrote. A job made with <b>Add Python job</b> from
+        several scripts starts with 10 seconds.</li>
+        <li><b>Variables</b>: environment variables for the steps. Add one with <b>Variable</b>.
+        Values may use the placeholders from chapter 2.</li>
+      </ul>
+      <div class="shot"><img src="/guide/img/shot-07-more.png" alt="The More section with Group, Follow-up, Remind from day, Wait between steps and Variables"></div>
+      <div class="cap">The More section. This job belongs to the group "Web".</div>
+      <p>Use <b>Notes</b> for anything you want to remember about the job. The page rewrites
+      <code>jobs.toml</code> on every change, so notes are the place for remarks.</p>
+      <p>To remove a job, open it and click <b>Delete job</b>. After you confirm, the job and its task
+      are removed. Its run history stays on disk.</p>
+      <div class="tip"><strong>Tip:</strong> after you add a job, start it once with <b>Run</b> and
+      watch it. A job that ran cleanly by hand is a job you can leave to its schedule.</div>
+    </div>
+  </section>
+
+  <!-- 4 -->
+  <section class="step" id="checks">
+    <div class="step-num">4</div>
+    <div class="step-body">
+      <h2>Check before and after a run</h2>
+      <p>Checks make a run honest. Checks before a run decide whether a run starts at all. Checks
+      after a run decide whether it really produced its output.</p>
+
+      <h3>Add a check</h3>
+      <ol>
+        <li>In the editor, open <b>Checks before a run</b> or <b>Checks after a run</b>.</li>
+        <li>Click <b>Check</b>.</li>
+        <li>Choose the type and type the target: files such as <code>input\*.xlsx</code>, a file or
+        folder, or a web address. Relative paths start at the job's folder.</li>
+        <li>For a check before a run, choose what an unmet check means: <b>blocking</b> or
+        <b>input</b> (see below).</li>
+        <li>Click <b>Save job</b>.</li>
+      </ol>
+      <table class="facts">
+        <tr><th>Type</th><th>Target</th><th>Met when</th></tr>
+        <tr><td><b>new file</b></td><td>files</td><td>A matching file is there that this job has not processed yet.</td></tr>
+        <tr><td><b>file is local</b></td><td>files</td><td>Matching files exist and none of them is only in the cloud (OneDrive).</td></tr>
+        <tr><td><b>exists</b></td><td>file or folder</td><td>It exists.</td></tr>
+        <tr><td><b>URL reachable</b></td><td>web address</td><td>The address answers at all. Checked when the run starts.</td></tr>
+        <tr><td><b>modified</b> (after a run)</td><td>files</td><td>The run wrote or changed at least one matching file.</td></tr>
+      </table>
+      <p>File patterns use <code>*</code> and <code>?</code> and look in one folder only; they do not
+      search subfolders.</p>
+      <p>A <b>new file</b> check knows files by their content, not by name or date. An identical
+      copy does nothing; a changed file counts as new. A file that is only in the cloud or cannot be
+      read counts as new by its name, size and time, so the run shows the real cause.</p>
+
+      <h3>Choose blocking or input</h3>
+      <ul>
+        <li><b>blocking</b> (the usual choice): while the check is not met, the job cannot run.
+        <b>Run</b> is disabled, and a scheduled attempt ends as skipped (a bronze square). While the
+        job is due, its status says <b>Blocked</b>.</li>
+        <li><b>input</b>: the job waits for this input. The page says <b>Waiting for input</b>, and an
+        attempt without the input ends as "no new data" (a hollow square). That is not an error: the
+        input has simply not arrived yet.</li>
+      </ul>
+      <p>A job with a <b>new file</b> check of kind <b>input</b> runs at every scheduled time that
+      finds a new file, even when its period is already done. A corrected export is then processed
+      at the next scheduled time.</p>
+      <div class="shot"><img src="/guide/img/shot-06-checks.png" alt="Checks before a run, opened: a new file check on input\*.csv of kind input, with its name pattern"></div>
+      <div class="cap">A <b>new file</b> check on <code>input\*.csv</code>, kind <b>input</b>, with a name
+      pattern that reads the month from the file name.</div>
+
+      <h3>Mark a month as done by the file name</h3>
+      <p>Normally a monthly job is done for the month as soon as one run succeeds in that month. That
+      is wrong when the file you process belongs to another month, for example a November export that
+      arrives on 1 December.</p>
+      <p>The <b>Name pattern</b> of a <b>new file</b> check fixes this. It reads the month from the
+      file name, with the groups <code>(?P&lt;y&gt;...)</code> for the year and
+      <code>(?P&lt;m&gt;...)</code> for the month. For example,
+      <code>web_(?P&lt;y&gt;\d{4})_(?P&lt;m&gt;\d{2})\.csv</code> reads November 2026 from
+      <code>web_2026_11.csv</code>.</p>
+      <ul>
+        <li>The job must have the period month.</li>
+        <li>The month counts as done only once a file of that month was processed. The November file
+        processed on 1 December leaves December due.</li>
+        <li>After the steps, every new input must carry such a name. If one does not, the run fails
+        with "new input not renamed to a month file name", and the next attempt tries again.</li>
+        <li>To replace a month's file, overwrite it, or move the old one away first.</li>
+      </ul>
+
+      <h3>Check the output after a run</h3>
+      <p>Add a <b>modified</b> check under <b>Checks after a run</b> for the main output, for example
+      <code>output\report.html</code>. If the steps exit with code 0 but no matching file was written
+      during the run, the run fails with "exited 0 but did not write".</p>
+      <div class="tip"><strong>Tip:</strong> give each job one check on what it reads and one check on
+      what it writes. Then "succeeded" on the board means new output from new input.</div>
+    </div>
+  </section>
+
+  <!-- 5 -->
+  <section class="step" id="schedules">
+    <div class="step-num">5</div>
+    <div class="step-body">
+      <h2>Set schedules and periods</h2>
+      <h3>Set the schedule</h3>
+      <ol>
+        <li>Open the job and click <b>Edit schedule</b> (or press E). In the job editor, click
+        <b>Change</b> next to <b>Schedule</b> instead.</li>
+        <li>Choose a form:
+          <ul>
+            <li><b>Manual</b>: only when you click <b>Run</b>.</li>
+            <li><b>Every day</b>.</li>
+            <li><b>Business days (Mon-Fri)</b>.</li>
+            <li><b>Selected weekdays</b>: tick any of Mon to Sun.</li>
+            <li><b>Monthly on day N (or the next business day)</b>.</li>
+            <li><b>Monthly on the Nth business day</b>: N from 1 to 19.</li>
+          </ul>
+        </li>
+        <li>Set one or more times. <b>Add time</b> adds a row; the cross removes one.</li>
+        <li>Read the preview. It says what the schedule does and lists the next five times, or what is
+        still missing.</li>
+        <li>Click <b>Save schedule</b>. The task in Task Scheduler changes at once.</li>
+      </ol>
+      <div class="shot"><img src="/guide/img/shot-08-schedule-dialog.png" alt="The schedule dialog: Monthly on the Nth business day, N 3, time 06:00, the preview and the period month"></div>
+      <div class="cap">Web analytics monthly runs on the 3rd business day at 06:00. The preview lists the next five times.</div>
+      <p>Business days are Monday to Friday, minus the <b>Holidays</b> in the settings. Monthly on day
+      N never runs on a weekend or holiday: it moves to the next business day. A month without day N
+      (31 in November) uses its last day. If the move would leave the month, the job runs on the last
+      business day before. So every month has exactly one attempt day. Holidays do not apply to
+      <b>Every day</b> and <b>Selected weekdays</b>: they run on every day, or every ticked day.</p>
+
+      <h3 id="period">Choose the period</h3>
+      <p>The <b>Period</b> is day or month. It says how often one successful run is enough.</p>
+      <ul>
+        <li>Once a run succeeded in the period, the job is <b>Done today</b> or <b>Done this month</b>.
+        The remaining scheduled times of that period are skipped, and the board shows no tick for
+        them.</li>
+        <li>The exception is a job with a <b>new file</b> check of kind <b>input</b>: it runs at every
+        scheduled time that finds a new file (chapter 4).</li>
+      </ul>
+      <p>The period follows the schedule. When you switch to a monthly form, the period switches to
+      month, and back to day for the other forms. The page notes the change. Change it back if this
+      job counts its runs another way.</p>
+      <p>Some useful pairs:</p>
+      <table class="facts">
+        <tr><th>Schedule</th><th>Period</th><th>What happens</th></tr>
+        <tr><td>Business days, 07:00 and 09:00</td><td>day</td><td>A daily job with a second try at 09:00. After a success at 07:00, the 09:00 attempt is skipped.</td></tr>
+        <tr><td>Monthly on the 3rd business day</td><td>month</td><td>One attempt day per month.</td></tr>
+        <tr><td>Business days, 18:00</td><td>month</td><td>Tries every business day until one run succeeds that month. Good for an export that arrives on an unknown day.</td></tr>
+      </table>
+
+      <h3>Know when a job is overdue</h3>
+      <ul>
+        <li>Period day: after the last scheduled time of the day, if no run succeeded that day.</li>
+        <li>Period month, monthly schedule: after the last scheduled time on the attempt day, if no
+        run succeeded.</li>
+        <li>Period month, daily or weekday schedule: from the <b>Remind from day</b> in the
+        <b>More:</b> section of the editor, if the month is not done yet. Without it, the job stays
+        <b>Due this month</b> all month.</li>
+      </ul>
+
+      <h3>Get reminded</h3>
+      <p>Once a day, at the <b>Reminder time</b> from the settings, and each time you sign in, the
+      Control Center shows one Windows notification with what needs you: overdue jobs, scheduled runs
+      that failed or were skipped, interrupted runs, and days when an expected export did not arrive.
+      When nothing needs you, it stays quiet.</p>
+      <p>Every failed run also shows a notification of its own. Scheduled runs notify when they
+      succeed or are skipped, too.</p>
+
+      <h3>Know when scheduled runs happen</h3>
+      <p>The tasks run under your Windows user, without admin rights. They run while the session is
+      locked, and when you close the remote desktop window, as long as the machine is awake.</p>
+      <ul>
+        <li><em>Lock, do not sign out.</em> Signing out ends the session. Nothing runs until you sign
+        in again.</li>
+        <li><em>Missed times run later.</em> If the machine was off or the session was gone, Task
+        Scheduler starts a missed attempt after the next sign-in.</li>
+        <li><em>Except monthly ones.</em> A missed attempt of a day-N or Nth-business-day schedule is
+        not run on a later day. The job then shows as <b>Overdue</b>; start it with <b>Run</b>.</li>
+      </ul>
+      <div class="tip"><strong>Tip:</strong> put evening runs soon after you leave. On a virtual
+      desktop, the machine has been seen to go to sleep about half an hour after the window was
+      closed. Attempts missed while it sleeps run when it wakes.</div>
+    </div>
+  </section>
+
+  <!-- 6 -->
+  <section class="step" id="running">
+    <div class="step-num">6</div>
+    <div class="step-body">
+      <h2>Run jobs and read the board</h2>
+      <h3>Start a run</h3>
+      <ol>
+        <li>Click <b>Run</b> on the job's row, or open the job and click <b>Run</b> (or press R).</li>
+        <li>Watch the run in the open job. The status says <b>Running</b>, with the step and the time
+        so far, "of about" the typical duration.</li>
+      </ol>
+      <p><b>Run</b> is disabled while the job is running, and while a blocking check is not met. Point
+      at the button to see why.</p>
+      <p>Under <b>Latest run</b>, each step shows as done, running or pending. The <b>Output</b> shows
+      the last 500 lines and grows while the run goes on:</p>
+      <ul>
+        <li><b>Follow</b> keeps the newest line in view. Scroll up to read; the view then stays
+        put.</li>
+        <li><b>Wrap lines</b> breaks long lines; <b>Copy</b> copies the output; <b>Open full log</b>
+        shows all of it.</li>
+        <li><b>Cancel run</b> stops the run, together with the programs its step started.</li>
+      </ul>
+      <div class="shot"><img src="/guide/img/shot-10-running.png" alt="Campaign performance while it runs: step 1 done, step 2 running, step 3 pending, live output and Cancel run"></div>
+      <div class="cap">Campaign performance, started by hand. Step 1 is done, step 2 is running, step 3 is pending.</div>
+
+      <h3>Run all waiting jobs</h3>
+      <p>When jobs are overdue or failed and can run, a dark button appears next to
+      <b>Add Python job</b>. It starts them one after another. With one waiting job it names that job,
+      as "Run Search trends daily" in the board above.</p>
+      <p>This queue lives in the page. If you close the tab before the last job has started, the rest
+      does not start. <b>Clear</b> at the top empties the queue.</p>
+
+      <h3>Move through time on the board</h3>
+      <ul>
+        <li><b>Day</b>, <b>Week</b> and <b>Month</b> set the stretch of time. The arrows move to an
+        earlier or later one; <b>Back to today</b> returns.</li>
+        <li>Weekends and holidays are shaded.</li>
+        <li>Point at a square for the details; click it to open that run.</li>
+        <li>With two or more jobs, buttons above the board filter them: <b>Needs attention</b>,
+        <b>Running</b>, <b>Due</b>, <b>Done</b>, <b>Not due</b>. A button appears only while some job
+        is in that state.</li>
+        <li><b>Find a job</b> finds a job by name. With fewer than six jobs the box is hidden; press /
+        to show it.</li>
+        <li><b>Recent activity</b> under the board lists the latest runs of all jobs.</li>
+      </ul>
+
+      <h3>Read a job's past</h3>
+      <ul>
+        <li><b>History</b> shows the runs as bars and as a table with start, duration, trigger and
+        outcome. <b>Show all</b> lists every run kept.</li>
+        <li><b>Typical duration</b> shows the average, longest and last duration of the successful
+        runs of the job, and the average and longest of each step. This history is kept for good, also after the run records
+        themselves are cleared.</li>
+        <li><b>Steps</b> shows what the next run does, as saved now. After you change the steps, the
+        latest run still shows the old ones; this list already shows the new ones.</li>
+      </ul>
+
+      <h3>Use the keyboard</h3>
+      <p>J and K open the next or previous job. R runs the open job, E edits its schedule, Esc closes
+      it. / finds a job. D, W and M show a day, a week or a month; T goes back to today. ? shows this
+      list in the page.</p>
+    </div>
+  </section>
+
+  <!-- 7 -->
+  <section class="step" id="failures">
+    <div class="step-num">7</div>
+    <div class="step-body">
+      <h2>Fix a failed run</h2>
+      <h3>Find out what failed</h3>
+      <ol>
+        <li>Spot it: a red square on the board, a red edge on the row, the job under
+        <b>Needs attention</b>, and a Windows notification.</li>
+        <li>Open the job. Under <b>Latest run</b>, one line says why, for example
+        "step 2/3 'Transform' exited with 1".</li>
+        <li>Look at the steps: the failed step is marked red, and the steps after it say "not run".</li>
+        <li>Click <b>Jump to the error</b>. The output scrolls to the first error line. Error lines,
+        such as a Python traceback, are marked in red.</li>
+        <li>Fix the cause, then click <b>Run</b>.</li>
+      </ol>
+      <div class="shot"><img src="/guide/img/shot-11-failed.png" alt="Search trends daily: status Overdue, latest run failed at step 2 Transform with exit code 1, a Python traceback in the output"></div>
+      <div class="cap">Search trends daily failed at 07:00 in step 2. The traceback names the cause: a column
+      missing from the export.</div>
+      <p>Why does the status say <b>Overdue</b>, not Failed? The job has period day, and its run at
+      07:00 failed. At 10:30, the last scheduled time of the day has passed and no run succeeded
+      today. That makes the job overdue; the failed run is the reason. Once a run succeeds, it is
+      <b>Done today</b>. (The screenshot comes from an invented example, so not every scheduled time
+      in it has a run.)</p>
+
+      <h3>Read the reason</h3>
+      <table class="facts">
+        <tr><th>The page says</th><th>What it means</th></tr>
+        <tr><td>step 2/3 'Transform' exited with 1</td><td>The script or command failed. Read its output from the error line.</td></tr>
+        <tr><td>output lacks '...'</td><td>The step's <b>Expected output</b> text was not in its output.</td></tr>
+        <tr><td>exited 0 but did not write: ...</td><td>A <b>modified</b> check after the run found no new file. The script wrote somewhere else, or the check points at the wrong place.</td></tr>
+        <tr><td>new input not renamed to a month file name</td><td>A new input does not match the <b>Name pattern</b> after the steps (chapter 4).</td></tr>
+        <tr><td>skipped (bronze square)</td><td>A blocking check was not met, for example "missing: ...", "no file matches ...", "1 file(s) only in the cloud: ..." or "no answer from ...". Nothing ran.</td></tr>
+        <tr><td>no new data (hollow square)</td><td>An input check found nothing new. Not an error.</td></tr>
+        <tr><td>interrupted</td><td>The run stopped without finishing, for example because the machine was shut down during the run.</td></tr>
+      </table>
+
+      <h3>Check the usual causes</h3>
+      <ul>
+        <li><em>A wrong path.</em> "The system cannot find the path specified" means a path is wrong:
+        the <b>Conda root</b> in the settings, the job's <b>Folder</b>, or a step's script. Check each
+        one in <b>Settings</b> and <b>Edit job</b>.</li>
+        <li><em>Missing input.</em> The export is not there yet, or has a different name than the check
+        expects. Compare the check's target with the file in the folder.</li>
+        <li><em>A file only in the cloud.</em> OneDrive can show a file whose content is still online.
+        Make the folder available on this device in OneDrive, then run again. A <b>file is local</b>
+        check catches this before the run.</li>
+        <li><em>No network.</em> A <b>URL reachable</b> check says "no answer from ...". A network drive
+        that is not connected makes its paths missing. If the drive only needs a moment to show new
+        files, set <b>Wait between steps</b>.</li>
+        <li><em>Nothing ran at all.</em> The machine was off or you had signed out (chapter 5).</li>
+      </ul>
+
+      <h3>Save again after "changed on disk"</h3>
+      <p>The page never overwrites a change it has not seen. If <code>jobs.toml</code> changed after
+      a dialog read it, for example because you saved in another browser tab, saving fails with a note
+      that the file "changed on disk since the page read it".</p>
+      <ol>
+        <li>Click <b>Reload</b> in the note. The dialog opens with the current file. Your unsaved
+        changes in the dialog are dropped.</li>
+        <li>Make your changes again and save.</li>
+      </ol>
+
+      <h3>Fix a configuration error</h3>
+      <p>The page checks <code>jobs.toml</code> whenever it reads it. If something is wrong, the page
+      shows the error at the top, names the job and the field, and refuses changes until it is fixed.
+      A save that would break the file is refused with the same kind of message, and nothing is
+      written.</p>
+      <p>If the page cannot start at all, open <code>jobs.toml</code> in a text editor, fix the line
+      the error names, and save it as UTF-8. Before every change, the page keeps the previous version
+      in <code>state\backup</code> (the newest 20), so you can also copy an earlier one back.</p>
+      <div class="tip"><strong>Tip:</strong> for path and scheduling problems, the owner has small
+      helper scripts, kept in the Control Center's repository (the installer does not write them).
+      <code>tools/check_paths.py</code> lists every folder and script of your jobs as OK or MISSING;
+      <code>tools/task_status.cmd</code> lists every <code>CC-</code> task with its last result.
+      Ask the owner for them.</div>
+    </div>
+  </section>
+
+  <!-- 8 -->
+  <section class="step" id="setup">
+    <div class="step-num">8</div>
+    <div class="step-body">
+      <h2>Set up your own Control Center</h2>
+      <p>Each person runs a Control Center of their own, on their own machine, with their own jobs.
+      This chapter takes you from nothing to your first scheduled job.</p>
+
+      <h3>Check what you need</h3>
+      <ul>
+        <li>A Windows work machine. You do not need admin rights.</li>
+        <li>Anaconda with a conda environment named <code>Analytics</code>, with Python 3.11 or newer.
+        To check, open the Anaconda Prompt and type <code>conda activate Analytics</code>, then
+        <code>python --version</code>.</li>
+        <li>Nothing else to install: the Control Center uses only the Python standard library.</li>
+        <li>A folder for the Control Center, for example next to your projects.</li>
+      </ul>
+
+      <h3>Get the installer</h3>
+      <p>The whole Control Center travels as one text file, <code>install_control_center.py</code>. It
+      holds the program, the page and this guide. Get it from the owner or from the shared location
+      your team uses.</p>
+      <p>If you receive its content as text, paste it into a new file of exactly that name, in the
+      folder for the Control Center.</p>
+      <div class="tip"><strong>Tip:</strong> check the file name in Explorer with file extensions shown.
+      It must end in <code>.py</code>, not <code>.py.txt</code>.</div>
+
+      <h3>Install</h3>
+      <ol>
+        <li>Open the Anaconda Prompt from the Start menu.</li>
+        <li>Type these lines. Replace <code>X:\path\to\control-center</code> with your folder:
+<pre>conda activate Analytics
+cd /d X:\path\to\control-center
+python install_control_center.py</pre>
+        The installer writes the program folder <code>control_center</code>, the file
+        <code>jobs.example.toml</code> and <code>control-center.cmd</code>. That last file remembers
+        the Python that ran the installer. That is why <code>Analytics</code> must be active.</li>
+        <li>Type <code>control-center.cmd init</code>. This creates your <code>jobs.toml</code> from
+        the example, and a shortcut in your Startup folder, "Control Center sign-in". The shortcut
+        runs the reminder each time you sign in.</li>
+        <li>Type <code>control-center.cmd serve</code>, or simply double-click
+        <code>control-center.cmd</code>. The page opens in your browser at the address
+        <code>127.0.0.1:8790</code>, and the schedules are registered.</li>
+      </ol>
+      <p>Keep the console window of <code>serve</code> open while you use the page. Closing it stops
+      the page. The scheduled runs go on without it, because Task Scheduler starts them.</p>
+
+      <h3 id="settings">Fill in the settings</h3>
+      <p>Click <b>Settings</b> at the top of the page. Fill in the fields from top to bottom, then
+      click <b>Save settings</b>.</p>
+      <ol>
+        <li><b>Projects folder</b> first: the parent folder of your projects, with a drive letter, for
+        example <code>D:\Projects</code>. Your jobs use it as <code>{projects}</code>.</li>
+        <li><b>Conda root</b>: the Anaconda folder. In the Anaconda Prompt,
+        <code>conda info --base</code> prints it. <code>%LOCALAPPDATA%</code> and other environment
+        variables work here.</li>
+        <li><b>Conda environment</b>: <code>Analytics</code>. Every step runs in this environment.</li>
+        <li><b>Reminder time</b>: when the daily reminder appears, for example 08:30.</li>
+        <li><b>Port</b>: leave 8790 unless another program uses it. A change takes effect after you
+        restart <code>serve</code>.</li>
+        <li><b>Holidays</b>: one date per line, as YYYY-MM-DD. Business-day and monthly schedules
+        skip them (<b>Every day</b> and <b>Selected weekdays</b> do not), and the board shades
+        them.</li>
+      </ol>
+      <div class="shot"><img src="/guide/img/shot-09-settings.png" alt="The Settings dialog with Projects folder D:\Projects, Conda root, Conda environment Analytics, Reminder time 08:30, Port 8790 and one holiday"></div>
+      <div class="cap">The settings of the example: projects under <code>D:\Projects</code>, the environment
+      <code>Analytics</code>, the reminder at 08:30.</div>
+
+      <h3>Look at the example jobs, then make them yours</h3>
+      <p>Your new <code>jobs.toml</code> starts with a few example jobs. They are all
+      <b>manual</b>: they never run on their own, and <code>serve</code> registers no task for them.
+      Their folders do not exist on your machine, so do not click <b>Run</b> on them.</p>
+      <ol>
+        <li>Open an example job to see how a job is set up: its steps, its checks and its schedule.</li>
+        <li>Then click <b>Edit job</b> and make it one of yours, or click <b>Delete job</b>.</li>
+        <li>Add your own jobs (chapter 3).</li>
+        <li>Start each new job once with <b>Run</b> and check that it succeeds.</li>
+      </ol>
+
+      <h3>Know how schedules reach Task Scheduler</h3>
+      <p>You never need to open Task Scheduler. The Control Center keeps it in step by itself:</p>
+      <ul>
+        <li>when you save a job or a schedule, at once;</li>
+        <li>when <code>serve</code> starts;</li>
+        <li>at sign-in and with the daily reminder.</li>
+      </ul>
+      <p>The tasks are named <code>CC-&lt;job id&gt;</code>, plus <code>CC-remind</code> for the daily
+      reminder at the <b>Reminder time</b>. A manual job has no task. Nothing else in Task Scheduler
+      is ever changed.</p>
+
+      <h3>Update to a new version</h3>
+      <ol>
+        <li>Stop <code>serve</code>: close its console window.</li>
+        <li>Paste the new <code>install_control_center.py</code> over the old one.</li>
+        <li>Run it again, from the Anaconda Prompt with <code>Analytics</code> activated:
+<pre>conda activate Analytics
+cd /d X:\path\to\control-center
+python install_control_center.py</pre></li>
+        <li>Start <code>serve</code> again.</li>
+      </ol>
+      <p>The installer replaces the program files and <code>control-center.cmd</code>. It never touches
+      <code>jobs.toml</code> or <code>state</code>, so your jobs and their history stay.</p>
+
+      <h3>Try a new version first</h3>
+      <p>A test install runs next to your live one, in a folder of its own:</p>
+<pre>conda activate Analytics
+cd /d X:\path\to\control-center-test
+python install_control_center.py --test</pre>
+      <p>Copy <code>jobs.toml</code> (and <code>jobs.ui.toml</code>, if there is one) from your live
+      folder into the test folder. Then start it with <code>control-center.cmd serve</code>. The page
+      header says <b>Test install</b>. It differs from the live one in four ways:</p>
+      <ul>
+        <li>It listens on the next port, 8791 when the live one uses 8790, so both can run at once.</li>
+        <li>It registers no tasks in Task Scheduler and creates no sign-in shortcut.</li>
+        <li><b>Run</b> asks before it starts anything.</li>
+        <li>It runs the real commands against the real project folders. It only keeps its own
+        <code>state</code>.</li>
+      </ul>
+
+      <h3>Go back to the previous version</h3>
+      <ol>
+        <li>Stop <code>serve</code>.</li>
+        <li>Paste the previous installer over <code>install_control_center.py</code> and run it, as in
+        an update.</li>
+        <li>Only if the update converted an older, hand-written <code>jobs.toml</code>: copy
+        <code>state\backup\jobs-before-page-&lt;stamp&gt;.toml</code> over <code>jobs.toml</code>,
+        and <code>state\backup\jobs.ui-before-page-&lt;stamp&gt;.toml</code> to
+        <code>jobs.ui.toml</code>. Do this only now, after the previous version is installed; until
+        then the scheduled tasks and the sign-in reminder still start the new version, which would
+        convert the files again.</li>
+        <li>Start <code>serve</code> again.</li>
+      </ol>
+      <p>Without step 3, your <code>jobs.toml</code> stays as it is. Jobs added or changed in the page
+      since the conversion are not in those backups.</p>
+
+      <h3>Use the commands</h3>
+      <table class="facts">
+        <tr><th>Command</th><th>What it does</th></tr>
+        <tr><td><code>control-center.cmd init</code></td><td>Creates <code>jobs.toml</code> from the example (keeps an existing one) and the sign-in shortcut.</td></tr>
+        <tr><td><code>control-center.cmd serve</code></td><td>Starts the page and registers the schedules first. A bare <code>control-center.cmd</code> does the same.</td></tr>
+        <tr><td><code>control-center.cmd run &lt;job&gt;</code></td><td>Runs one job once. Task Scheduler uses this.</td></tr>
+        <tr><td><code>control-center.cmd remind</code></td><td>Registers the schedules, then shows the reminder.</td></tr>
+        <tr><td><code>control-center.cmd sync-schedules</code></td><td>Makes Task Scheduler match <code>jobs.toml</code>.</td></tr>
+      </table>
+
+      <h3>Know where your files are</h3>
+      <ul>
+        <li><code>jobs.toml</code>: your settings and jobs. The page owns and rewrites it; the installer
+        never overwrites it.</li>
+        <li><code>state\runs</code> and <code>state\logs</code>: the newest 50 runs of each job, with
+        their full output.</li>
+        <li><code>state\history</code>: one line per finished run, kept for good. Excel (Power Query)
+        or pandas can read it.</li>
+        <li><code>state\backup</code>: earlier versions of <code>jobs.toml</code>.</li>
+        <li><code>state\cli-errors.log</code>: details when a scheduled run or the reminder crashed
+        unexpectedly.</li>
+      </ul>
+      <div class="tip"><strong>Tip:</strong> the <b>Guide</b> button at the top of the page opens this
+      guide, and the small "?" links in the dialogs open the matching chapter.</div>
+    </div>
+  </section>
+
+</div>
+</main>
+
+<footer class="no-print">
+  Control Center - User guide &middot; <a href="/">Open the Control Center</a>
+</footer>
+
+</body>
+</html>

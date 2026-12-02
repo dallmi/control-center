@@ -94,3 +94,65 @@ def test_installer_rerun_keeps_existing_marker(tmp_path):
     _run_installer(tmp_path, "--test")
     _install(tmp_path)
     assert (tmp_path / "TEST_INSTALL").is_file()
+
+
+def test_binary_files_round_trip(tmp_path):
+    blob = (b"\x89PNG\r\n\x1a\n" + b"\x00\r\n'''\\" + bytes(range(256)))[:300]
+    src = tmp_path / "src"
+    (src / "control_center" / "static" / "guide" / "img").mkdir(parents=True)
+    (src / "control_center" / "static" / "index.html").write_text("x")
+    png = src / "control_center" / "static" / "guide" / "img" / "shot-01-a.png"
+    png.write_bytes(blob)
+    (src / "control_center" / "static" / ".hidden.png").write_bytes(b"\xff")
+    (src / "jobs.example.toml").write_text("# example\n")
+    builder = _builder()
+    builder.ROOT = src
+    assert list(builder.bundled_files()) == [
+        "control_center/static/index.html", "jobs.example.toml"]
+    assert builder.bundled_binaries() == {
+        "control_center/static/guide/img/shot-01-a.png": blob}
+    rendered = builder.render()
+    rendered.encode("ascii")
+    assert max(len(line) for line in rendered.splitlines()
+               if line.startswith('    "')) <= 76 + 6
+    script = tmp_path / "install.py"
+    script.write_text(rendered, encoding="ascii", newline="\n")
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, str(script), str(out)],
+                   check=True, capture_output=True)
+    assert (out / "control_center/static/guide/img/shot-01-a.png"
+            ).read_bytes() == blob
+    assert not (out / "control_center/static/.hidden.png").exists()
+
+
+def test_installer_is_ascii_and_within_budget():
+    data = INSTALLER.read_bytes()
+    data.decode("ascii")
+    assert len(data) <= 2_621_440
+
+
+def test_real_pngs_are_bundled():
+    binaries = _builder().bundled_binaries()
+    for png in (ROOT / "control_center" / "static").rglob("*.png"):
+        assert png.relative_to(ROOT).as_posix() in binaries
+
+
+def test_embedded_binary_lines_never_spell_the_brand_name():
+    import base64
+    import re
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    from installer_lib import embed_binary
+    # bytes whose Base64 holds the brand, a T-number and a hex-looking run
+    brand = "U" + "BS"
+    raw = base64.b64decode("AAAA" + "/" + brand + "AAAA" + "+t100200" + "AAAA")
+    raw += bytes(80)   # zero bytes are Base64 "AAAA...": a long hex-looking line
+    text = embed_binary("x.png", raw)
+    brand_rx = r"(^|[^A-Za-z])[Uu][Bb][Ss]|[a-z]U[Bb][Ss]([A-Z_]|$)"
+    for line in text.splitlines():
+        assert not re.search(brand_rx, line)
+        assert not re.search(r'"[0-9a-fA-F]{40,}"', line)
+        assert not re.search(r"(^|[^A-Za-z0-9])[tT][0-9]{6}([^0-9]|$)", line)
+    joined = "".join(re.findall(r'"([^"]*)"', text.split("(", 1)[1]))
+    assert base64.b64decode(joined) == raw

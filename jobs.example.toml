@@ -14,7 +14,7 @@ name     = 'CPLAN daily'
 group    = 'cplan'
 cwd      = '{projects}\cplan\postgres'
 period   = 'day'
-schedule = { days = 'business', times = ['07:30', '09:00', '11:00'] }
+schedule = 'manual'
 vars     = { CPLAN_PYTHON = '{conda_python}' }
 steps = [
   { name = 'Check files', cmd = 'check.ps1', expect_output = 'RESULT: all files current' },
@@ -37,7 +37,7 @@ id       = 'geduld'
 name     = 'GEDULD monthly'
 cwd      = '{projects}\SearchAnalytics'
 period   = 'month'
-schedule = { days = 'business', times = ['18:00'] }
+schedule = 'manual'
 remind_from_day = 5
 steps = [
   { name = 'Profile export', cmd = 'python scripts\profile_geduld_xlsx.py --rename --no-open' },
@@ -62,7 +62,7 @@ id       = 'brightcove'
 name     = 'Brightcove monthly'
 cwd      = '{projects}\brightcove_ori'
 period   = 'month'
-schedule = { business_day = 1, times = ['18:00'] }
+schedule = 'manual'
 steps = [
   { name = 'CMS metadata', cmd = 'python UnifiedPipeline\scripts\1_cms_metadata.py' },
   { name = 'Last viewed', cmd = 'python UnifiedPipeline\scripts\2_dt_last_viewed.py' },
@@ -71,7 +71,7 @@ steps = [
   { name = 'To parquet', cmd = 'python UnifiedPipeline\scripts\5_to_parquet.py' },
 ]
 pre = [
-  { check = 'exists', path = 'secrets.json' },
+  { check = 'exists', path = 'UnifiedPipeline\scripts' },
   { check = 'http_reachable', url = 'https://cms.api.brightcove.com/v1/accounts' },
 ]
 post = [

@@ -26,12 +26,13 @@ Python 3.11 or newer (standard library only).
    pins that interpreter.
 3. `control-center.cmd init` creates `jobs.toml` from the example and the
    Startup shortcut `Control Center sign-in`.
-4. Configure in the page, not in a file: see [Configuration](#configuration).
-   Open **Settings** and set `projects` to a drive-letter path such as
-   `X:\path\to\Projects`, then check the paths of the jobs and their checks.
-5. `control-center.cmd serve` (or just `control-center.cmd`, for example by
+4. `control-center.cmd serve` (or just `control-center.cmd`, for example by
    double-click) starts the UI at `http://127.0.0.1:8790/`, registers the
    schedules and opens the browser.
+5. Configure in the page, not in a file: see [Configuration](#configuration).
+   Open **Settings** and set the Projects folder (`projects`) to a drive-letter
+   path such as `X:\path\to\Projects`, then check the paths of the jobs and
+   their checks.
 
 The installer is generated. After changing the app, run
 `python scripts/build_installer.py` (`--check` fails when it is stale).
@@ -112,7 +113,10 @@ but the page owns that file and rewrites it on every change: **Settings**
 edits `projects`, `conda_root`, `conda_env`, `remind_at`, `port` and
 `holidays`; every job is edited with **Edit job**, new ones are added with
 **Add job** or **Add Python job**. A new install starts from
-`jobs.example.toml`, which `init` copies.
+`jobs.example.toml`, which `init` copies. Every job in the example is
+`manual`: no Task Scheduler task is registered for it and it never runs on its
+own, so a fresh install runs nothing until you schedule a job yourself. Open
+the example jobs to see how a job is set up, then edit or delete them.
 
 Paths in a job (`cwd`, a step's `cmd`, a check's `glob`, `path`, or `vars`)
 may use:
@@ -122,13 +126,13 @@ may use:
 - `{conda_python}`, the interpreter `<conda_root>\envs\<conda_env>\python.exe`.
 - `%NAME%`, any environment variable.
 
-Checked whenever `jobs.toml` is loaded, so the page refuses a save that breaks
-them:
+Rules to follow in a job:
 
-- `projects` must be a drive-letter path (`X:\...`), not a UNC path
-  (`\\server\share\...`): steps run through cmd.exe, which cannot use a UNC
-  working directory.
-- No recursive globs (`**`): only `*` and `?` within one folder.
+- Use a drive-letter path (`X:\...`) for `projects` and every `cwd`, not a
+  UNC path (`\\server\share\...`): steps run through cmd.exe, which cannot
+  use a UNC working directory.
+- Globs in checks support only `*` and `?` within one folder, no recursive
+  `**`.
 
 How a job runs:
 
@@ -218,6 +222,14 @@ closed before the last job has started.
 
 Keys: `J`/`K` next/previous job, `R` run, `E` edit schedule, `Esc` close,
 `/` find, `D`/`W`/`M` range, `T` back to today, `?` shows this list.
+
+The **Guide** button at the top opens the user guide at `/guide`, a
+step-by-step manual with screenshots that the server hands out like the page
+(no network needed). The small **?** links next to the editor's **Checks**,
+**Period** and **Folder** fields, the schedule dialog's period and
+**Settings** open the matching chapter in a new tab. The guide prints to PDF
+from the browser (Print, Save as PDF, A4): the cover is its own page and
+images are not split across pages.
 
 ## Adding a job
 
@@ -426,6 +438,26 @@ real, short demo runs. Screenshots for documents are taken from this demo,
 never from the work machine. `python scripts/demo.py --old-layout` writes the
 former hand-written `jobs.toml` and `jobs.ui.toml` instead, so the one-time
 conversion at start-up can be watched.
+
+The guide's screenshots come from a staged, invented Control Center
+(`scripts/guide_stage.py`, Windows-style paths, a frozen clock), never from a
+real one:
+
+```bash
+cd scripts/guide-shots && npm install && npx playwright install chromium && npm run shots
+cd ../.. && python3 scripts/guide_reduce.py control_center/static/guide/img
+```
+
+`guide_reduce.py` needs Pillow (`pip install pillow`). After new shots, run
+`python3 scripts/build_installer.py` so the installer carries them.
+
+`shots.mjs` stages into a temp folder, drives the page in Chromium at
+1400x900 and removes the folder afterwards; `guide_reduce.py` shrinks each
+PNG to a 256-colour palette and fails above 80 KB.
+
+Screenshots come only from the staged folder. `guide_stage.py` refuses any
+folder that is not new, empty or already staged by it, so it cannot be pointed
+at a real installation by mistake.
 
 ## Repository safety
 

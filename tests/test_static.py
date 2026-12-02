@@ -168,3 +168,11 @@ def test_page_never_sends_jobs_to_the_file():
     html = PAGE.read_text(encoding="ascii")
     assert "define jobs in jobs.toml" not in html
     assert "or Add job for any other command" in html
+
+
+def test_page_links_to_the_guide():
+    html = PAGE.read_text(encoding="ascii")
+    assert 'id="guide-open"' in html and 'href="/guide"' in html
+    for a in ["checks", "period", "folders", "settings"]:
+        assert f'/guide#{a}' in html
+    assert html.count('class="guide-link"') + html.count('"guide-link"') >= 5
