@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import sys
 import traceback
@@ -32,12 +33,14 @@ from datetime import datetime
 from pathlib import Path
 
 from control_center.commands import build_command, inner_command
+from control_center.convert import ConversionResult, convert_if_needed
 from control_center.config import Config, ConfigError, load_config
 from control_center.platform import Platform, current_platform, log_error
 from control_center.remind import remind
 from control_center.runner import run_job
 from control_center.scheduler import SyncResult, sync_schedules, task_python
 from control_center.state import StateStore, machine_id
+from control_center.testmode import NoTaskPlatform, is_test_install
 
 OK_OUTCOMES = ("succeeded", "no_new_data")
 SHORTCUT_NAME = "Control Center sign-in"
@@ -107,13 +110,67 @@ def _crashed(platform: Platform, state_root: Path, what: str,
     return 1
 
 
-def _init(platform: Platform, app_dir: Path) -> int:
+def _log_conversion(result: ConversionResult, state_root: Path) -> None:
+    """Append a conversion result that is not "done" to
+    state/conversion.log so a one-time message survives restarts.
+    A failure to write the log never stops the command."""
+    try:
+        state_root.mkdir(parents=True, exist_ok=True)
+        with open(state_root / "conversion.log", "a", encoding="utf-8") as f:
+            f.write(f"=== {datetime.now().isoformat(timespec='seconds')} "
+                    f"{result.state}\n{result.message}\n")
+            if result.backups:
+                f.write("backups: " + ", ".join(result.backups) + "\n")
+            f.write("\n")
+    except Exception:
+        pass
+
+
+def _logged_conversion(state_root: Path) -> ConversionResult | None:
+    """The newest "converted" or "failed" entry of state/conversion.log,
+    or None. Each entry is a block written by _log_conversion:
+    "=== <time> <state>", the message lines, an optional "backups: " line
+    and a blank line. Never raises."""
+    try:
+        text = (state_root / "conversion.log").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    found = None
+    for block in re.split(r"(?m)^=== ", text)[1:]:
+        lines = block.rstrip("\n").split("\n")
+        head = lines[0].split(" ")
+        if len(head) != 2 or head[1] not in ("converted", "failed"):
+            continue
+        body, backups = lines[1:], []
+        if body and body[-1].startswith("backups: "):
+            backups = body.pop()[len("backups: "):].split(", ")
+        found = ConversionResult(head[1], "\n".join(body), backups,
+                                 logged=head[0])
+    return found
+
+
+def _convert(app_dir: Path, store: StateStore) -> ConversionResult | None:
+    """Convert a hand-written jobs.toml once, before the config is loaded.
+    Skipped when there is no jobs.toml yet (fresh install before init)."""
+    if not (app_dir / "jobs.toml").exists():
+        return None
+    result = convert_if_needed(app_dir, store, datetime.now())
+    if result.state != "done":
+        print(f"conversion {result.state}: {result.message}")
+        _log_conversion(result, app_dir / "state")
+    return result
+
+
+def _init(platform: Platform, app_dir: Path, test_install: bool = False) -> int:
     jobs = app_dir / "jobs.toml"
     if jobs.exists():
         print("kept existing jobs.toml")
     else:
         shutil.copyfile(app_dir / "jobs.example.toml", jobs)
         print("created jobs.toml from jobs.example.toml - edit it before use")
+    if test_install:
+        print("test install: no startup shortcut created")
+        return 0
     platform.create_startup_shortcut(
         name=SHORTCUT_NAME,
         target=str(task_python(Path(sys.executable))),
@@ -123,20 +180,30 @@ def _init(platform: Platform, app_dir: Path) -> int:
     return 0
 
 
-def _serve(args, platform: Platform, app_dir: Path) -> int:
+def _serve(args, platform: Platform, app_dir: Path, store: StateStore,
+           test_install: bool = False) -> int:
     port = 8790
+    conversion = _convert(app_dir, store)
+    if conversion is not None and conversion.state == "done":
+        # a scheduled run or the reminder may have converted first: the
+        # page shows that conversion until it is dismissed there
+        conversion = _logged_conversion(app_dir / "state") or conversion
     try:
         cfg = load_config(app_dir / "jobs.toml")
     except ConfigError as err:
         print(f"configuration error: {err}")  # the server shows it as well
     else:
         port = cfg.settings.port
-        try:
-            _sync(cfg, platform, app_dir)
-        except RuntimeError as err:
-            _scheduling_error(platform, err, app_dir / "state")
+        if not test_install:
+            try:
+                _sync(cfg, platform, app_dir)
+            except RuntimeError as err:
+                _scheduling_error(platform, err, app_dir / "state")
+    if test_install:
+        port += 1
     from control_center.server import make_server
-    server = make_server(app_dir, platform, port=port)
+    server = make_server(app_dir, platform, port=port,
+                         test_install=test_install, conversion=conversion)
     url = f"http://127.0.0.1:{server.server_address[1]}/"
     print(f"Control Center at {url}")
     if not args.no_browser:
@@ -157,16 +224,20 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
     app_dir = Path(app_dir) if app_dir else Path(__file__).resolve().parent.parent
     state_root = app_dir / "state"
     platform = platform or current_platform(state_root)
+    test_install = is_test_install(app_dir)
+    if test_install:
+        platform = NoTaskPlatform(platform)
     store = StateStore(root=state_root,
                        machine=machine_id(platform.computer_name()),
                        pid_alive=platform.pid_alive)
 
     if args.command == "init":
-        return _init(platform, app_dir)
+        return _init(platform, app_dir, test_install)
     if args.command == "serve":
-        return _serve(args, platform, app_dir)
+        return _serve(args, platform, app_dir, store, test_install)
 
     try:
+        _convert(app_dir, store)
         cfg = load_config(app_dir / "jobs.toml")
         if args.command == "run":
             rec = run_job(cfg, args.job, args.trigger, store, platform,
@@ -175,6 +246,9 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
                 return 0
             return 1
         if args.command == "remind":
+            if test_install:
+                print("test install: not scheduled")
+                return 0
             try:
                 _sync(cfg, platform, app_dir)
             except RuntimeError as err:
@@ -182,6 +256,9 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
             remind(cfg, store, platform, datetime.now())
             return 0
         # sync-schedules
+        if test_install:
+            print("test install: not scheduled")
+            return 0
         try:
             result = _sync(cfg, platform, app_dir)
         except RuntimeError as err:
@@ -694,7 +771,7 @@ def step_env(job: Job, base: Mapping[str, str],
     return env
 '''
 
-FILES['control_center/config.py'] = r'''"""Load and validate jobs.toml; rewrite the schedule line of one job."""
+FILES['control_center/config.py'] = r'''"""Load and validate jobs.toml (config_doc writes it)."""
 from __future__ import annotations
 
 import os
@@ -704,8 +781,6 @@ from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import Mapping
-
-from control_center.state import _write_atomic
 
 # Check names per phase; checks.py evaluates them and re-exports these sets.
 PRE_CHECKS = frozenset({"new_file", "files_local", "exists", "http_reachable"})
@@ -719,7 +794,9 @@ SETTINGS_KEYS = frozenset({"projects", "conda_root", "conda_env", "remind_at",
                            "port", "holidays"})
 JOB_KEYS = frozenset({"id", "name", "cwd", "period", "schedule", "steps", "pre",
                       "post", "vars", "group", "follow_up", "remind_from_day",
-                      "pause_seconds"})
+                      "pause_seconds", "notes"})
+PAGE_HEADER = ("# jobs.toml - written by the Control Center page; "
+               "edit jobs in the page.\n")
 STEP_KEYS = frozenset({"name", "cmd", "expect_output", "cwd"})
 MAX_PAUSE_SECONDS = 3600
 CHECK_KEYS = frozenset({"check", "glob", "path", "url", "kind",
@@ -877,7 +954,7 @@ def format_schedule(s: Schedule) -> str:
     return f"{{ {head}, times = [{times}] }}"
 
 
-def _expand(text: str, ctx: Mapping[str, str], env: Mapping[str, str],
+def expand(text: str, ctx: Mapping[str, str], env: Mapping[str, str],
             where: str) -> str:
     def brace(m: re.Match) -> str:
         name = m.group(1)
@@ -1002,6 +1079,22 @@ def _name_period(c: dict, kind_name: str, w: str) -> str | None:
     return value
 
 
+_expand = expand
+
+
+def is_page_owned(text: str) -> bool:
+    """True when the file starts with the page header (BOM ignored)."""
+    return text.lstrip("\ufeff").startswith(PAGE_HEADER.rstrip("\n"))
+
+
+def placeholder_context(settings: Settings) -> dict[str, str]:
+    return {
+        "projects": settings.projects,
+        "conda_python": str(settings.conda_python),
+        "onedrive": settings.onedrive,
+    }
+
+
 def _load_job(raw: dict, ctx, env) -> Job:
     jid = raw.get("id")
     if not isinstance(jid, str) or not jid:
@@ -1012,6 +1105,8 @@ def _load_job(raw: dict, ctx, env) -> Job:
             f"{w}: id may only use letters, digits, '_' and '-'")
     _no_unknown_keys(raw, JOB_KEYS, w)
     name = _str(raw, "name", w)
+    if "notes" in raw and not isinstance(raw["notes"], str):
+        raise ConfigError(f"{w}: notes must be a string")
     period = _str(raw, "period", w)
     if period not in PERIODS:
         raise ConfigError(f"{w}: period '{period}' must be day or month")
@@ -1110,16 +1205,13 @@ def load_config(path: Path, env: Mapping[str, str] | None = None,
         data = path.read_bytes()
     except OSError as e:
         raise ConfigError(f"{path.name}: cannot read: {e}") from e
+    text = _decode(path, data)
     try:
-        raw = tomllib.loads(_decode(path, data))
+        raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path.name}: invalid TOML: {e}") from e
     settings = _load_settings(raw.get("settings", {}), env)
-    ctx = {
-        "projects": settings.projects,
-        "conda_python": str(settings.conda_python),
-        "onedrive": settings.onedrive,
-    }
+    ctx = placeholder_context(settings)
     jobs, seen = [], set()
     for rj in raw.get("job", []):
         job = _load_job(rj, ctx, env)
@@ -1130,78 +1222,13 @@ def load_config(path: Path, env: Mapping[str, str] | None = None,
     ui_path = path.with_name(UI_JOBS_FILE) if ui_path is None else Path(ui_path)
     ui_error = None
     try:
-        jobs += _load_ui_jobs(ui_path, ctx, env, seen)
+        if not is_page_owned(text):
+            jobs += _load_ui_jobs(ui_path, ctx, env, seen)
     except (ConfigError, OSError, tomllib.TOMLDecodeError) as e:
         msg = str(e)
         ui_error = (msg if msg.startswith(f"{UI_JOBS_FILE}: ")
                     else f"{UI_JOBS_FILE}: {msg}")
     return Config(path, settings, tuple(jobs), ui_error)
-
-
-# ---------------------------------------------------------------- saving
-
-_HEADER_RE = re.compile(r"^\s*\[\[?[A-Za-z0-9_.\-]+\]\]?\s*(#.*)?$")
-_ID_RE = re.compile(r"""^\s*id\s*=\s*(['"])(.*?)\1\s*(#.*)?$""")
-_SCHED_RE = re.compile(r"^(\s*)schedule\b")
-
-
-def save_schedule(path: Path, job_id: str, schedule: Schedule) -> None:
-    """Rewrite only the `schedule` line of one job; keep everything else."""
-    where = f"job '{job_id}': schedule"
-    if schedule.kind == "manual":
-        parse_schedule("manual", where)
-    else:
-        parse_schedule(_schedule_table(schedule), where)
-    path = Path(path)
-    data = path.read_bytes()
-    bom = "\ufeff" if data.startswith(b"\xef\xbb\xbf") else ""  # kept
-    lines = _decode(path, data).splitlines(keepends=True)
-
-    in_job = False
-    id_idx = start = None
-    for i, line in enumerate(lines):
-        bare = line.rstrip("\r\n")
-        if _HEADER_RE.match(bare):
-            if id_idx is not None and start is not None:
-                break  # next block started: job block ended
-            in_job = bare.strip().startswith("[[job]]")
-            start = i if in_job else None
-            continue
-        m = _ID_RE.match(bare) if in_job else None
-        if m and m.group(2) == job_id:
-            id_idx = i
-    if id_idx is None:
-        raise ConfigError(f"unknown job id '{job_id}'")
-
-    end = len(lines)
-    for i in range(id_idx + 1, len(lines)):
-        if _HEADER_RE.match(lines[i].rstrip("\r\n")):
-            end = i
-            break
-    new_value = f"schedule = {format_schedule(schedule)}"
-    for i in range(start, end):
-        m = _SCHED_RE.match(lines[i])
-        if m:
-            eol = lines[i][len(lines[i].rstrip("\r\n")):]
-            lines[i] = m.group(1) + new_value + eol
-            break
-    else:
-        eol = lines[id_idx][len(lines[id_idx].rstrip("\r\n")):] or "\n"
-        if not lines[id_idx].endswith(("\n", "\r")):
-            lines[id_idx] += eol
-        lines.insert(id_idx + 1, new_value + eol)
-    _write_atomic(path, bom + "".join(lines), verify=_valid_toml)
-
-
-def _valid_toml(tmp: Path) -> None:
-    """Abort the save (file untouched) if the rewritten file is not TOML,
-    for example when the old schedule value spanned several lines."""
-    try:
-        tomllib.loads(tmp.read_bytes().decode("utf-8-sig"))
-    except tomllib.TOMLDecodeError as e:
-        raise ConfigError(
-            f"jobs.toml: not saved - the new schedule line would make the "
-            f"file invalid ({e}); keep `schedule` on one line") from e
 
 
 def _schedule_table(s: Schedule) -> dict:
@@ -1213,6 +1240,753 @@ def _schedule_table(s: Schedule) -> dict:
     else:
         d[s.kind] = s.n
     return d
+'''
+
+FILES['control_center/config_doc.py'] = r'''"""The page-owned jobs.toml as raw data: read it, render it, save it, edit it.
+
+The page edits the values as written ({projects}, %APPDATA% stay unexpanded),
+never what load_config expands them to. Every save renders the whole file in
+one fixed layout, validates it with load_config from a temp file, backs up
+the current file and only then replaces it. load_config stays the one
+validator.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import os
+import re
+import shutil
+import tomllib
+from datetime import date, datetime, time
+from pathlib import Path
+
+from control_center.config import (
+    PAGE_HEADER, ConfigError, Settings, _decode, expand, format_schedule,
+    load_config, parse_schedule, placeholder_context,
+)
+from control_center.state import _write_atomic
+
+Doc = dict  # {"settings": dict, "jobs": list[dict]}, values as written
+
+KEEP_BACKUPS = 20
+# Only the backups save() makes; jobs-before-page-*.toml and others stay.
+BACKUP_RE = re.compile(r"jobs-(\d{8}-\d{6})(?:-(\d+))?\.toml")
+SETTINGS_ORDER = ("projects", "conda_root", "conda_env", "remind_at", "port",
+                  "holidays")
+JOB_ORDER = ("id", "name", "group", "cwd", "period", "schedule",
+             "remind_from_day", "pause_seconds", "vars", "steps", "pre",
+             "post", "follow_up", "notes")
+STEP_ORDER = ("name", "cmd", "cwd", "expect_output")
+CHECK_ORDER = ("check", "glob", "path", "url", "kind", "name_period")
+CHECK_DEFAULTS = {"kind": "blocking"}
+LIST_KEYS = ("steps", "pre", "post")  # one inline table per line
+BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+MISSING_UI = "jobs.ui.toml.none"  # never exists: validation reads no page jobs
+RESERVED_IDS = ("remind",)  # CC-remind is the reminder task
+
+
+class VersionConflict(ConfigError):
+    """jobs.toml changed on disk since the doc was read; the caller maps it
+    to 409."""
+
+
+# ---------------------------------------------------------------- ids, paths
+
+def make_id(stem: str, taken: set[str]) -> str:
+    """A job id from a file stem, unique among `taken`."""
+    base = re.sub(r"[^a-z0-9_-]", "_", stem.lower()).strip("_") or "job"
+    low = {t.lower() for t in taken}  # Task Scheduler/NTFS ignore case
+    if base not in low:
+        return base
+    n = 2
+    while f"{base}_{n}" in low:
+        n += 1
+    return f"{base}_{n}"
+
+
+def _with_placeholder(path: str, projects: str) -> str:
+    """`path` written as {projects}... when it lies in that folder."""
+    path = os.path.normpath(path)
+    proj = os.path.normpath(projects)
+    key, proj_key = os.path.normcase(path), os.path.normcase(proj)
+    if key == proj_key:
+        return "{projects}"
+    head = proj_key if proj_key.endswith(os.sep) else proj_key + os.sep
+    if not key.startswith(head):
+        return path
+    rest = path[len(head):]
+    # {projects} expands to the setting as written; add the separator only
+    # when the setting does not end with one.
+    sep = "" if projects.endswith(("\\", "/")) else os.sep
+    return "{projects}" + sep + rest
+
+
+def written_path(path: str, raw_cwd: str | None, settings: Settings,
+                 env) -> str:
+    """`path` the way the config should hold it: relative to the expanded
+    `raw_cwd` when it lies inside, else {projects}\\... when it lies in the
+    projects folder, else as given. Raises ConfigError when `raw_cwd` holds
+    an unknown placeholder."""
+    path = os.path.normpath(path)
+    if raw_cwd:
+        cwd = os.path.normpath(expand(
+            raw_cwd, placeholder_context(settings), env, "cwd"))
+        key, cwd_key = os.path.normcase(path), os.path.normcase(cwd)
+        if key == cwd_key:
+            return "."
+        head = cwd_key if cwd_key.endswith(os.sep) else cwd_key + os.sep
+        if key.startswith(head):
+            return path[len(head):]
+    return _with_placeholder(path, settings.projects)
+
+
+# ---------------------------------------------------------------- read
+
+def _version(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_doc(path: Path) -> tuple[Doc, str]:
+    """The file as plain data plus its version (SHA-256 of the bytes)."""
+    path = Path(path)
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        raise ConfigError(f"{path.name}: cannot read: {e}") from e
+    try:
+        raw = tomllib.loads(_decode(path, data))
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"{path.name}: invalid TOML: {e}") from e
+    settings, jobs = raw.get("settings", {}), raw.get("job", [])
+    if not isinstance(settings, dict):
+        raise ConfigError(f"{path.name}: [settings] must be a table")
+    if not (isinstance(jobs, list)
+            and all(isinstance(j, dict) for j in jobs)):
+        raise ConfigError(
+            f"{path.name}: 'job' must be a list of [[job]] tables")
+    settings = dict(settings)
+    hols = settings.get("holidays")
+    if isinstance(hols, list):  # a hand-written 2026-12-25 reads as a date
+        settings["holidays"] = [h.isoformat() if isinstance(h, date) else h
+                                for h in hols]
+    return {"settings": settings, "jobs": list(jobs)}, _version(data)
+
+
+# ---------------------------------------------------------------- render
+
+def toml_str(s: str) -> str:
+    """A TOML string that tomllib reads back as exactly `s`."""
+    if not any(c == "'" or ord(c) < 0x20 or ord(c) == 0x7F for c in s):
+        return f"'{s}'"
+    out = []
+    for c in s:
+        if c in '"\\':
+            out.append("\\" + c)
+        elif c == "\t":
+            out.append("\\t")
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\r":
+            out.append("\\r")
+        elif ord(c) < 0x20 or ord(c) == 0x7F:
+            out.append(f"\\u{ord(c):04X}")
+        else:
+            out.append(c)
+    return '"' + "".join(out) + '"'
+
+
+def _multiline(s: str) -> str:
+    """A multi-line basic string; the newline after the opening quotes is
+    dropped by TOML, so the text reads back unchanged."""
+    out = []
+    for c in s:
+        if c in '"\\':
+            out.append("\\" + c)  # every quote escaped: no """ can form
+        elif c in "\n\t":
+            out.append(c)
+        elif c == "\r":
+            out.append("\\r")
+        elif ord(c) < 0x20 or ord(c) == 0x7F:
+            out.append(f"\\u{ord(c):04X}")
+        else:
+            out.append(c)
+    return '"""\n' + "".join(out) + '"""'
+
+
+def _key(k: str) -> str:
+    return k if BARE_KEY_RE.fullmatch(k) else toml_str(k)
+
+
+def _ordered(table: dict, order: tuple[str, ...]) -> list[str]:
+    """Known keys in `order`, then any others as found (load_config refuses
+    those, with its own message)."""
+    return [k for k in order if k in table] + \
+        [k for k in table if k not in order]
+
+
+def _inline(table: dict, order: tuple[str, ...] = (),
+            defaults: dict | None = None) -> str:
+    """One inline table; None values and `defaults` are left out."""
+    defaults = defaults or {}
+    parts = [f"{_key(k)} = {_value(table[k])}"
+             for k in _ordered(table, order)
+             if table[k] is not None
+             and not (k in defaults and table[k] == defaults[k])]
+    return "{ " + ", ".join(parts) + " }" if parts else "{}"
+
+
+def _value(v: object) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return toml_str(v)
+    if isinstance(v, (date, datetime, time)):
+        return v.isoformat()
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return _inline(v)
+    raise ConfigError(f"cannot write value {v!r}")
+
+
+def _omitted(key: str, v: object) -> bool:
+    """Absent, empty or default: left out of the file."""
+    if v is None:
+        return True
+    if key in ("group", "follow_up", "notes", "vars", "pre", "post"):
+        return v in ("", {}, [])
+    if key == "pause_seconds":
+        return v == 0 and not isinstance(v, bool)
+    return False
+
+
+def _item(key: str, x: object) -> str:
+    """One step (or check) of `key`, as an inline table."""
+    if not isinstance(x, dict):
+        return _value(x)
+    if key == "steps":
+        return _inline(x, STEP_ORDER)
+    return _inline(x, CHECK_ORDER, CHECK_DEFAULTS)
+
+
+def _render_job(job: dict) -> str:
+    lines = ["", "[[job]]"]
+    for k in _ordered(job, JOB_ORDER):
+        v = job[k]
+        if _omitted(k, v):
+            continue
+        if k == "schedule":  # one line, so a reader can find and edit it
+            sched = parse_schedule(v, f"job '{job.get('id')}': schedule")
+            lines.append(f"schedule = {format_schedule(sched)}")
+        elif k in LIST_KEYS and isinstance(v, list):
+            lines.append(f"{k} = [")
+            lines += [f"  {_item(k, x)}," for x in v]
+            lines.append("]")
+        elif k == "notes" and isinstance(v, str):
+            lines.append(f"notes = {_multiline(v)}")
+        else:
+            lines.append(f"{_key(k):<8} = {_value(v)}")
+    return "\n".join(lines) + "\n"
+
+
+def render(doc: Doc) -> str:
+    """The whole jobs.toml for this doc, in the page's fixed layout."""
+    settings = doc["settings"]
+    out = [PAGE_HEADER, "\n[settings]\n"]
+    out += [f"{_key(k):<10} = {_value(settings[k])}\n"
+            for k in _ordered(settings, SETTINGS_ORDER)
+            if settings[k] is not None]
+    out += [_render_job(j) for j in doc["jobs"]]
+    return "".join(out)
+
+
+# ---------------------------------------------------------------- save
+
+def _backups(backup_dir: Path) -> list[tuple[tuple[str, int], Path]]:
+    """Backup files, oldest first, keyed by (stamp, suffix number)."""
+    found = []
+    for p in backup_dir.iterdir():
+        m = BACKUP_RE.fullmatch(p.name)
+        if m:
+            found.append(((m.group(1), int(m.group(2) or 1)), p))
+    return sorted(found)
+
+
+def _backup(path: Path, backup_dir: Path) -> None:
+    """Copy the current file to backup_dir; keep the newest KEEP_BACKUPS."""
+    if not path.exists():
+        return
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    # A copy in the same second gets the next suffix after the highest one
+    # present, so it always sorts as the newest (even after pruning).
+    n = 1 + max((key[1] for key, _ in _backups(backup_dir)
+                 if key[0] == stamp), default=0)
+    suffix = "" if n == 1 else f"-{n}"
+    shutil.copyfile(path, backup_dir / f"jobs-{stamp}{suffix}.toml")
+    for _, p in _backups(backup_dir)[:-KEEP_BACKUPS]:
+        p.unlink()
+
+
+def save(path: Path, doc: Doc, expected_version: str,
+         backup_dir: Path) -> str:
+    """Write `doc` to `path` when the file is still at `expected_version`;
+    returns the new version. Raises VersionConflict when the file changed,
+    ConfigError (file untouched, no backup) when load_config refuses it."""
+    path = Path(path)
+    try:
+        current = path.read_bytes()
+    except OSError as e:
+        raise ConfigError(f"{path.name}: cannot read: {e}") from e
+    if _version(current) != expected_version:
+        raise VersionConflict(
+            f"{path.name} changed on disk since the page read it - reload "
+            "and apply your change again")
+    text = render(doc)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as e:  # a lone surrogate, e.g. from JSON
+        line = text[:e.start].rsplit("\n", 1)[-1]
+        line = line.encode("utf-8", "replace").decode("utf-8")
+        raise ConfigError(
+            "not saved - a broken character that cannot be written as "
+            f"UTF-8 follows: {line}") from e
+
+    def verify(tmp: Path) -> None:
+        load_config(tmp, ui_path=tmp.with_name(MISSING_UI))
+        _backup(path, Path(backup_dir))
+
+    _write_atomic(path, text, verify=verify)
+    return _version(text.encode("utf-8"))
+
+
+# ---------------------------------------------------------------- page input
+
+MULTILINE_KEYS = ("notes", "follow_up")  # job texts that may span lines
+
+
+def _control(c: str, multiline: bool) -> bool:
+    """A control character the page may not write (a tab always may; line
+    breaks only where the field spans lines)."""
+    if c == "\t" or (multiline and c in "\r\n"):
+        return False
+    return ord(c) < 0x20 or ord(c) == 0x7F
+
+
+def _check_text(value: object, where: str, multiline: bool = False) -> None:
+    """Raise ConfigError when a string in `value` (also inside lists and
+    tables, keys included) holds a control character. `where` names the
+    field as the loader does: steps[1].cmd, vars.KEY, holidays[0]."""
+    if isinstance(value, str):
+        if any(_control(c, multiline) for c in value):
+            if multiline:
+                raise ConfigError(
+                    f"{where} must not contain control characters other "
+                    "than line breaks and tabs")
+            raise ConfigError(
+                f"{where} must be a single line without control characters")
+    elif isinstance(value, list):
+        for i, x in enumerate(value):
+            _check_text(x, f"{where}[{i}]")
+    elif isinstance(value, dict):
+        for k, x in value.items():
+            _check_text(k, f"{where} key")
+            _check_text(x, f"{where}.{k}")
+
+
+def _check_job_text(job: dict) -> None:
+    """The control-character check for one job from the page; only `notes`
+    and `follow_up` may span lines."""
+    w = f"job '{job.get('id')}'"
+    for k, v in job.items():
+        _check_text(k, f"{w}: key")
+        _check_text(v, f"{w}: {k}", multiline=(k in MULTILINE_KEYS))
+
+
+# ---------------------------------------------------------------- edits
+
+def _index(doc: Doc, job_id: str) -> int:
+    for i, j in enumerate(doc["jobs"]):
+        if j.get("id") == job_id:
+            return i
+    raise KeyError(job_id)
+
+
+def add_job(doc: Doc, job: dict) -> Doc:
+    """`doc` plus `job`; a job without an id gets one from its name."""
+    new, job = copy.deepcopy(doc), copy.deepcopy(job)
+    taken = {j["id"] for j in new["jobs"] if isinstance(j.get("id"), str)}
+    if "id" not in job:
+        name = job.get("name")
+        if not isinstance(name, str):
+            raise ConfigError("job: missing required field 'name'")
+        job = {"id": make_id(name, taken | set(RESERVED_IDS)), **job}
+    elif not isinstance(job["id"], str):
+        raise ConfigError("job: id must be a string")
+    elif job["id"].lower() in RESERVED_IDS:
+        raise ConfigError(
+            f"job id '{job['id']}' is reserved for the reminder task")
+    elif job["id"].lower() in {t.lower() for t in taken}:
+        # Task Scheduler and NTFS ignore case: CC-cplan is CC-CPLAN.
+        raise ConfigError(f"job '{job['id']}': id is taken (ids ignore case)")
+    _check_job_text(job)
+    new["jobs"].append(job)
+    return new
+
+
+def replace_job(doc: Doc, job_id: str, job: dict) -> Doc:
+    """`doc` with job `job_id` replaced by `job`; the id stays the same."""
+    new = copy.deepcopy(doc)
+    i = _index(new, job_id)
+    job = copy.deepcopy(job)
+    if job.setdefault("id", job_id) != job_id:
+        raise ConfigError(f"job '{job_id}': the id cannot be changed")
+    _check_job_text(job)
+    new["jobs"][i] = job
+    return new
+
+
+def delete_job(doc: Doc, job_id: str) -> Doc:
+    new = copy.deepcopy(doc)
+    del new["jobs"][_index(new, job_id)]
+    return new
+
+
+def replace_settings(doc: Doc, settings: dict) -> Doc:
+    for k, v in settings.items():
+        _check_text(k, "settings: key")
+        _check_text(v, f"settings: {k}")
+    new = copy.deepcopy(doc)
+    new["settings"] = copy.deepcopy(settings)
+    return new
+
+
+def set_schedule(doc: Doc, job_id: str, schedule_value: str | dict,
+                 period: str) -> Doc:
+    """`doc` with a new schedule and period for job `job_id`."""
+    new = copy.deepcopy(doc)
+    job = new["jobs"][_index(new, job_id)]
+    _check_text(schedule_value, f"job '{job_id}': schedule")
+    _check_text(period, f"job '{job_id}': period")
+    job["schedule"] = copy.deepcopy(schedule_value)
+    job["period"] = period
+    return new
+'''
+
+FILES['control_center/convert.py'] = r'''"""One-time conversion: the hand-written jobs.toml plus the page's
+jobs.ui.toml become one page-owned jobs.toml.
+
+Comments become per-job notes, both originals are kept as backups, and
+nothing any job does changes: the result is loaded and compared with what
+the originals load to before anything is written. On any failure every file
+stays as it was (backups already made may remain).
+"""
+from __future__ import annotations
+
+import dataclasses
+import os
+import re
+import tomllib
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Mapping
+
+from control_center.config import (
+    UI_JOBS_FILE, Config, ConfigError, _decode, is_page_owned, load_config,
+)
+from control_center.config_doc import read_doc, render
+from control_center.state import (
+    StateStore, _replace_retrying, _write_atomic,
+)
+
+LOCK_NAME = "convert"
+JOBS_FILE = "jobs.toml"
+STAMP_FORMAT = "%Y%m%d-%H%M%S"
+_HEADER_RE = re.compile(r"\s*(\[\[?)(.*?)(\]\]?)\s*")
+
+
+@dataclass
+class ConversionResult:
+    state: str  # done | converted | failed | busy
+    message: str = ""
+    backups: list[str] = field(default_factory=list)  # file names
+    logged: str = ""  # when read back from state/conversion.log: its time
+
+
+# ---------------------------------------------------------------- comments
+
+def _scan(text: str) -> list[dict]:
+    """Classify every line of a TOML text, tracking strings and brackets.
+
+    Each entry: kind ("blank", "comment", "job", "sub", "other", "code")
+    and the comment text of the line (whole or trailing), or None. A line
+    that starts inside a multi-line string or an open array/inline table is
+    never a comment line or a header."""
+    out = []
+    state = None  # the delimiter of the multi-line string we are in
+    depth = 0  # open [ and { outside strings
+    for raw in text.split("\n"):
+        line = raw.rstrip("\r")
+        start_state, start_depth = state, depth
+        comment, code_end = None, len(line)
+        i, n = 0, len(line)
+        while i < n:
+            c = line[i]
+            if state is not None:  # inside a multi-line string
+                if state == '"""' and c == "\\":
+                    i += 2
+                    continue
+                if line.startswith(state, i):
+                    q = state[0]
+                    while i < n and line[i] == q:  # """" ends with one "
+                        i += 1
+                    state = None
+                    continue
+                i += 1
+                continue
+            if c == "#":
+                comment, code_end = line[i + 1:], i
+                break
+            if c in "\"'" and line.startswith(c * 3, i):
+                state = c * 3
+                i += 3
+                continue
+            if c in "\"'":  # single-line string: ends on this line
+                i += 1
+                while i < n and line[i] != c:
+                    i += 2 if (c == '"' and line[i] == "\\") else 1
+                if i >= n:
+                    raise ConfigError("cannot read the comments: a string "
+                                      f"does not end on its line: {line}")
+                i += 1
+                continue
+            if c in "[{":
+                depth += 1
+            elif c in "]}":
+                depth -= 1
+            i += 1
+        code = line[:code_end]
+        kind = "code"
+        if start_state is None and start_depth == 0:
+            m = _HEADER_RE.fullmatch(code)
+            if not code.strip():
+                kind = "comment" if comment is not None else "blank"
+            elif m:
+                name = re.sub(r"\s+", "", m.group(2))
+                if m.group(1) == "[[" and m.group(3) == "]]" and name == "job":
+                    kind = "job"
+                elif name.startswith("job."):
+                    kind = "sub"
+                else:
+                    kind = "other"
+        out.append({"kind": kind, "comment": comment})
+    if state is not None or depth != 0:
+        raise ConfigError("cannot read the comments: a string or list does "
+                          "not end")
+    return out
+
+
+def comments_to_notes(text: str) -> dict[str, list[str]]:
+    """Comment lines per job id, in order, without the '#'.
+
+    Whole comment lines and trailing comments inside a [[job]] block go to
+    that job; a run of comment lines directly above a [[job]] header (no
+    blank line between) goes to the job below; comments at the top of the
+    file and in other tables are dropped, as are empty comments."""
+    text = text.lstrip("\ufeff")
+    raw_jobs = tomllib.loads(text).get("job", [])
+    lines = _scan(text)
+    if sum(1 for ln in lines if ln["kind"] == "job") != len(raw_jobs):
+        raise ConfigError("cannot read the comments: the [[job]] headers "
+                          "do not match the jobs")
+    per_block: list[list[str]] = [[] for _ in raw_jobs]
+    owner = None  # index of the current [[job]] block, None outside jobs
+    seen = -1  # index of the last [[job]] header met
+    run: list[str] = []  # whole comment lines not yet given to a block
+
+    def flush(to):
+        if to is not None:
+            per_block[to].extend(run)
+        run.clear()
+
+    for ln in lines:
+        kind, comment = ln["kind"], ln["comment"]
+        if kind == "comment":
+            run.append(comment)
+            continue
+        if kind == "job":
+            seen += 1
+            owner = seen
+            flush(owner)  # directly above the header: the job below
+        elif kind == "other":
+            flush(owner)
+            owner = None
+        else:  # blank, code, sub-table header: the run stays where it is
+            flush(owner)
+        if comment is not None and owner is not None:
+            per_block[owner].append(comment)  # trailing comment
+    flush(owner)
+    notes: dict[str, list[str]] = {}
+    for raw_job, comments in zip(raw_jobs, per_block):
+        kept = [c.strip() for c in comments if c.strip()]
+        jid = raw_job.get("id") if isinstance(raw_job, dict) else None
+        if kept and isinstance(jid, str):
+            notes.setdefault(jid, []).extend(kept)
+    return notes
+
+
+# ---------------------------------------------------------------- convert
+
+def _read(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as e:
+        raise ConfigError(f"{path.name}: cannot read: {e.strerror}") from e
+
+
+class RestoreFailed(Exception):
+    """jobs.toml was replaced and could not be put back."""
+
+    def __init__(self, message: str, backups: list[str]):
+        super().__init__(message)
+        self.backups = backups
+
+
+def _move(src: Path, dst: Path) -> None:
+    _replace_retrying(src, dst)
+
+
+def _restore(path: Path, data: bytes) -> None:
+    """Put `data` back into `path` byte for byte (BOM, CRLF kept); the temp
+    file never stays behind."""
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.restore")
+    try:
+        tmp.write_bytes(data)
+        _replace_retrying(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _comparable(cfg: Config) -> tuple:
+    return cfg.settings, [dataclasses.replace(j, source=JOBS_FILE)
+                          for j in cfg.jobs]
+
+
+def _with_notes(jobs: list[dict], notes: dict[str, list[str]]) -> None:
+    for job in jobs:
+        lines = notes.get(job.get("id"), [])
+        if not lines:
+            continue
+        old = job.get("notes")
+        job["notes"] = "\n".join(([old] if old else []) + lines)
+
+
+def _convert(app_dir: Path, now: datetime,
+             env: Mapping[str, str] | None) -> ConversionResult:
+    path = app_dir / JOBS_FILE
+    ui_path = app_dir / UI_JOBS_FILE
+    data = _read(path)
+    text = _decode(path, data)
+    if is_page_owned(text):
+        return ConversionResult("done")
+
+    # 1-2. The originals as loaded today, and one doc from both files.
+    before = load_config(path, env=env)
+    if before.ui_error:
+        raise ConfigError(before.ui_error)
+    doc, _ = read_doc(path)
+    _with_notes(doc["jobs"], comments_to_notes(text))
+    ui_data = None
+    if ui_path.exists():
+        ui_data = _read(ui_path)
+        ui_doc, _ = read_doc(ui_path)
+        _with_notes(ui_doc["jobs"],
+                    comments_to_notes(_decode(ui_path, ui_data)))
+        doc["jobs"] += ui_doc["jobs"]
+    new_text = render(doc)
+
+    # 3-4. In the temp file next to jobs.toml: same settings and jobs as
+    # before (source aside), then the backups; only then the replace.
+    stamp = now.strftime(STAMP_FORMAT)
+    backup_dir = app_dir / "state" / "backup"
+    backups: list[str] = []
+
+    def verify(tmp: Path) -> None:
+        after = load_config(tmp, env=env)
+        if _comparable(after) != _comparable(before):
+            raise ConfigError("the converted file would load different "
+                              "settings or jobs")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        # The bytes that were converted, exactly as read.
+        name = f"jobs-before-page-{stamp}.toml"
+        (backup_dir / name).write_bytes(data)
+        backups.append(name)
+        if ui_data is not None:
+            name = f"jobs.ui-before-page-{stamp}.toml"
+            (backup_dir / name).write_bytes(ui_data)
+            backups.append(name)
+
+    _write_atomic(path, new_text, verify=verify)
+    try:
+        if ui_data is not None:
+            _move(ui_path, backup_dir / f"jobs.ui-moved-{stamp}.toml")
+    except Exception as e:
+        try:
+            _restore(path, data)
+        except Exception as e2:
+            raise RestoreFailed(
+                f"jobs.toml was converted, but {UI_JOBS_FILE} could not be "
+                f"moved ({_why(e)}) and jobs.toml could not be put back "
+                f"({_why(e2)}); {UI_JOBS_FILE} is still in place. The "
+                f"originals are in state/backup: {', '.join(backups)}",
+                list(backups)) from e2
+        raise
+    return ConversionResult("converted", backups=backups)
+
+
+def _why(e: BaseException) -> str:
+    return str(e) or type(e).__name__
+
+
+def convert_if_needed(app_dir: Path, store: StateStore, now: datetime,
+                      env: Mapping[str, str] | None = None
+                      ) -> ConversionResult:
+    """Convert jobs.toml (+ jobs.ui.toml) into one page-owned jobs.toml
+    unless it already is one. Never raises. On failure no file changes,
+    except when jobs.toml was replaced and could not be put back: then the
+    message says so and `backups` names the originals."""
+    app_dir = Path(app_dir)
+    try:
+        path = app_dir / JOBS_FILE
+        if is_page_owned(_decode(path, _read(path))):
+            return ConversionResult("done")
+        lock = store.acquire(LOCK_NAME, os.getpid(), now)
+        if lock is None:
+            return ConversionResult(
+                "busy", "another Control Center process is converting "
+                "jobs.toml")
+        try:
+            return _convert(app_dir, now, env)
+        finally:
+            try:
+                lock.release()
+            except Exception:  # noqa: BLE001 - the files are already done
+                pass  # a stale lock is taken over by the next process
+    except RestoreFailed as e:
+        return ConversionResult("failed", str(e), e.backups)
+    except Exception as e:  # noqa: BLE001 - reported, never raised
+        return ConversionResult(
+            "failed",
+            f"jobs.toml was not converted, nothing changed: {_why(e)}")
 '''
 
 FILES['control_center/periods.py'] = r'''"""Business-day and attempt-time rules (pure date logic)."""
@@ -1359,9 +2133,11 @@ class Platform(Protocol):
 
     def http_status(self, url: str, timeout: float) -> int | None: ...
 
-    def pick_file(self, initial_dir: str) -> str | None: ...
+    def pick_file(self, initial_dir: str, kind: str = "py") -> str | None: ...
 
-    def pick_files(self, initial_dir: str) -> list[str]: ...
+    def pick_files(self, initial_dir: str, kind: str = "py") -> list[str]: ...
+
+    def pick_folder(self, initial_dir: str) -> str | None: ...
 
 
 # ------------------------------------------------------------ script builders
@@ -1544,12 +2320,18 @@ def http_status_script(url: str, timeout: float) -> str:
     ]) + "\n"
 
 
-def pick_file_script(initial_dir: str, multiple: bool = False) -> str:
-    """PowerShell that shows a Python-file open dialog in front of every
-    window and prints `PICKED:` plus the Base64 of the UTF-8 path (the
-    script itself stays ASCII; a cancelled dialog prints nothing). With
-    `multiple` several files can be chosen: one line each."""
-    return "\n".join([
+PICK_FILTERS = {
+    "py": "Python files (*.py)|*.py",
+    "ps1": "PowerShell scripts (*.ps1)|*.ps1",
+    "any": "All files (*.*)|*.*",
+}
+
+
+def _owner_lines(initial_dir: str) -> list[str]:
+    """The script head shared by both dialogs: an invisible TopMost owner
+    brings the dialog in front of the browser; it stays on screen (the
+    dialog centres on its owner)."""
+    return [
         "$ErrorActionPreference = 'Stop'",
         "Add-Type -AssemblyName System.Windows.Forms",
         "Add-Type -AssemblyName System.Drawing",
@@ -1566,11 +2348,45 @@ def pick_file_script(initial_dir: str, multiple: bool = False) -> str:
         "$owner.Size = New-Object System.Drawing.Size(1, 1)",
         "$owner.Show()",
         "$owner.Activate()",
+    ]
+
+
+def pick_folder_script(initial_dir: str) -> str:
+    """PowerShell that shows a folder dialog in front of every window and
+    prints `PICKED:` plus the Base64 of the UTF-8 path; cancelled prints
+    nothing."""
+    return "\n".join(_owner_lines(initial_dir) + [
+        "try {",
+        "    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog",
+        "    $dlg.Description = 'Choose a folder'",
+        "    if ($dir -and (Test-Path -LiteralPath $dir -PathType Container))"
+        " { $dlg.SelectedPath = $dir }",
+        "    if ($dlg.ShowDialog($owner) -eq "
+        "[System.Windows.Forms.DialogResult]::OK) {",
+        "        $bytes = [System.Text.Encoding]::UTF8.GetBytes("
+        "$dlg.SelectedPath)",
+        "        Write-Output ('PICKED:' + "
+        "[System.Convert]::ToBase64String($bytes))",
+        "    }",
+        "} finally {",
+        "    $owner.Dispose()",
+        "}",
+    ]) + "\n"
+
+
+def pick_file_script(initial_dir: str, multiple: bool = False,
+                     kind: str = "py") -> str:
+    """PowerShell that shows an open-file dialog (filter by `kind`: py,
+    ps1 or any) in front of every window and prints `PICKED:` plus the
+    Base64 of the UTF-8 path (the script itself stays ASCII; a cancelled
+    dialog prints nothing). With `multiple` several files can be chosen:
+    one line each."""
+    return "\n".join(_owner_lines(initial_dir) + [
         "try {",
         "    $dlg = New-Object System.Windows.Forms.OpenFileDialog",
-        "    $dlg.Filter = 'Python files (*.py)|*.py'",
-        "    $dlg.Title = 'Choose Python scripts'" if multiple
-        else "    $dlg.Title = 'Choose a Python script'",
+        f"    $dlg.Filter = '{PICK_FILTERS[kind]}'",
+        "    $dlg.Title = 'Choose files'" if multiple
+        else "    $dlg.Title = 'Choose a file'",
         "    $dlg.Multiselect = $true" if multiple
         else "    $dlg.Multiselect = $false",
         "    if ($dir -and (Test-Path -LiteralPath $dir -PathType Container))"
@@ -1733,24 +2549,35 @@ class WindowsPlatform:
             return None
         return parse_http_status(r.stdout)
 
-    def pick_file(self, initial_dir: str) -> str | None:
+    def pick_file(self, initial_dir: str, kind: str = "py") -> str | None:
         """Show the file dialog on the user's screen; None when cancelled,
         timed out or failed."""
         try:
-            r = self._run_ps(pick_file_script(initial_dir), timeout=600)
+            r = self._run_ps(pick_file_script(initial_dir, kind=kind),
+                             timeout=600)
         except Exception:  # timeout, PowerShell missing: no choice made
             return None
         return parse_pick_output(r.stdout)
 
-    def pick_files(self, initial_dir: str) -> list[str]:
+    def pick_files(self, initial_dir: str, kind: str = "py") -> list[str]:
         """Like pick_file, but several files may be chosen; [] when
         cancelled, timed out or failed."""
         try:
-            r = self._run_ps(pick_file_script(initial_dir, multiple=True),
-                             timeout=600)
+            r = self._run_ps(
+                pick_file_script(initial_dir, multiple=True, kind=kind),
+                timeout=600)
         except Exception:
             return []
         return parse_pick_outputs(r.stdout)
+
+    def pick_folder(self, initial_dir: str) -> str | None:
+        """Show the folder dialog; None when cancelled, timed out or
+        failed."""
+        try:
+            r = self._run_ps(pick_folder_script(initial_dir), timeout=600)
+        except Exception:
+            return None
+        return parse_pick_output(r.stdout)
 
     def notify(self, title: str, body: str) -> None:
         try:
@@ -1917,14 +2744,18 @@ class PosixPlatform:
         from control_center.checks import default_http_get
         return default_http_get(url, timeout)
 
-    def pick_file(self, initial_dir: str) -> str | None:
-        paths = self.pick_files(initial_dir)
+    def pick_file(self, initial_dir: str, kind: str = "py") -> str | None:
+        paths = self.pick_files(initial_dir, kind)
         return paths[0] if paths else None
 
-    def pick_files(self, initial_dir: str) -> list[str]:
+    def pick_files(self, initial_dir: str, kind: str = "py") -> list[str]:
         """Development: the paths in CONTROL_CENTER_PICK (os.pathsep apart)."""
         picked = os.environ.get("CONTROL_CENTER_PICK") or ""
         return [p for p in picked.split(os.pathsep) if p]
+
+    def pick_folder(self, initial_dir: str) -> str | None:
+        """Development: the folder in CONTROL_CENTER_PICK_DIR."""
+        return os.environ.get("CONTROL_CENTER_PICK_DIR") or None
 
     def create_startup_shortcut(self, name: str, target: str, arguments: str,
                                 workdir: str) -> None:
@@ -2510,6 +3341,16 @@ def sync_job(cfg: Config, platform: Platform, python_exe: Path,
     for existing in platform.list_tasks(TASK_PREFIX):
         if existing.lower() == name.lower():
             platform.delete_task(existing)
+
+
+def sync_remind(cfg: Config, platform: Platform, python_exe: Path,
+                app_dir: Path) -> None:
+    """Register the reminder task (CC-remind) only, e.g. after remind_at
+    changed. Raises RuntimeError when Task Scheduler refuses."""
+    for spec in desired_tasks(cfg, python_exe, app_dir):
+        if spec.name == REMIND_TASK:
+            platform.register_task(spec)
+            return
 '''
 
 FILES['control_center/script_args.py'] = r'''"""Read the command-line options a Python script defines with argparse.
@@ -2704,16 +3545,18 @@ import threading
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from control_center import script_args, ui_jobs
+from control_center import config_doc, script_args
 from control_center.config import (
-    UI_JOBS_FILE, Config, ConfigError, Schedule, load_config, parse_schedule,
-    save_schedule,
+    Config, ConfigError, Schedule, _decode, _schedule_table, expand,
+    is_page_owned, load_config, parse_schedule, placeholder_context,
 )
+from control_center.config_doc import Doc, VersionConflict
 from control_center.periods import next_attempt
-from control_center.platform import Platform
-from control_center.scheduler import sync_job
+from control_center.platform import PICK_FILTERS, Platform
+from control_center.scheduler import sync_job, sync_remind
 from control_center.state import StateStore, machine_id
 from control_center.status import (
     UPCOMING_DAYS, duration_stats, job_statuses, schedule_text,
@@ -2732,6 +3575,10 @@ MAX_BODY = 64 * 1024
 MAX_DRAIN = 1024 * 1024
 TAIL_WINDOW = 256 * 1024
 PREVIEW_RUNS = 5  # next attempts a schedule preview lists
+NOT_CONVERTED = ("jobs.toml has not been converted yet - restart serve to "
+                 "convert it")
+STALE_VERSION = ("jobs.toml changed on disk since the page read it - reload "
+                 "and apply your change again.")
 
 
 class _Reply(Exception):
@@ -2912,6 +3759,8 @@ class _Handler(BaseHTTPRequestHandler):
         if method == "GET":
             if segs == ["api", "jobs"]:
                 return self._jobs()
+            if segs == ["api", "config"]:
+                return self._get_config()
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "runs":
                 return self._job_runs(segs[2])
@@ -2928,22 +3777,27 @@ class _Handler(BaseHTTPRequestHandler):
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
             if segs == ["api", "pick-file"]:
-                return self._pick_file(query.get("multiple") == ["1"])
+                return self._pick_file(query.get("multiple") == ["1"],
+                                       query.get("kind", ["py"])[0])
+            if segs == ["api", "pick-folder"]:
+                return self._pick_folder()
             if segs == ["api", "script-options"]:
                 return self._script_options()
-            if segs == ["api", "ui-jobs"]:
-                return self._ui_job_write(None)
             if segs == ["api", "schedule", "preview"]:
                 return self._schedule_preview()
+            if segs == ["api", "config", "jobs"]:
+                return self._add_job()
         elif method == "PUT":
-            if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
-                return self._ui_job_write(segs[2])
+            if len(segs) == 4 and segs[:3] == ["api", "config", "jobs"]:
+                return self._replace_job(segs[3])
+            if segs == ["api", "config", "settings"]:
+                return self._put_settings()
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "schedule":
                 return self._put_schedule(segs[2])
         elif method == "DELETE":
-            if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
-                return self._ui_job_delete(segs[2])
+            if len(segs) == 4 and segs[:3] == ["api", "config", "jobs"]:
+                return self._delete_job(segs[3])
         raise _error(404, "not found")
 
     def _jobs(self) -> dict:
@@ -2951,19 +3805,26 @@ class _Handler(BaseHTTPRequestHandler):
         now = srv.now()
         # last day the listing plans attempts for (JobStatus.upcoming)
         horizon = (now.date() + timedelta(days=UPCOMING_DAYS)).isoformat()
+        conv = srv.conversion
+        mode = {"test_install": bool(srv.test_install),
+                "conversion": None if conv is None else {
+                    "state": conv.state, "message": conv.message,
+                    "backups": list(conv.backups)}}
+        if conv is not None and getattr(conv, "logged", ""):
+            mode["conversion"]["logged"] = conv.logged  # read from the log
         try:
             cfg = self._config()
         except ConfigError as e:
             return {"jobs": [], "now": now.isoformat(timespec="seconds"),
                     "config_error": str(e), "ui_error": None, "holidays": [],
-                    "horizon": horizon}
+                    "horizon": horizon, **mode}
         jobs = job_statuses(cfg, srv.store, srv.platform, now)
         return {"jobs": [j.to_dict() for j in jobs],
                 "now": now.isoformat(timespec="seconds"),
                 "config_error": None, "ui_error": cfg.ui_error,
                 "holidays": sorted(d.isoformat()
                                    for d in cfg.settings.holidays),
-                "horizon": horizon}
+                "horizon": horizon, **mode}
 
     def _schedule_preview(self) -> dict:
         """What a schedule would do, without saving it: its text and the
@@ -3047,169 +3908,270 @@ class _Handler(BaseHTTPRequestHandler):
         raise _Reply(202, {"cancel_requested": True})
 
     def _put_schedule(self, job_id: str) -> dict:
-        cfg = self._require_job(job_id)
-        sched = _schedule_from_body(self._body_json())
-        page = cfg.job(job_id).source == UI_JOBS_FILE
-        if page:
-            def write(cfg: Config) -> None:
-                ui_jobs.update_schedule(cfg, job_id, sched, self._backup_dir())
-        else:
-            def write(cfg: Config) -> None:
-                save_schedule(cfg.path, job_id, sched)
-        out = self._write_and_sync(write, "jobs.ui.toml" if page
-                                   else "jobs.toml", job_id)
+        """The board's schedule dialog: a new schedule and period for one
+        job, written through the doc like every other page write."""
+        body = self._body_json()
+        version = _version_of(body)
+        period = body.get("period")
+        if not isinstance(period, str):
+            raise _error(400, "period must be text (day or month)")
+        sched = _schedule_from_body(body)
+        value = "manual" if sched.kind == "manual" else _schedule_table(sched)
+        out = self._doc_write(
+            lambda doc: config_doc.set_schedule(doc, job_id, value, period),
+            version, job_id)
         out["schedule"] = schedule_text(sched)
         return out
 
     def _backup_dir(self) -> Path:
         return self.server.app_dir / "state" / "backup"
 
-    def _write_and_sync(self, write, what: str,
-                        job_id: str | None = None) -> dict:
-        """Run write(cfg) under the schedule lock, then bring the task of
-        the job it changed in line: job_id, or the id write() returns for
-        a new job. Only that task is touched, so the answer does not wait
-        for the others; serve, remind and sync-schedules sync them all.
-        Returns {"sync_error"?}; maps failures to HTTP errors."""
+    # ---------------------------------------------------------- config API
+
+    def _jobs_path(self) -> Path:
+        return self.server.app_dir / "jobs.toml"
+
+    def _not_writable(self) -> str:
+        """Why the page may not write jobs.toml; "" when it may (the file
+        carries the page header, i.e. it was converted). A file that cannot
+        be read or decoded is named as such, not as unconverted."""
+        path = self._jobs_path()
+        try:
+            text = _decode(path, path.read_bytes())
+        except OSError as e:
+            return f"configuration error: {path.name}: cannot read: {e}"
+        except ConfigError as e:
+            return f"configuration error: {e}"
+        if is_page_owned(text):
+            return ""
+        conv = self.server.conversion
+        if conv is not None and conv.message:
+            return conv.message
+        return NOT_CONVERTED
+
+    def _get_config(self) -> dict:
+        """The whole file as written ({projects} unexpanded) plus the
+        version a write must name."""
+        try:
+            doc, version = config_doc.read_doc(self._jobs_path())
+        except ConfigError as e:
+            raise _error(409, f"configuration error: {e}")
+        reason = self._not_writable()
+        return {"doc": doc, "version": version, "writable": not reason,
+                "reason": reason}
+
+    def _add_job(self) -> dict:
+        body = self._body_json()
+        version, job = _version_of(body), _table_of(body, "job")
+        return self._doc_write(lambda doc: config_doc.add_job(doc, job),
+                               version, None)
+
+    def _replace_job(self, job_id: str) -> dict:
+        body = self._body_json()
+        version, job = _version_of(body), _table_of(body, "job")
+        return self._doc_write(
+            lambda doc: config_doc.replace_job(doc, job_id, job),
+            version, job_id)
+
+    def _delete_job(self, job_id: str) -> dict:
+        version = _version_of(self._body_json())
+        return self._doc_write(
+            lambda doc: config_doc.delete_job(doc, job_id), version, job_id)
+
+    def _put_settings(self) -> dict:
+        body = self._body_json()
+        version, settings = _version_of(body), _table_of(body, "settings")
+        return self._doc_write(
+            lambda doc: config_doc.replace_settings(doc, settings),
+            version, None)
+
+    def _doc_write(self, edit: Callable[[Doc], Doc], version: str,
+                   job_id: str | None) -> dict:
+        """Apply `edit` to jobs.toml when the page read `version` of it.
+
+        Everything from the read to the sync runs under the schedule lock,
+        so two page writes cannot interleave between the version check and
+        the replace. Afterwards the task of the changed job (job_id, or the
+        job the edit added) is synced, and CC-remind when remind_at changed;
+        in a test install no Task Scheduler call is made at all.
+        Returns {"version", "id"?, "sync_error"?}; maps failures to HTTP
+        errors."""
         srv = self.server
-        with srv.schedule_lock:  # one rewrite of the job files at a time
+        path = self._jobs_path()
+        with srv.schedule_lock:
+            reason = self._not_writable()
+            if reason:
+                raise _error(409, reason)
             try:
-                cfg = self._config()
+                doc, current = config_doc.read_doc(path)
             except ConfigError as e:
                 raise _error(409, f"configuration error: {e}")
+            if current != version:
+                raise _error(409, STALE_VERSION)
             try:
-                result = write(cfg)
-            except ui_jobs.UiFileConflict as e:
-                raise _error(409, str(e))
+                new = edit(doc)
+            except KeyError:
+                raise _error(404, f"unknown job '{job_id}'")
             except ConfigError as e:
                 raise _error(400, str(e))
-            except KeyError:
-                raise _error(404, "unknown job")
+            try:
+                new_version = config_doc.save(path, new, version,
+                                              self._backup_dir())
+            except VersionConflict:
+                raise _error(409, STALE_VERSION)
+            except ConfigError as e:
+                raise _error(400, str(e))
             except OSError as e:
-                raise _error(500, f"could not write {what}: {e}")
+                raise _error(500, f"could not write jobs.toml: {e}")
+            out: dict = {"version": new_version}
+            if job_id is None:
+                old_ids = {j.get("id") for j in doc["jobs"]}
+                added = [j.get("id") for j in new["jobs"]
+                         if j.get("id") not in old_ids]
+                if added:
+                    job_id = out["id"] = added[0]
             try:
                 cfg = self._config()
             except ConfigError as e:
-                raise _error(409, f"saved, but {what} is now invalid: {e}")
-            out = {} if result is None else {"id": result}
-            try:
-                sync_job(cfg, srv.platform, Path(sys.executable),
-                         srv.app_dir, result if job_id is None else job_id)
-            except RuntimeError as e:
-                out["sync_error"] = str(e)  # saved, but Task Scheduler failed
+                raise _error(409, f"saved, but jobs.toml is now invalid: {e}")
+            if srv.test_install:  # the live install owns the CC- tasks
+                return out
+            # The file is written: any scheduler failure is reported, never
+            # turned into an error answer.
+            python, errors = Path(sys.executable), []
+            if job_id:
+                try:
+                    sync_job(cfg, srv.platform, python, srv.app_dir, job_id)
+                except Exception as e:
+                    errors.append(str(e))
+            if doc["settings"].get("remind_at") \
+                    != new["settings"].get("remind_at"):
+                try:
+                    sync_remind(cfg, srv.platform, python, srv.app_dir)
+                except Exception as e:
+                    errors.append(str(e))
+            if errors:
+                out["sync_error"] = "; ".join(errors)
             return out
 
-    def _pick_file(self, multiple: bool = False) -> dict:
-        """Show the file dialog. With `multiple` several scripts may be
-        chosen; they come back sorted by name ("paths"), as numbered
-        scripts are usually meant to run in that order."""
+    def _optional_body(self) -> dict:
+        """The JSON body, or {} when the request has none."""
+        return self._body_json() if self._body_len else {}
+
+    def _written_for(self, paths: list[str], raw_cwd, settings) -> list[str]:
+        try:
+            return [config_doc.written_path(p, raw_cwd, settings,
+                                            os.environ) for p in paths]
+        except ConfigError as e:
+            raise _error(400, str(e))
+
+    def _picker_context(self):
+        """(Settings or None, the dialog's start folder)."""
+        try:
+            settings = self._config().settings
+        except ConfigError:
+            return None, ""
+        return settings, settings.projects
+
+    def _pick_file(self, multiple: bool = False, kind: str = "py") -> dict:
+        """Show the file dialog (kind: py, ps1 or any). With `multiple`
+        several files may be chosen; they come back sorted by name
+        ("paths"), as numbered scripts are usually meant to run in that
+        order. "written" holds each path as the config should hold it
+        (relative to the body's `cwd` when inside it)."""
+        if kind not in PICK_FILTERS:
+            raise _error(400, "kind must be py, ps1 or any")
+        body = self._optional_body()
+        raw_cwd = body.get("cwd")
+        if raw_cwd is not None and not isinstance(raw_cwd, str):
+            raise _error(400, "cwd must be text")
+        settings, start = self._picker_context()
+        if settings:  # a bad cwd answers 400 before any dialog opens
+            self._written_for(["x"], raw_cwd, settings)
         srv = self.server
         if not srv.pick_lock.acquire(blocking=False):
             raise _error(409, "a file dialog is already open")
         try:
-            try:
-                start = self._config().settings.projects
-            except ConfigError:
-                start = ""
             if multiple:
                 paths = sorted(
-                    srv.platform.pick_files(start),
+                    srv.platform.pick_files(start, kind),
                     key=lambda p: (re.split(r"[\\/]", p)[-1].lower(), p))
             else:
-                path = srv.platform.pick_file(start)
+                path = srv.platform.pick_file(start, kind)
                 paths = [path] if path else []
         finally:
             srv.pick_lock.release()
         if not paths:
             return {"cancelled": True}
-        return {"path": paths[0], "paths": paths}
+        written = (self._written_for(paths, raw_cwd, settings)
+                   if settings else list(paths))
+        return {"path": paths[0], "paths": paths, "written": written}
+
+    def _pick_folder(self) -> dict:
+        """Show the folder dialog. "written" applies the {projects} and
+        absolute rules."""
+        srv = self.server
+        if not srv.pick_lock.acquire(blocking=False):
+            raise _error(409, "a file dialog is already open")
+        try:
+            settings, start = self._picker_context()
+            path = srv.platform.pick_folder(start)
+        finally:
+            srv.pick_lock.release()
+        if not path:
+            return {"cancelled": True}
+        written = (self._written_for([path], None, settings)[0]
+                   if settings else path)
+        return {"path": path, "written": written}
 
     def _script_options(self) -> dict:
         """The argparse options of a script, read from its text (it is not
-        run). An unreadable script has none; the page then offers free
-        text only."""
-        path = self._body_json().get("path")
+        run). Placeholders in the path are expanded ({projects}\\...); a
+        relative path is resolved against the expanded `cwd`. An unreadable
+        script has none; the page then offers free text only."""
+        body = self._body_json()
+        path, raw_cwd = body.get("path"), body.get("cwd")
         if not isinstance(path, str) or not path:
             raise _error(400, "path must be text")
-        if not Path(path).is_absolute() or not path.lower().endswith(".py"):
-            raise _error(400, "path must be an absolute .py path")
+        if not path.lower().endswith(".py"):
+            raise _error(400, "path must be a .py path")
+        if "{" in path or "%" in path:
+            try:
+                ctx = placeholder_context(self._config().settings)
+                path = expand(path, ctx, os.environ, "path")
+            except ConfigError as e:
+                raise _error(400, str(e))
+        if not Path(path).is_absolute():
+            if not isinstance(raw_cwd, str) or not raw_cwd:
+                raise _error(400, "a relative path needs cwd")
+            try:
+                ctx = placeholder_context(self._config().settings)
+                cwd = expand(raw_cwd, ctx, os.environ, "cwd")
+            except ConfigError as e:
+                raise _error(400, str(e))
+            if not Path(cwd).is_absolute():
+                raise _error(400, "cwd must be an absolute path")
+            path = str(Path(cwd) / path)
         try:
             return script_args.script_options(Path(path))
         except OSError as e:
             return {"options": [], "subcommands": False,
                     "error": f"could not read the script: {e}"}
 
-    def _ui_target(self, job_id: str) -> None:
-        """409 unless job_id can be changed through jobs.ui.toml; 404 when
-        no such job exists."""
-        try:
-            cfg = self._config()
-        except ConfigError as e:
-            raise _error(409, f"configuration error: {e}")
-        if cfg.ui_error:
-            raise _error(409, f"fix jobs.ui.toml first: {cfg.ui_error}")
-        try:
-            job = cfg.job(job_id)
-        except ConfigError:
-            raise _error(404, f"unknown job '{job_id}'")
-        if job.source != UI_JOBS_FILE:
-            raise _error(409, f"job '{job_id}' is defined in jobs.toml")
 
-    def _ui_job_write(self, job_id: str | None) -> dict:
-        """POST (job_id None) adds a page job, PUT replaces one."""
-        body = self._body_json()
-        if job_id is not None:
-            self._ui_target(job_id)
-        name = body.get("name")
-        if not isinstance(name, str):
-            raise _error(400, "name must be text")
-        # One script as {path, args}, or several as {scripts: [{path, args}]}.
-        raw = body.get("scripts")
-        if raw is None:
-            raw = [{"path": body.get("path"), "args": body.get("args", "")}]
-        if not isinstance(raw, list) or not raw:
-            raise _error(400, "scripts must be a non-empty list")
-        scripts = []
-        for item in raw:
-            if not isinstance(item, dict) \
-                    or not isinstance(item.get("path"), str):
-                raise _error(400, "path must be text")
-            if not isinstance(item.get("args", ""), str):
-                raise _error(400, "args must be text")
-            scripts.append(ui_jobs.Script(item["path"], item.get("args", "")))
-        pause = body.get("pause_seconds", 0)
-        if isinstance(pause, bool) or not isinstance(pause, int):
-            raise _error(400, "pause_seconds must be a whole number")
-        first, more = scripts[0], tuple(scripts[1:])
-        sched_body = body.get("schedule")
-        if not isinstance(sched_body, dict):
-            raise _error(400, "schedule must be an object")
-        sched = _schedule_from_body(sched_body)
+def _version_of(body: dict) -> str:
+    """The version of jobs.toml a write body names; 400 when missing."""
+    version = body.get("version")
+    if not isinstance(version, str) or not version:
+        raise _error(400, "version must be text - reload the page")
+    return version
 
-        def write(cfg: Config):
-            if cfg.ui_error:
-                raise ui_jobs.UiFileConflict(
-                    f"fix jobs.ui.toml first: {cfg.ui_error}")
-            if job_id is None:
-                return ui_jobs.add_job(cfg, first.path, name, first.args,
-                                       sched, self._backup_dir(), more=more,
-                                       pause_seconds=pause)
-            ui_jobs.update_job(cfg, job_id, first.path, name, first.args,
-                               sched, self._backup_dir(), more=more,
-                               pause_seconds=pause)
-            return job_id
 
-        return self._write_and_sync(write, "jobs.ui.toml")
-
-    def _ui_job_delete(self, job_id: str) -> dict:
-        self._ui_target(job_id)
-
-        def write(cfg: Config):
-            ui_jobs.delete_job(cfg, job_id, self._backup_dir())
-
-        out = self._write_and_sync(write, "jobs.ui.toml", job_id)
-        out["deleted"] = job_id
-        return out
+def _table_of(body: dict, key: str) -> dict:
+    value = body.get(key)
+    if not isinstance(value, dict):
+        raise _error(400, f"{key} must be an object")
+    return value
 
 
 def _schedule_from_body(body: dict) -> Schedule:
@@ -3238,8 +4200,11 @@ class ControlCenterServer(ThreadingHTTPServer):
     allow_reuse_address = False  # a second serve on the port must fail
 
     def __init__(self, address, handler, app_dir: Path, platform: Platform,
-                 store: StateStore, now):
+                 store: StateStore, now, test_install: bool = False,
+                 conversion=None):
         super().__init__(address, handler)
+        self.test_install = test_install
+        self.conversion = conversion
         self.app_dir = app_dir
         self.platform = platform
         self.store = store
@@ -3249,14 +4214,15 @@ class ControlCenterServer(ThreadingHTTPServer):
 
 
 def make_server(app_dir: Path, platform: Platform, port: int | None = None,
-                now=datetime.now) -> ThreadingHTTPServer:
+                now=datetime.now, *, test_install: bool = False,
+                conversion=None) -> ThreadingHTTPServer:
     app_dir = Path(app_dir)
     store = StateStore(root=app_dir / "state",
                        machine=machine_id(platform.computer_name()),
                        pid_alive=platform.pid_alive)
     return ControlCenterServer(
         (HOST, DEFAULT_PORT if port is None else port), _Handler,
-        app_dir, platform, store, now)
+        app_dir, platform, store, now, test_install, conversion)
 '''
 
 FILES['control_center/state.py'] = r'''"""File-based state store: run records, logs, locks with heartbeat, seen
@@ -3363,18 +4329,28 @@ def _write_atomic(path: Path, text: str,
             except OSError:
                 pass
             raise
-    # On Windows the replace fails while another process (the UI, a virus
-    # scanner) has the target open; that lasts moments, so try again.
+    try:
+        _replace_retrying(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _replace_retrying(src: Path, dst: Path) -> None:
+    """os.replace(src, dst), tried again on PermissionError.
+
+    On Windows the replace fails while another process (the UI, a virus
+    scanner) has a file open; that lasts moments, so try again. The last
+    PermissionError is raised after REPLACE_ATTEMPTS tries."""
     for attempt in range(1, REPLACE_ATTEMPTS + 1):
         try:
-            os.replace(tmp, path)
+            os.replace(src, dst)
             return
         except PermissionError:
             if attempt == REPLACE_ATTEMPTS:
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
                 raise
             time.sleep(REPLACE_RETRY_DELAY)
 
@@ -4121,6 +5097,11 @@ button { font-family: var(--font-sans); }
 .live { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--grey-4); font-size: 0.8rem; }
 .live.off { color: var(--black); }
 .live.off .sq { background: var(--primary); }
+.test-mark { font-weight: 600; color: var(--black); border-left: 3px solid var(--bronze-1); padding-left: 0.45rem; }
+#conversion-note .ds-btn { margin-left: var(--sp-3); }
+.ed-period { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-3); font-size: 0.8rem; color: var(--grey-6); }
+.ed-period label { flex-direction: row; align-items: center; font-size: inherit; color: inherit; }
+#set-holidays { width: 100%; min-height: 7rem; }
 .queue { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; background: var(--surface); padding: 0.25rem 0.6rem; }
 
 /* notices above the content */
@@ -4195,7 +5176,6 @@ button { font-family: var(--font-sans); }
 .cell { padding: 0.7rem 0; min-width: 0; }
 .job-line { display: flex; align-items: center; gap: var(--sp-2); }
 .job-name { color: var(--black); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ds-badge.neutral.origin { font-weight: 400; flex: none; }
 .status-line { display: flex; align-items: baseline; gap: 0.45rem; margin-top: 0.15rem; font-size: 0.8rem; }
 .status-line .sq, .status-line .ds-spinner { align-self: center; }
 .status-label { color: var(--black); white-space: nowrap; }
@@ -4274,9 +5254,6 @@ button { font-family: var(--font-sans); }
 .detail-head .tools { flex: none; }
 .detail-title { font-size: 1.6rem; font-weight: 300; color: var(--black); line-height: 1.15; letter-spacing: -0.01em; }
 .detail-sub { margin-top: 0.3rem; color: var(--grey-4); }
-.detail-sub ol { list-style: none; margin-top: 0.35rem; }
-.detail-sub li { display: flex; gap: 0.5rem; align-items: baseline; }
-.detail-sub li .n { color: var(--grey-4); font-size: 0.75rem; min-width: 0.9rem; font-variant-numeric: tabular-nums; }
 .detail-sub code { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.8rem; color: var(--grey-6); overflow-wrap: anywhere; }
 .tools { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
 .facts {
@@ -4290,6 +5267,7 @@ button { font-family: var(--font-sans); }
 .note b { font-weight: 600; color: var(--black); }
 .note.blocked { border-left: 3px solid var(--bronze-1); }
 .note.failed { border-left: 3px solid var(--primary); }
+.note.follow { white-space: pre-line; }
 .part { margin-top: var(--sp-6); }
 .part-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); align-items: center; margin-bottom: var(--sp-3); }
 .run-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); align-items: center; margin-bottom: var(--sp-3); }
@@ -4395,7 +5373,7 @@ dialog[open] { animation: cc-rise 0.14s ease-out; }
 .form .dlg-body { overflow-y: auto; }
 .form .dlg-foot { padding-top: var(--sp-4); border-top: 1px solid var(--grey-1); }
 .scripts + .row-f { margin-top: 0.35rem; }
-#job-dialog { width: min(52rem, calc(100vw - 2rem)); }
+#job-dialog { width: min(56rem, calc(100vw - 2rem)); }
 .hint { font-size: 0.75rem; color: var(--grey-4); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
@@ -4417,9 +5395,6 @@ dialog[open] { animation: cc-rise 0.14s ease-out; }
   background: var(--grey-6); color: var(--white); font-size: 0.75rem; font-variant-numeric: tabular-nums;
 }
 .scripts.single .num { display: none; }
-.script-id { flex: 1; min-width: 0; }
-.script-file { color: var(--black); font-weight: 600; font-size: 0.875rem; overflow-wrap: anywhere; }
-.script-path { font-size: 0.75rem; color: var(--grey-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .script-args { border-top: 1px solid var(--surface); padding: 0.5rem 0.75rem 0.65rem 2.4rem; }
 .scripts.single .script-args { padding-left: 0.75rem; }
 .args-toggle {
@@ -4443,9 +5418,65 @@ dialog[open] { animation: cc-rise 0.14s ease-out; }
 .opts input[type="checkbox"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--grey-6); }
 .opts .wide { grid-column: 2 / 4; }
 .form .args-plain input { width: 100%; }
-.pause { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; color: var(--grey-6); }
-.form .pause label { font-size: inherit; color: inherit; }
-.form .pause input.n { width: 4rem; }
+
+/* the job editor: the fields stacked, the rarely used ones folded */
+.fields { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: var(--sp-4); }
+.ed-grid { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); gap: var(--sp-3) var(--sp-4); align-items: center; }
+.form .ed-grid > label, .ed-grid > span { font-size: 0.8rem; color: var(--grey-6); }
+.ed-grid > div > .hint { display: block; margin-top: 0.25rem; }
+.ed-line { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); align-items: center; min-width: 0; }
+.form .ed-line .hint { flex: 1 1 12rem; }
+.form .ed-wide { flex: 1 1 16rem; min-width: 0; width: 100%; }
+.form input.mono, .mono, .hint code, .ed-id code {
+  font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.8rem;
+}
+.hint code { color: var(--grey-6); }
+.ed-id { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.75rem; color: var(--grey-4); }
+.form .ed-id label { font-size: inherit; color: inherit; }
+.form .ed-id input { width: 10rem; }
+.ed-id code { color: var(--black); background: var(--surface); padding: 0.15rem 0.4rem; }
+.ed-sched { color: var(--black); }
+.form label.ed-inline { flex-direction: row; align-items: center; margin-left: var(--sp-3); font-size: 0.8rem; color: var(--grey-6); }
+.ed-picker { border-left: 3px solid var(--grey-1); padding-left: var(--sp-4); }
+.ed-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); align-items: baseline; }
+.ed-title { font-size: 0.8rem; color: var(--grey-6); }
+.ed-fold { border-top: 1px solid var(--grey-1); padding-top: var(--sp-3); }
+.ed-fold > summary { cursor: pointer; font-size: 0.8rem; color: var(--grey-6); }
+.ed-fold[open] > summary { margin-bottom: var(--sp-3); }
+.ed-checks { list-style: none; display: flex; flex-direction: column; gap: 0.5rem; margin-bottom: var(--sp-3); }
+.ed-checks:empty { display: none; }
+.ed-check-line, .ed-var { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
+.form .ed-check-line input { flex: 1 1 14rem; min-width: 0; }
+.ed-np { margin: 0.35rem 0 0 0.2rem; font-size: 0.75rem; }
+.ed-np summary { cursor: pointer; color: var(--grey-5); }
+.form .ed-np input { width: 100%; margin: 0.35rem 0 0.25rem; }
+.ed-vars { display: flex; flex-direction: column; gap: 0.4rem; }
+.ed-vars:not(:empty) { margin-bottom: var(--sp-2); }
+.form .ed-var input:first-child { flex: 0 1 11rem; min-width: 0; }
+.form .ed-var input + span + input { flex: 1 1 12rem; min-width: 0; }
+.form textarea {
+  width: 100%; resize: vertical; font-family: var(--font-sans); font-size: 0.875rem; color: var(--black);
+  background: var(--white); border: 1px solid var(--grey-3); border-radius: var(--radius); padding: 0.4rem 0.55rem;
+}
+.form textarea:focus { border-color: var(--black); outline: 1px solid var(--black); outline-offset: 0; }
+.form .script-head input { padding: 0.3rem 0.45rem; font-size: 0.8rem; }
+.form .script-head .step-name { flex: 0 1 12rem; min-width: 6rem; color: var(--black); font-weight: 600; }
+.form .script-head .step-cmd { flex: 1 1 14rem; min-width: 0; }
+.step-more-btn { font-weight: 600; letter-spacing: 0.06em; }
+.step-more-btn[aria-expanded="true"] { background: var(--surface); color: var(--black); }
+.step-renamed { padding: 0 0.75rem 0.4rem 4.2rem; }
+.scripts.single .step-renamed { padding-left: 0.75rem; }
+.step-more { border-top: 1px solid var(--surface); padding: 0.6rem 0.75rem 0.7rem 4.2rem; display: flex; flex-direction: column; gap: 0.6rem; }
+.scripts.single .step-more { padding-left: 0.75rem; }
+.step-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: var(--sp-3); }
+.form .step-fields input { width: 100%; }
+.step-more .script-args { padding: 0; border: 0; }
+.ed-reload { margin-top: var(--sp-2); }
+fieldset:disabled .grip { cursor: default; }
+@media (max-width: 640px) {
+  .ed-grid { grid-template-columns: minmax(0, 1fr); }
+  .step-renamed, .step-more { padding-left: 0.75rem; }
+}
 @media (max-width: 640px) {
   .opts { grid-template-columns: minmax(0, 1fr); }
   .opts .wide { grid-column: auto; }
@@ -4492,9 +5523,10 @@ kbd {
       <button type="button" id="queue-clear" class="link-btn">Clear</button>
     </span>
     <span id="live" class="live" title="The page refreshes by itself">
-      <span class="sq" aria-hidden="true"></span><span id="updated">updated --:--</span>
+      <span id="test-mark" class="test-mark" title="This page runs a test copy of the Control Center" hidden>Test install</span><span id="live-sq" class="sq" aria-hidden="true"></span><span id="updated">updated --:--</span>
     </span>
     <button type="button" id="refresh-now" class="icon-btn" title="Refresh now" aria-label="Refresh now"></button>
+    <button type="button" id="settings-open" class="ds-btn" title="Settings of the Control Center">Settings</button>
     <button type="button" id="help-open" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
   </div>
 </header>
@@ -4502,6 +5534,7 @@ kbd {
 <main>
   <div id="offline" class="notice" role="status" hidden></div>
   <div id="banner" class="notice" hidden></div>
+  <div id="conversion-note" class="note" role="status" hidden></div>
 
   <section class="summary" aria-live="polite">
     <div>
@@ -4511,6 +5544,7 @@ kbd {
     <div class="summary-actions">
       <button type="button" id="run-waiting" class="ds-btn btn-solid" hidden></button>
       <button type="button" id="add-job" class="ds-btn"><span class="lbl">Add Python job</span></button>
+      <button type="button" id="add-any-job" class="ds-btn"><span class="lbl">Add job</span></button>
     </div>
   </section>
 
@@ -4559,8 +5593,8 @@ kbd {
         <div class="tools">
           <button type="button" id="d-run" class="ds-btn btn-solid"><span class="lbl">Run</span></button>
           <button type="button" id="d-edit" class="ds-btn">Edit schedule</button>
-          <button type="button" id="d-edit-job" class="ds-btn" hidden>Edit job</button>
-          <button type="button" id="d-delete-job" class="ds-btn" hidden>Delete job</button>
+          <button type="button" id="d-edit-job" class="ds-btn">Edit job</button>
+          <button type="button" id="d-delete-job" class="ds-btn">Delete job</button>
           <button type="button" id="d-close" class="icon-btn" title="Close (Esc)" aria-label="Close"></button>
         </div>
       </div>
@@ -4660,6 +5694,14 @@ kbd {
           <div id="s-preview" class="preview" aria-live="polite"></div>
         </div>
       </div>
+      <div class="ed-period">
+        <label for="s-period">Period</label>
+        <select id="s-period">
+          <option value="day">day</option>
+          <option value="month">month</option>
+        </select>
+        <span id="s-period-note" class="hint" hidden></span>
+      </div>
       <div id="s-result" class="result" hidden></div>
     </div>
     <div class="dlg-foot">
@@ -4672,28 +5714,100 @@ kbd {
 <dialog id="job-dialog" aria-labelledby="j-title">
   <form id="jobform" class="form" method="dialog">
     <div class="dlg-head">
-      <h2 id="j-title" class="ds-h2">Add Python job</h2>
+      <h2 id="j-title" class="ds-h2">Add job</h2>
       <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
     </div>
     <div class="dlg-body">
-      <label>Name
-        <input id="j-name" type="text" autocomplete="off">
-      </label>
-      <div class="group">
-        <span id="j-scripts-label">Script</span>
-        <ol id="j-scripts" class="scripts" aria-labelledby="j-scripts-label"></ol>
-        <div class="row-f">
-          <button type="button" id="j-pick" class="ds-btn"><span class="lbl">Add scripts</span></button>
-          <span id="j-pause-wrap" class="pause" hidden>
-            <label for="j-pause">Wait between scripts</label>
-            <input id="j-pause" class="n" type="text" inputmode="numeric" autocomplete="off">
-            <span>seconds</span>
-          </span>
+      <div id="j-readonly" class="note blocked" hidden></div>
+      <fieldset id="j-fields" class="fields">
+        <div class="ed-grid">
+          <label for="j-name">Name</label>
+          <div class="ed-line">
+            <input id="j-name" class="ed-wide" type="text" autocomplete="off">
+            <span id="j-id-wrap" class="ed-id">
+              <label for="j-id">id</label>
+              <input id="j-id" type="text" autocomplete="off" spellcheck="false">
+              <code id="j-id-text"></code>
+            </span>
+          </div>
+          <label for="j-cwd">Folder</label>
+          <div>
+            <div class="ed-line">
+              <input id="j-cwd" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
+              <button type="button" id="j-cwd-pick" class="ds-btn"><span class="lbl">Pick folder</span></button>
+            </div>
+            <span class="hint">Paths may use the placeholders <code>{projects} {onedrive} {conda_python} %NAME%</code></span>
+          </div>
+          <span>Schedule</span>
+          <div class="ed-line">
+            <span id="j-sched-text" class="ed-sched"></span>
+            <button type="button" id="j-sched-change" class="ds-btn">Change</button>
+            <label for="j-period" class="ed-inline">Period</label>
+            <select id="j-period">
+              <option value="day">day</option>
+              <option value="month">month</option>
+            </select>
+          </div>
         </div>
-        <span id="j-scripts-hint" class="hint"></span>
-        <span id="j-live" class="sr-only" aria-live="polite"></span>
-      </div>
-      <div id="j-picker-slot"></div>
+        <div id="j-picker-slot" class="ed-picker" hidden></div>
+        <span id="j-period-note" class="hint" hidden></span>
+
+        <div class="group">
+          <div class="ed-head"><span id="j-steps-label" class="ed-title">Steps</span><span id="j-steps-hint" class="hint"></span></div>
+          <ol id="j-steps" class="scripts" aria-labelledby="j-steps-label"></ol>
+          <div class="row-f">
+            <button type="button" id="j-add-py" class="ds-btn"><span class="lbl">Python script</span></button>
+            <button type="button" id="j-add-ps1" class="ds-btn"><span class="lbl">PowerShell script</span></button>
+            <button type="button" id="j-add-cmd" class="ds-btn"><span class="lbl">Command</span></button>
+          </div>
+          <span id="j-live" class="sr-only" aria-live="polite"></span>
+        </div>
+
+        <details id="j-pre-box" class="ed-fold">
+          <summary id="j-pre-sum">Checks before a run</summary>
+          <ul id="j-pre" class="ed-checks"></ul>
+          <button type="button" id="j-pre-add" class="ds-btn"><span class="lbl">Check</span></button>
+        </details>
+        <details id="j-post-box" class="ed-fold">
+          <summary id="j-post-sum">Checks after a run</summary>
+          <ul id="j-post" class="ed-checks"></ul>
+          <button type="button" id="j-post-add" class="ds-btn"><span class="lbl">Check</span></button>
+        </details>
+        <details id="j-more" class="ed-fold">
+          <summary>More: group, follow-up, remind from day, wait between steps, variables</summary>
+          <div class="ed-grid">
+            <label for="j-group">Group</label>
+            <div>
+              <input id="j-group" type="text" autocomplete="off">
+              <span class="hint">Jobs of one group never run at the same time.</span>
+            </div>
+            <label for="j-follow">Follow-up</label>
+            <div>
+              <textarea id="j-follow" rows="2"></textarea>
+              <span class="hint">Shown after a successful run: what is left to do by hand.</span>
+            </div>
+            <label for="j-remind">Remind from day</label>
+            <div class="ed-line">
+              <input id="j-remind" class="n" type="text" inputmode="numeric" autocomplete="off">
+              <span class="hint">of the month (1 to 31): from then on, a monthly job that has not run yet counts as overdue</span>
+            </div>
+            <label for="j-pause">Wait between steps</label>
+            <div class="ed-line">
+              <input id="j-pause" class="n" type="text" inputmode="numeric" autocomplete="off">
+              <span class="hint">seconds, so a network drive can show the files the next step reads</span>
+            </div>
+            <span>Variables</span>
+            <div>
+              <div id="j-vars" class="ed-vars"></div>
+              <button type="button" id="j-var-add" class="ds-btn"><span class="lbl">Variable</span></button>
+            </div>
+          </div>
+        </details>
+        <details id="j-notes-box" class="ed-fold">
+          <summary>Notes</summary>
+          <textarea id="j-notes" rows="5" aria-label="Notes"></textarea>
+        </details>
+      </fieldset>
       <div id="j-result" class="result" hidden></div>
     </div>
     <div class="dlg-foot">
@@ -4710,6 +5824,45 @@ kbd {
     <button type="button" id="c-ok" class="ds-btn"></button>
     <button type="button" id="c-cancel" class="ds-btn">Cancel</button>
   </div>
+</dialog>
+
+<dialog id="settings-dialog" aria-labelledby="set-title">
+  <form id="settingsform" class="form" method="dialog">
+    <div class="dlg-head">
+      <h2 id="set-title" class="ds-h2">Settings</h2>
+      <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
+    </div>
+    <div class="dlg-body">
+      <div id="set-readonly" class="note blocked" hidden></div>
+      <fieldset id="set-fields" class="fields">
+        <div class="ed-grid">
+          <label for="set-projects">Projects folder</label>
+          <input id="set-projects" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
+          <label for="set-conda-root">Conda root</label>
+          <input id="set-conda-root" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
+          <label for="set-conda-env">Conda environment</label>
+          <input id="set-conda-env" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
+          <label for="set-remind-at">Reminder time</label>
+          <input id="set-remind-at" type="time" autocomplete="off">
+          <label for="set-port">Port</label>
+          <div>
+            <input id="set-port" type="text" inputmode="numeric" autocomplete="off">
+            <span class="hint">Port changes take effect after restarting serve</span>
+          </div>
+          <label for="set-holidays">Holidays</label>
+          <div>
+            <textarea id="set-holidays" class="mono" spellcheck="false" aria-describedby="set-holidays-hint"></textarea>
+            <span id="set-holidays-hint" class="hint">One date per line, as YYYY-MM-DD</span>
+          </div>
+        </div>
+      </fieldset>
+      <div id="set-result" class="result" hidden></div>
+    </div>
+    <div class="dlg-foot">
+      <button type="submit" id="set-save" class="ds-btn ds-btn-primary"><span class="lbl">Save settings</span></button>
+      <button type="button" class="ds-btn dlg-close">Cancel</button>
+    </div>
+  </form>
 </dialog>
 
 <dialog id="help-dialog" class="narrow" aria-labelledby="h-title">
@@ -4781,6 +5934,8 @@ kbd {
   };
 
   var state = {
+    testInstall: false,   // the server runs as a test copy
+    conversion: null,     // {state, message, backups} of the last jobs.toml conversion
     jobs: [],
     now: null,            // server time of the last listing (Date)
     holidays: {},         // "YYYY-MM-DD" -> true
@@ -4798,7 +5953,8 @@ kbd {
     durations: null,      // typical durations from the job's permanent run history
     fastUntil: 0,
     pollFailed: false,    // a poll step failed during the current refresh
-    editing: null,        // job_id the job form edits, or null = adding a job
+    editing: null,        // job_id the job editor edits, or null = adding a job
+    config: null,         // { doc, version, writable, reason } as /api/config answered last
     view: { mode: "week", offset: 0 },
     filter: { bucket: "all", text: "" },
     activityRows: ACTIVITY_ROWS,
@@ -4980,8 +6136,6 @@ kbd {
 
   function enc(s) { return encodeURIComponent(s); }
 
-  function isPageJob(job) { return job.source === "jobs.ui.toml"; }
-
   function remember(key, value) {
     try { window.localStorage.setItem("cc." + key, JSON.stringify(value)); } catch (e) { /* private mode */ }
   }
@@ -5161,7 +6315,7 @@ kbd {
 
   // ------------------------------------------------------------ summary
 
-  var addBlocked = false;  // jobs.toml/jobs.ui.toml unusable: no new page jobs
+  var addBlocked = false;  // jobs.toml unusable: no new jobs
 
   function jobLink(job) {
     return el("button", { type: "button", className: "link-btn", text: job.name,
@@ -5198,8 +6352,47 @@ kbd {
     });
     banner.hidden = !(data.config_error || data.ui_error);
     addBlocked = !!(data.config_error || data.ui_error);
-    $("add-job").disabled = addBlocked || picking;
-    $("add-job").title = addBlocked ? "Fix the error shown above first." : "";
+    syncPickButtons();
+    state.testInstall = !!data.test_install;
+    state.conversion = data.conversion || null;
+    $("test-mark").hidden = !state.testInstall;
+    $("live-sq").hidden = state.testInstall;
+    renderConversion();
+    $("add-job").title = $("add-any-job").title = addBlocked ? "Fix the error shown above first." : "";
+  }
+
+  // What the move of jobs.toml to the page-owned format did: a note that
+  // can be dismissed (and stays away for these backups) or, when it failed,
+  // a note that stays while the problem does. A conversion an earlier
+  // scheduled run made reaches the page from state/conversion.log
+  // (conv.logged): a failure from there can be dismissed as well, as the
+  // file it was about has been converted since.
+  function renderConversion() {
+    var box = $("conversion-note"), conv = state.conversion;
+    var names = conv && conv.backups ? conv.backups.map(function (b) { return fileName(String(b)); }) : [];
+    var key = conv && conv.state === "failed" ? "failed|" + (conv.logged || "") : names.join("|");
+    var dismissable = !!conv && (conv.state === "converted" || (conv.state === "failed" && !!conv.logged));
+    var show = !!conv && (conv.state === "failed" || conv.state === "converted") &&
+      !(dismissable && recall("convDismissed", "") === key);
+    box.hidden = !show;
+    if (!show) { box.paintedSig = null; clear(box); return; }
+    paint(box, JSON.stringify([conv.state, conv.message, key]), function () {
+      if (conv.state === "failed") {
+        box.className = "note failed";
+        box.appendChild(el("b", { text: "jobs.toml could not be converted. " }));
+        box.appendChild(document.createTextNode(conv.message || "The old files are unchanged."));
+      } else {
+        box.className = "note blocked";
+        box.appendChild(el("b", { text: "jobs.toml is now written by this page. " }));
+        box.appendChild(document.createTextNode("The files it replaced are kept as backups" +
+          (names.length ? ": " + names.join(", ") : "") + "."));
+      }
+      if (!dismissable) { return; }
+      box.appendChild(el("button", { type: "button", className: "ds-btn", text: "Dismiss", onclick: function () {
+        remember("convDismissed", key);
+        renderConversion();
+      } }));
+    });
   }
 
   function renderSummary() {
@@ -5230,7 +6423,7 @@ kbd {
     var sig = JSON.stringify([state.configError, attention.map(function (j) { return [j.job_id, j.name, attentionPhrase(j)]; }),
       running.map(function (j) { return [j.job_id, j.name]; }),
       next ? [next.job.job_id, next.job.name, stamp(next.at), rel(next.at)] : null,
-      jobs.length]);
+      jobs.length, state.testInstall]);
     paint($("headline-sub"), sig, function (p) {
       if (state.configError) { p.textContent = "No jobs are shown or run until jobs.toml is fixed."; return; }
       if (attention.length) {
@@ -5249,9 +6442,10 @@ kbd {
       if (next) {
         p.appendChild(document.createTextNode("Next up is "));
         p.appendChild(jobLink(next.job));
-        p.appendChild(document.createTextNode(", " + stamp(next.at) + " (" + rel(next.at) + ")."));
+        p.appendChild(document.createTextNode(state.testInstall ? " - " + NOT_SCHEDULED + "."
+          : ", " + stamp(next.at) + " (" + rel(next.at) + ")."));
       } else if (!jobs.length) {
-        p.textContent = "Use Add Python job, or define jobs in jobs.toml.";
+        p.textContent = "Use Add Python job, or Add job for any other command.";
       } else if (!running.length) {
         p.textContent = "Nothing is scheduled.";
       }
@@ -5481,7 +6675,7 @@ kbd {
     var queued = isQueued(job.job_id);
     return el("button", { type: "button", className: "ds-btn", title: queued ? "Waiting in the queue" : runBlockReason(job),
       disabled: !canRun(job) || queued,
-      onclick: function (ev) { ev.stopPropagation(); startRun(job.job_id); } }, [icon("play"), queued ? "Queued" : "Run"]);
+      onclick: function (ev) { ev.stopPropagation(); runJob(job.job_id); } }, [icon("play"), queued ? "Queued" : "Run"]);
   }
 
   function buildRow(job, range) {
@@ -5495,9 +6689,7 @@ kbd {
       } }, [
       el("div", { className: "cell job-cell" }, [
         el("div", { className: "job-line" }, [
-          el("span", { className: "job-name", text: job.name }),
-          isPageJob(job) ? el("span", { className: "ds-badge neutral origin",
-            text: (job.scripts || []).length > 1 ? job.scripts.length + " scripts, added in page" : "added in page" }) : null]),
+          el("span", { className: "job-name", text: job.name })]),
         el("div", { className: "status-line" }, [
           job.running ? spinner() : el("span", { className: "sq " + b, "aria-hidden": "true" }),
           el("span", { className: "status-label", text: statusLabel(job) }),
@@ -5507,8 +6699,8 @@ kbd {
         lastCheckLine(job)]),
       laneCell(job, range),
       el("div", { className: "cell next-cell" }, [
-        el("div", { className: "when", text: next ? stamp(next) : (job.schedule === "manual" ? "When you run it" : DASH),
-          title: next ? rel(next) : null }),
+        el("div", { className: "when", text: nextRunText(job, next),
+          title: next && !state.testInstall ? rel(next) : null }),
         el("div", { className: "sched-text", text: job.schedule === "manual" ? "no schedule" : job.schedule })]),
       el("div", { className: "cell act-cell" }, [runButton(job)])
     ]);
@@ -5519,7 +6711,7 @@ kbd {
 
   function renderRows(range) {
     var body = $("job-rows"), shown = visibleJobs(), keep = {}, prev = null;
-    var frame = JSON.stringify([state.view, range.start, dayNumber(nowRef())]);
+    var frame = JSON.stringify([state.view, range.start, dayNumber(nowRef()), state.testInstall]);
     shown.forEach(function (job) {
       var sig = JSON.stringify([job, frame, state.selected === job.job_id, isQueued(job.job_id),
         job.running ? clock(nowRef()) + nowRef().getSeconds() : Math.floor(nowRef().getTime() / 60000)]);
@@ -5561,7 +6753,7 @@ kbd {
             onclick: function () { state.filter = { bucket: "all", text: "" }; $("find").value = ""; renderBoard(); } }));
         } else {
           empty.appendChild(el("b", { text: "No jobs yet" }));
-          empty.appendChild(document.createTextNode("Use Add Python job for a script, or define jobs in jobs.toml."));
+          empty.appendChild(document.createTextNode("Use Add Python job for a script, or Add job for any other command."));
         }
       });
     }
@@ -5790,27 +6982,13 @@ kbd {
 
   function renderDetailHead(job) {
     $("d-title").textContent = job.name;
-    var scripts = job.scripts || [];
-    paint($("d-sub"), JSON.stringify([job.job_id, job.schedule, job.source, scripts, job.pause_seconds]), function (p) {
+    paint($("d-sub"), JSON.stringify([job.job_id, job.schedule]), function (p) {
       p.appendChild(document.createTextNode(job.schedule === "manual" ? "Runs when you start it. "
         : "Runs " + job.schedule + ". "));
-      p.appendChild(document.createTextNode(isPageJob(job) ? "Added in the page as " : "Defined in jobs.toml as "));
+      p.appendChild(document.createTextNode("Job id "));
       p.appendChild(el("code", { text: job.job_id }));
       p.appendChild(document.createTextNode("."));
-      if (scripts.length === 1) {
-        p.appendChild(el("br"));
-        p.appendChild(el("code", { text: scripts[0].path + (scripts[0].args ? " " + scripts[0].args : "") }));
-      } else if (scripts.length > 1) {
-        p.appendChild(document.createTextNode(" " + scripts.length + " scripts, each starting only when the one before succeeded" +
-          (job.pause_seconds ? ", after a wait of " + job.pause_seconds + "s" : "") + ":"));
-        p.appendChild(el("ol", {}, scripts.map(function (s, i) {
-          return el("li", { title: s.path }, [el("span", { className: "n", text: String(i + 1) }),
-            el("code", { text: fileName(s.path) + (s.args ? " " + s.args : "") })]);
-        })));
-      }
     });
-    $("d-edit-job").hidden = !(isPageJob(job) && (job.scripts || []).length);
-    $("d-delete-job").hidden = !isPageJob(job);
     var queued = isQueued(job.job_id);
     $("d-run").disabled = !canRun(job) || queued;
     $("d-run").title = queued ? "Waiting in the queue" : (runBlockReason(job) || "Run now (R)");
@@ -5823,12 +7001,11 @@ kbd {
     var logged = state.durations && state.durations.runs ? state.durations : null;
     var lastGood = good.length ? parseTime(good[0].started) : null;
     var sig = JSON.stringify([statusLabel(job), b, job.next_attempt, next ? rel(next) : "", real.length, good.length,
-      usual, logged, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule]);
+      usual, logged, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule, state.testInstall]);
     paint($("d-facts"), sig, function (dl) {
       dl.appendChild(fact("Status", [job.running ? spinner() : el("span", { className: "sq " + b, "aria-hidden": "true" }),
         statusLabel(job)]));
-      dl.appendChild(fact("Next run", next ? stamp(next) : (job.schedule === "manual" ? "When you run it" : DASH),
-        next ? rel(next) : null));
+      dl.appendChild(fact("Next run", nextRunText(job, next), next && !state.testInstall ? rel(next) : null));
       dl.appendChild(fact("Last success", lastGood ? stamp(lastGood) : "None on record", lastGood ? rel(lastGood) : null));
       dl.appendChild(fact("Typical duration", usual === null ? DASH : duration(usual),
         usual === null ? null : (logged
@@ -5874,11 +7051,10 @@ kbd {
 
   // The steps jobs.toml holds now, which the next run uses. A run keeps the
   // step list it started with, so a step added since shows up here first.
-  // Page jobs list their scripts under the title already.
   function renderPlan(job) {
     var steps = job.steps || [];
     var box = $("plan");
-    box.hidden = !steps.length || isPageJob(job);
+    box.hidden = !steps.length;
     if (box.hidden) { return; }
     var usual = {};
     ((state.durations && state.durations.steps) || []).forEach(function (st) { usual[st.name] = st.avg; });
@@ -5971,7 +7147,7 @@ kbd {
         : (run.outcome === "skipped" ? " blocked" : "")), text: reason }));
     }
     if (run.outcome === "succeeded" && job.follow_up && run.run_id === latestRunId(job)) {
-      view.appendChild(el("div", { className: "note" }, [el("b", { text: "Next: " }), job.follow_up]));
+      view.appendChild(el("div", { className: "note follow" }, [el("b", { text: "Next: " }), job.follow_up]));
     }
 
     if ((run.steps || []).length) {
@@ -6092,6 +7268,20 @@ kbd {
 
   // ------------------------------------------------------------ actions
 
+  var TEST_RUN_TEXT = "This runs the real commands against the real project folders. " +
+    "Make sure the live install is not running this job.";
+
+  // Run from a click or a key: a test install asks first, as its commands are real.
+  async function runJob(jobId) {
+    if (state.testInstall) {
+      var job = jobById(jobId);
+      var yes = await ask({ title: "Run " + (job ? job.name : jobId) + " in the test install?",
+        text: TEST_RUN_TEXT, confirm: "Run" });
+      if (!yes) { return; }
+    }
+    return startRun(jobId);
+  }
+
   async function startRun(jobId, quiet) {
     var job = jobById(jobId), name = job ? job.name : jobId;
     var res;
@@ -6127,11 +7317,12 @@ kbd {
   async function runWaiting() {
     var jobs = waitingJobs();
     if (!jobs.length) { return; }
-    var yes = jobs.length === 1 || await ask({
-      title: "Run " + jobs.length + " waiting jobs?",
-      text: jobs.map(function (j) { return j.name; }).join("\n") +
-        "\n\nThey start one after another, in this order. Keep this page open until the last one has started.",
-      confirm: "Run them" });
+    var yes = (jobs.length === 1 && !state.testInstall) || await ask({
+      title: jobs.length === 1 ? "Run " + jobs[0].name + "?" : "Run " + jobs.length + " waiting jobs?",
+      text: (state.testInstall ? TEST_RUN_TEXT + "\n\n" : "") + jobs.map(function (j) { return j.name; }).join("\n") +
+        (jobs.length === 1 ? "" :
+          "\n\nThey start one after another, in this order. Keep this page open until the last one has started."),
+      confirm: jobs.length === 1 ? "Run" : "Run them" });
     if (!yes) { return; }
     jobs.forEach(function (j) { state.queue.push(j.job_id); });
     pumpQueue();
@@ -6295,6 +7486,16 @@ kbd {
 
   function savedKind(data) { return data.sync_error ? "error" : "ok"; }
 
+  // A test install registers no tasks: a saved schedule says so.
+  var NOT_SCHEDULED = "test install: not scheduled";
+  function scheduledText(text) { return state.testInstall ? text.replace(/\.$/, "") + " - " + NOT_SCHEDULED + "." : text; }
+
+  // The next run of a job as the board and the details show it.
+  function nextRunText(job, next) {
+    if (next) { return state.testInstall ? NOT_SCHEDULED : stamp(next); }
+    return job.schedule === "manual" ? "When you run it" : DASH;
+  }
+
   // ------------------------------------------------------------ schedule editor
 
   var schedJob = null;  // job_id the schedule dialog was opened for
@@ -6304,74 +7505,239 @@ kbd {
     if ($(dialogId).open) { showResult(resultId, message); } else { toast(message, "error"); }
   }
 
-  function openScheduleEditor() {
+  var schedState = null;  // {version, writable, monthly} of the open schedule dialog
+
+  // Opens with the version and the period jobs.toml has now, so the save can
+  // tell a change made meanwhile.
+  async function openScheduleEditor() {
     var job = jobById(state.selected);
     if (!job) { return; }
+    await openScheduleFor(job);
+  }
+
+  async function openScheduleFor(job) {
+    var res;
+    try { res = await api("GET", "/api/config"); }
+    catch (e) { toast("The schedule cannot open: the server does not answer (" + e.message + ").", "error"); return; }
+    if (!res.ok || !res.data) { toast("The schedule cannot open: " + errorText(res), "error"); return; }
+    var at = indexOfJob(res.data.doc.jobs, job.job_id);
+    if (at < 0) { toast("Job " + job.name + " is no longer in jobs.toml.", "error"); refresh(); return; }
     schedJob = job.job_id;
     $("s-title").textContent = "Schedule of " + job.name;
     placePicker("s-picker-slot");
     loadPicker(job.schedule_raw);
-    showResult("s-result", "");
-    $("sched-dialog").showModal();
+    $("s-period").value = res.data.doc.jobs[at].period === "month" ? "month" : "day";
+    $("s-period-note").hidden = true;
+    schedState = { version: res.data.version, monthly: isMonthlyMode($("s-mode").value) };
+    var writable = !!res.data.writable;
+    $("s-save").disabled = !writable;
+    showResult("s-result", writable ? "" : "Read only: " + (res.data.reason || "the page cannot write jobs.toml."));
+    if (!$("sched-dialog").open) { $("sched-dialog").showModal(); }
+  }
+
+  // Between a monthly form and any other, the period follows, on screen.
+  function schedDialogModeChanged() {
+    if (!schedState || !$("sched-dialog").open) { return; }
+    var monthly = isMonthlyMode($("s-mode").value);
+    if (monthly === schedState.monthly) { return; }
+    schedState.monthly = monthly;
+    var want = monthly ? "month" : "day";
+    if ($("s-period").value === want) { return; }
+    $("s-period").value = want;
+    $("s-period-note").textContent = "Period set to " + want + " to match the schedule. Change it back if this job " +
+      "counts its runs by another period.";
+    $("s-period-note").hidden = false;
+  }
+
+  // jobs.toml changed since a dialog read it: say so, offer to reload.
+  function staleBox(id, prefix, message, reload) {
+    var box = $(id);
+    box.textContent = prefix + " not saved: " + message + " Reloading discards the changes made in this dialog.";
+    box.appendChild(el("div", { className: "ed-reload" }, [el("button", { type: "button", className: "ds-btn",
+      text: "Reload", onclick: reload })]));
+    box.hidden = false;
+    box.scrollIntoView({ block: "nearest" });
   }
 
   async function saveSchedule(ev) {
     ev.preventDefault();
     var jobId = schedJob;
-    if (!jobId) { return; }
-    var res, schedule = readPicker();
+    if (!jobId || !schedState) { return; }
+    var res, body = readPicker();
+    body.version = schedState.version;
+    body.period = $("s-period").value;
     try {
       res = await busy($("s-save"), function () {
-        return api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", schedule);
+        return api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", body);
       });
     } catch (e) {
       formError("sched-dialog", "s-result", "Schedule not saved, could not reach the server: " + e.message);
       return;
     }
-    if (!res.ok) { formError("sched-dialog", "s-result", "Schedule not saved: " + errorText(res)); return; }
+    if (!res.ok) {
+      if (res.status === 409 && errorText(res).indexOf(STALE_HINT) >= 0 && $("sched-dialog").open) {
+        staleBox("s-result", "Schedule", errorText(res), function () {
+          var job = jobById(jobId);
+          if (job) { openScheduleFor(job); }
+        });
+        return;
+      }
+      formError("sched-dialog", "s-result", "Schedule not saved: " + errorText(res));
+      return;
+    }
     $("sched-dialog").close();
-    toast(savedText("Schedule saved: " + res.data.schedule + ".", res.data), savedKind(res.data));
+    toast(savedText(scheduledText("Schedule saved: " + res.data.schedule + "."), res.data), savedKind(res.data));
     refresh();
   }
 
-  // ------------------------------------------------------------ page jobs
+  // ------------------------------------------------------------ settings
 
-  var picking = false;  // the file dialog on the machine is open
+  var settingsEdit = null;  // {version, raw} of the open settings dialog
 
-  // Show the file dialog on the machine, where several scripts may be
-  // chosen; resolves to their paths, [] when cancelled. The request stays
-  // open while the dialog is, so the buttons wait meanwhile.
-  async function pickFiles(button, failId) {
-    var label = button.querySelector(".lbl").textContent;
-    picking = true;
-    $("add-job").disabled = $("j-pick").disabled = true;
-    setLabel(button, "Waiting for the file dialog...");
-    var res = null, problem = "";
-    try { res = await api("POST", "/api/pick-file?multiple=1"); }
-    catch (e) { problem = "Could not reach the server: " + e.message; }
-    picking = false;
-    $("j-pick").disabled = false;
-    $("add-job").disabled = addBlocked;
-    setLabel(button, label);
-    if (res && !res.ok) { problem = "File dialog: " + errorText(res); }
-    if (problem) {
-      if (failId) { formError("job-dialog", failId, problem); } else { toast(problem, "error"); }
-      return [];
-    }
-    return res.data && res.data.paths ? res.data.paths : [];
+  var SETTING_FIELDS = [["projects", "set-projects"], ["conda_root", "set-conda-root"],
+                        ["conda_env", "set-conda-env"], ["remind_at", "set-remind-at"]];
+
+  async function openSettings() {
+    var res;
+    try { res = await api("GET", "/api/config"); }
+    catch (e) { toast("Settings cannot open: the server does not answer (" + e.message + ").", "error"); return; }
+    if (!res.ok || !res.data) { toast("Settings cannot open: " + errorText(res), "error"); return; }
+    var raw = res.data.doc.settings || {};
+    settingsEdit = { version: res.data.version, raw: raw };
+    SETTING_FIELDS.forEach(function (f) {
+      $(f[1]).value = raw[f[0]] === undefined || raw[f[0]] === null ? "" : String(raw[f[0]]);
+    });
+    $("set-port").value = raw.port === undefined || raw.port === null ? "" : String(raw.port);
+    $("set-holidays").value = (raw.holidays || []).map(String).join("\n");
+    var writable = !!res.data.writable;
+    $("set-fields").disabled = !writable;
+    $("set-save").disabled = !writable;
+    $("set-readonly").textContent = writable ? "" : "Read only: " + (res.data.reason || "the page cannot write jobs.toml.");
+    $("set-readonly").hidden = writable;
+    showResult("set-result", "");
+    if (!$("settings-dialog").open) { $("settings-dialog").showModal(); }
   }
+
+  // The settings as the form holds them: every key as read, the form's
+  // values over it; a number stays a number, holidays a list of dates.
+  function settingsFromForm() {
+    var out = {}, raw = settingsEdit.raw;
+    Object.keys(raw).forEach(function (k) { out[k] = raw[k]; });
+    SETTING_FIELDS.forEach(function (f) {
+      var value = $(f[1]).value.trim();
+      if (value !== "" || raw[f[0]] !== undefined) { out[f[0]] = value; }
+    });
+    var port = $("set-port").value.trim();
+    if (port !== "") {
+      if (!/^\d+$/.test(port)) { throw new Error("The port must be a whole number."); }
+      out.port = parseInt(port, 10);
+    }
+    var days = $("set-holidays").value.split("\n").map(function (l) { return l.trim(); })
+      .filter(function (l) { return l !== ""; });
+    if (days.length || raw.holidays !== undefined) { out.holidays = days; }
+    return out;
+  }
+
+  async function saveSettings(ev) {
+    ev.preventDefault();
+    if (!settingsEdit) { return; }
+    var settings, res;
+    try { settings = settingsFromForm(); }
+    catch (e) { showResult("set-result", "Settings not saved: " + e.message); return; }
+    try {
+      res = await busy($("set-save"), function () {
+        return api("PUT", "/api/config/settings", { version: settingsEdit.version, settings: settings });
+      });
+    } catch (e) {
+      formError("settings-dialog", "set-result", "Settings not saved, could not reach the server: " + e.message);
+      return;
+    }
+    if (!res.ok) {
+      if (res.status === 409 && errorText(res).indexOf(STALE_HINT) >= 0 && $("settings-dialog").open) {
+        staleBox("set-result", "Settings", errorText(res), openSettings);
+        return;
+      }
+      formError("settings-dialog", "set-result", "Settings not saved: " + errorText(res));
+      return;
+    }
+    $("settings-dialog").close();
+    toast(savedText("Settings saved.", res.data), savedKind(res.data));
+    refresh();
+  }
+
+  // ------------------------------------------------------------ the job editor
+
+  // One dialog edits every job of jobs.toml in the form the file holds it
+  // ({projects} unexpanded). It reads /api/config when it opens and saves
+  // with the version it read, so a change made meanwhile is never overwritten.
+
+  var STALE_HINT = "changed on disk since the page read it";
+  var CHECK_TYPES = {
+    pre: [["new_file", "new file"], ["files_local", "file is local"], ["exists", "exists"],
+          ["http_reachable", "URL reachable"]],
+    post: [["modified", "modified"]]
+  };
+  var CHECK_KEY = { new_file: "glob", files_local: "glob", exists: "path", http_reachable: "url", modified: "glob" };
+  var TARGET_HINT = { glob: "files, e.g. inbox\\*.xlsx", path: "file or folder", url: "web address" };
+
+  var picking = false;   // a file or folder dialog on the machine is open
+  var editor = null;     // { id, schedule, schedOpen, monthly, idTouched } of the open editor
+  var formSteps = [];    // the steps in the open editor, in run order
+  var formChecks = { pre: [], post: [] };
+  var formVars = [];     // [{ key, value }]
+  var optionCache = {};  // "cwd|path" -> promise of the options a script defines
+  var optionSeq = 0;     // for the ids of the option controls
 
   function fileName(path) { return path.replace(/^.*[\\\/]/, ""); }
 
-  function folderOf(path) { return path.replace(/[\\\/][^\\\/]*$/, ""); }
+  function folderOf(path) { return /[\\\/]/.test(path) ? path.replace(/[\\\/][^\\\/]*$/, "") : ""; }
 
-  function scriptStem(path) { return fileName(path).replace(/\.py$/i, ""); }
+  function scriptStem(path) { return fileName(path).replace(/\.(py|ps1)$/i, ""); }
+
+  function needsQuotes(path) { return /[\s()&^]/.test(path); }
+
+  // `path` relative to `folder` when it lies inside it, else as it is.
+  function relativeTo(folder, path) {
+    var head = folder.replace(/[\\\/]+$/, "");
+    if (head && path.length > head.length + 1 && path.slice(0, head.length).toLowerCase() === head.toLowerCase() &&
+        /[\\\/]/.test(path.charAt(head.length))) {
+      return path.slice(head.length + 1);
+    }
+    return path;
+  }
+
+  // What a step command runs: a Python script (`python "<p>" args`,
+  // `python <p> args`, `<p>.py args`), a PowerShell script (`<p>.ps1 args`)
+  // or, when it is neither, any command, edited as plain text.
+  function splitCommand(cmd) {
+    var none = { kind: "command", path: "", args: "", form: "", quoted: false };
+    var text = (cmd || "").trim(), form = "bare", m = /^python\s+([\s\S]+)$/i.exec(text), path, rest, quoted = false;
+    if (m) { form = "python"; text = m[1]; }
+    if (text.charAt(0) === '"') {
+      var end = text.indexOf('"', 1);
+      if (end < 2) { return none; }
+      path = text.slice(1, end);
+      rest = text.slice(end + 1);
+      quoted = true;
+      if (rest && !/^\s/.test(rest)) { return none; }
+    } else {
+      m = /^(\S+)([\s\S]*)$/.exec(text);
+      if (!m) { return none; }
+      path = m[1];
+      rest = m[2];
+    }
+    var kind = /\.py$/i.test(path) ? "py" : (form === "bare" && /\.ps1$/i.test(path) ? "ps1" : "");
+    if (!kind) { return none; }
+    return { kind: kind, path: path, args: rest.trim(), form: form, quoted: quoted };
+  }
+
+  // The command of a script step after its arguments were changed.
+  function joinCommand(item) {
+    var path = item.quoted || needsQuotes(item.path) ? '"' + item.path + '"' : item.path;
+    return (item.form === "python" ? "python " : "") + path + (item.args ? " " + item.args : "");
+  }
 
   // ---- arguments: the options a script defines, as form controls
-
-  var formScripts = [];   // the scripts in the open job form, in run order
-  var optionCache = {};   // script path -> promise of its options
-  var optionSeq = 0;      // for the ids of the option controls
 
   function isFlagToken(tok) { return /^-[^\d]/.test(tok); }
 
@@ -6380,6 +7746,19 @@ kbd {
   }
 
   function quoteArg(value) { return /\s/.test(value) && value[0] !== '"' ? '"' + value + '"' : value; }
+
+  // True when an argument line chains or redirects commands (&, |, < or >
+  // outside double quotes): the controls would move arguments between the
+  // commands, so such a line is only edited as text.
+  function chainsCommands(args) {
+    var quoted = false;
+    for (var i = 0; i < args.length; i++) {
+      var c = args[i];
+      if (c === '"') { quoted = !quoted; }
+      else if (!quoted && "&|<>".indexOf(c) >= 0) { return true; }
+    }
+    return false;
+  }
 
   // Sort the argument line of a script into its options (item.values) and
   // whatever is left over (item.other).
@@ -6425,6 +7804,7 @@ kbd {
 
   // The argument line the controls of a script stand for.
   function writeArgs(item) {
+    if (!item.options) { return; }  // the options are still being read
     var first = [], rest = [];
     item.options.forEach(function (o) {
       var v = item.values[o.name];
@@ -6476,11 +7856,14 @@ kbd {
   // folds away, or a plain line when it defines none.
   function argsBox(item) {
     var box = el("div", { className: "script-args" });
-    if (!item.options || !item.options.length) {
+    var chained = chainsCommands(item.args);
+    if (!item.options || !item.options.length || chained) {
       var plain = el("input", { type: "text", autocomplete: "off", value: item.args, placeholder: "none",
-        oninput: function () { item.args = plain.value.trim(); } });
+        oninput: function () { item.args = plain.value.trim(); argsChanged(item); } });
       box.appendChild(el("label", { className: "args-plain" }, [
-        item.subcommands ? "Arguments (this script uses subcommands; type them here)" : "Arguments (optional)", plain]));
+        chained ? "Arguments (this line runs more than one command; edit it as text)"
+          : (item.subcommands ? "Arguments (this script uses subcommands; type them here)" : "Arguments (optional)"),
+        plain]));
       return box;
     }
     var count = item.options.length;
@@ -6496,7 +7879,7 @@ kbd {
       el("span", { className: "grow" }),
       el("span", { className: "ds-muted nowrap", text: count + (count === 1 ? " option" : " options") + " read from the script" })]);
     var show = function () { line.textContent = item.args; line.hidden = !item.args; none.hidden = !!item.args; };
-    var changed = function () { writeArgs(item); show(); };
+    var changed = function () { writeArgs(item); show(); argsChanged(item); };
     item.options.forEach(function (o) { optionCells(grid, item, o, changed); });
     var otherId = "opt-" + (++optionSeq);
     var other = el("input", { id: otherId, type: "text", autocomplete: "off", value: item.other,
@@ -6510,42 +7893,89 @@ kbd {
     return box;
   }
 
-  // Ask the server which options the script defines (it reads the file,
-  // it does not run it) and turn the card's plain line into the form.
+  // The command line follows the argument controls of its script step.
+  function argsChanged(item) {
+    item.cmd = joinCommand(item);
+    if (item.cmdInput) { item.cmdInput.value = item.cmd; }
+  }
+
+  // The folder a step runs in, as written: its own or the job's.
+  function stepFolder(item) { return item.cwd.trim() || $("j-cwd").value.trim(); }
+
+  // Ask the server which options a .py step's script defines (it reads the
+  // file, it does not run it) and turn the step's plain argument line into
+  // the form.
   function loadOptions(item) {
-    var path = item.path;
-    if (!optionCache[path]) {
-      optionCache[path] = api("POST", "/api/script-options", { path: path }).then(function (res) {
+    if (item.kind !== "py") { return; }
+    var cwd = stepFolder(item), key = cwd + "|" + item.path;
+    item.optionsKey = key;
+    if (!optionCache[key]) {
+      var body = { path: item.path };
+      if (cwd) { body.cwd = cwd; }
+      optionCache[key] = api("POST", "/api/script-options", body).then(function (res) {
         return res.ok && res.data ? res.data : { options: [] };
-      }, function () { delete optionCache[path]; return { options: [] }; });
+      }, function () { delete optionCache[key]; return { options: [] }; });
     }
-    optionCache[path].then(function (data) {
-      if (formScripts.indexOf(item) < 0 || item.options) { return; }
+    optionCache[key].then(function (data) {
+      if (formSteps.indexOf(item) < 0 || item.optionsKey !== key || item.options) { return; }
       item.options = data.options || [];
       item.subcommands = !!data.subcommands;
       readArgs(item);
-      if (item.node && item.node.parentNode && (item.options.length || item.subcommands)) {
-        var old = item.node;
-        old.parentNode.replaceChild(scriptCard(item), old);
-        scriptChrome();
-      }
+      if (item.options.length || item.subcommands) { renderArgs(item); }
     });
   }
 
-  function newScript(path, args, fresh) {
-    var item = { path: path, args: args || "", options: null, subcommands: false, values: {}, other: "",
-                 open: !!fresh, node: null };
-    loadOptions(item);
+  function renderArgs(item) {
+    if (!item.argsSlot) { return; }
+    clear(item.argsSlot);
+    if (item.kind === "py") { item.argsSlot.appendChild(argsBox(item)); }
+  }
+
+  // The command text was edited: a new script reads its options anew, the
+  // same script sorts its new argument line into the controls.
+  function commandEdited(item) {
+    var before = item.kind + "|" + item.path;
+    takeCommand(item);
+    if (item.kind + "|" + item.path !== before) {
+      item.options = null;
+      item.values = {};
+      item.other = "";
+      loadOptions(item);
+    } else if (item.options) {
+      readArgs(item);
+    }
+    renderArgs(item);
+  }
+
+  function takeCommand(item) {
+    var parts = splitCommand(item.cmd);
+    item.kind = parts.kind;
+    item.path = parts.path;
+    item.args = parts.args;
+    item.form = parts.form;
+    item.quoted = parts.quoted;
+  }
+
+  // A step of the editor; `fresh` for one added now (its extras show).
+  function newStep(raw, fresh) {
+    var item = { name: raw.name || "", origName: fresh ? null : (raw.name || ""), cmd: raw.cmd || "",
+                 cwd: raw.cwd || "", expect: raw.expect_output || "", more: !!fresh, open: !!fresh,
+                 options: null, subcommands: false, values: {}, other: "", optionsKey: "",
+                 node: null, cmdInput: null, argsSlot: null };
+    takeCommand(item);
     return item;
   }
 
-  // ---- the scripts of a job: cards in run order
+  // Durations are kept per step name: a new name starts a new line.
+  function isRenamed(item) { return item.origName !== null && item.name.trim() !== item.origName; }
 
-  function scriptCard(item) {
+  // ---- the steps of a job: cards in run order
+
+  function stepCard(item) {
     var li = el("li", { className: "script" });
-    var name = fileName(item.path);
+    var label = function () { return item.name.trim() || "this step"; };
     var grip = el("button", { type: "button", className: "grip", title: "Drag to change the order (or use the arrow keys)",
-      "aria-label": "Move " + name + ". Drag, or use the up and down arrow keys." }, [icon("grip")]);
+      "aria-label": "Move " + label() + ". Drag, or use the up and down arrow keys." }, [icon("grip")]);
     grip.addEventListener("pointerdown", function (ev) { dragScript(ev, li, grip); });
     grip.addEventListener("keydown", function (ev) {
       if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") { return; }
@@ -6555,40 +7985,66 @@ kbd {
     });
     li.scriptItem = item;
     item.node = li;
+    var renamed = el("div", { className: "hint step-renamed", hidden: !isRenamed(item),
+      text: "Renamed: starts a new line in Typical duration" });
+    var nameIn = el("input", { type: "text", className: "step-name", autocomplete: "off", value: item.name,
+      placeholder: "Step name", "aria-label": "Step name",
+      oninput: function () { item.name = nameIn.value; renamed.hidden = !isRenamed(item); } });
+    var cmdIn = el("input", { type: "text", className: "step-cmd mono", autocomplete: "off", spellcheck: "false",
+      value: item.cmd, placeholder: "Command, e.g. scripts\\run.py --full", "aria-label": "Command",
+      oninput: function () { item.cmd = cmdIn.value; },
+      onchange: function () { commandEdited(item); } });
+    item.cmdInput = cmdIn;
+    var more = el("div", { className: "step-more", hidden: !item.more });
+    var moreBtn = el("button", { type: "button", className: "icon-btn step-more-btn", "aria-expanded": item.more ? "true" : "false",
+      title: "Folder, expected output and arguments of this step", "aria-label": "More for " + label(),
+      onclick: function () {
+        item.more = !item.more;
+        more.hidden = !item.more;
+        moreBtn.setAttribute("aria-expanded", item.more ? "true" : "false");
+      } }, ["..."]);
+    var cwdIn = el("input", { type: "text", className: "mono", autocomplete: "off", spellcheck: "false", value: item.cwd,
+      placeholder: "the job's folder",
+      oninput: function () { item.cwd = cwdIn.value; },
+      onchange: function () { if (item.kind === "py") { item.options = null; loadOptions(item); renderArgs(item); } } });
+    var expIn = el("input", { type: "text", autocomplete: "off", value: item.expect, placeholder: "not checked",
+      oninput: function () { item.expect = expIn.value; } });
+    more.appendChild(el("div", { className: "step-fields" }, [
+      el("label", {}, ["Folder for this step", cwdIn]),
+      el("label", {}, ["Expected output (text the output must contain)", expIn])]));
+    item.argsSlot = el("div");
+    more.appendChild(item.argsSlot);
+    renderArgs(item);
     li.appendChild(el("div", { className: "script-head" }, [
-      grip, el("span", { className: "num" }),
-      el("div", { className: "script-id" }, [
-        el("div", { className: "script-file", text: name }),
-        el("div", { className: "script-path", text: folderOf(item.path), title: item.path })]),
-      el("button", { type: "button", className: "icon-btn", title: "Remove this script", "aria-label": "Remove " + name,
+      grip, el("span", { className: "num" }), nameIn, cmdIn, moreBtn,
+      el("button", { type: "button", className: "icon-btn", title: "Remove this step", "aria-label": "Remove " + label(),
         onclick: function () { removeScript(item); } }, [icon("close")])]));
-    li.appendChild(argsBox(item));
+    li.appendChild(renamed);
+    li.appendChild(more);
     return li;
   }
 
-  // Numbers, labels and the wait field follow the number of scripts.
-  function scriptChrome() {
-    var list = $("j-scripts"), n = formScripts.length;
+  // Numbers and the hint follow the number of steps.
+  function stepChrome() {
+    var list = $("j-steps"), n = formSteps.length;
     Array.prototype.forEach.call(list.children, function (li, i) { li.querySelector(".num").textContent = String(i + 1); });
     list.classList.toggle("single", n < 2);
-    $("j-scripts-label").textContent = n > 1 ? "Scripts, run from top to bottom" : "Script";
-    $("j-pause-wrap").hidden = n < 2;
-    $("j-scripts-hint").textContent = n > 1
-      ? "A script starts only when the one before succeeded. The wait gives a network drive time to show the files the next script reads."
-      : (n === 1 ? "Add more scripts to run them one after another." : "Add the script this job runs.");
+    $("j-steps-hint").textContent = n > 1
+      ? "run from top to bottom, each only when the one before succeeded; drag the grip to reorder"
+      : (n === 1 ? "" : "add what this job runs");
   }
 
-  function renderScripts() {
-    var list = $("j-scripts");
+  function renderSteps() {
+    var list = $("j-steps");
     clear(list);
-    formScripts.forEach(function (item) { list.appendChild(scriptCard(item)); });
-    scriptChrome();
+    formSteps.forEach(function (item) { list.appendChild(stepCard(item)); loadOptions(item); });
+    stepChrome();
   }
 
   // Move a card to before `before`, letting the cards it passes glide to
   // their new place.
   function moveScript(li, before) {
-    var list = $("j-scripts"), rows = Array.prototype.slice.call(list.children);
+    var list = $("j-steps"), rows = Array.prototype.slice.call(list.children);
     var tops = rows.map(function (r) { return r.getBoundingClientRect().top; });
     list.insertBefore(li, before);
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { return; }
@@ -6600,21 +8056,21 @@ kbd {
     });
   }
 
-  // The order on screen is the order the scripts run in.
+  // The order on screen is the order the steps run in.
   function syncScripts(moved) {
-    var list = $("j-scripts");
-    formScripts = Array.prototype.map.call(list.children, function (li) { return li.scriptItem; });
-    scriptChrome();
+    var list = $("j-steps");
+    formSteps = Array.prototype.map.call(list.children, function (li) { return li.scriptItem; });
+    stepChrome();
     if (moved) {
-      $("j-live").textContent = fileName(moved.path) + " is now script " + (formScripts.indexOf(moved) + 1) +
-        " of " + formScripts.length + ".";
+      $("j-live").textContent = (moved.name.trim() || "The step") + " is now step " + (formSteps.indexOf(moved) + 1) +
+        " of " + formSteps.length + ".";
     }
   }
 
   function dragScript(ev, li, grip) {
-    if (ev.button !== 0 || formScripts.length < 2) { return; }
+    if (ev.button !== 0 || formSteps.length < 2) { return; }
     ev.preventDefault();
-    var list = $("j-scripts"), settleUntil = 0;
+    var list = $("j-steps"), settleUntil = 0;
     try { grip.setPointerCapture(ev.pointerId); } catch (e) { /* not an active pointer */ }
     li.classList.add("dragging");
     var onMove = function (e) {
@@ -6646,105 +8102,434 @@ kbd {
   }
 
   function stepScript(li, by) {
-    var rows = Array.prototype.slice.call($("j-scripts").children), to = rows.indexOf(li) + by;
+    var rows = Array.prototype.slice.call($("j-steps").children), to = rows.indexOf(li) + by;
     if (to < 0 || to >= rows.length) { return; }
     moveScript(li, by < 0 ? rows[to] : rows[to].nextSibling);
     syncScripts(li.scriptItem);
   }
 
   function removeScript(item) {
-    formScripts.splice(formScripts.indexOf(item), 1);
+    formSteps.splice(formSteps.indexOf(item), 1);
     if (item.node && item.node.parentNode) { item.node.parentNode.removeChild(item.node); }
-    scriptChrome();
+    stepChrome();
   }
 
-  async function addScripts() {
-    var paths = await pickFiles($("j-pick"), "j-result");
-    if (!paths.length) { return; }
-    var before = formScripts.length;
+  function appendStep(item) {
+    formSteps.push(item);
+    $("j-steps").appendChild(stepCard(item));
+    loadOptions(item);
+    stepChrome();
+  }
+
+  // ---- file and folder dialogs on the machine
+
+  function syncPickButtons() {
+    ["j-cwd-pick", "j-add-py", "j-add-ps1"].forEach(function (id) { $(id).disabled = picking; });
+    $("add-job").disabled = addBlocked || picking;
+    $("add-any-job").disabled = addBlocked;
+  }
+
+  // Show a dialog on the machine. The request stays open while the dialog
+  // is, so the pick buttons wait meanwhile. Resolves to the answer, or null
+  // when cancelled or failed (a failure is shown in `failId` or a toast).
+  async function pickOnMachine(button, path, body, failId) {
+    var label = button.querySelector(".lbl").textContent;
+    picking = true;
+    syncPickButtons();
+    setLabel(button, "Waiting for the dialog...");
+    var res = null, problem = "";
+    try { res = await api("POST", path, body); }
+    catch (e) { problem = "Could not reach the server: " + e.message; }
+    picking = false;
+    setLabel(button, label);
+    syncPickButtons();
+    if (res && !res.ok) { problem = "Dialog: " + errorText(res); }
+    if (problem) {
+      if (failId) { formError("job-dialog", failId, problem); } else { toast(problem, "error"); }
+      return null;
+    }
+    return res.data && !res.data.cancelled ? res.data : null;
+  }
+
+  // Steps for picked scripts. Without a job folder, the folder of the first
+  // script becomes it and the paths are written relative to it.
+  function pickedSteps(written, kind, cwd) {
+    var folder = cwd || folderOf(written[0] || "");
+    return { cwd: folder, steps: written.map(function (w) {
+      var rel = cwd ? w : relativeTo(folder, w);
+      var cmd = kind === "py" ? 'python "' + rel + '"' : (needsQuotes(rel) ? '"' + rel + '"' : rel);
+      return { name: scriptStem(rel), cmd: cmd };
+    }) };
+  }
+
+  async function addScripts(kind) {
+    var cwd = $("j-cwd").value.trim();
+    var data = await pickOnMachine($(kind === "py" ? "j-add-py" : "j-add-ps1"),
+      "/api/pick-file?kind=" + kind + "&multiple=1", cwd ? { cwd: cwd } : undefined, "j-result");
+    if (!data || !editor) { return; }
     showResult("j-result", "");
-    paths.forEach(function (p) {
-      var item = newScript(p, "", true);
-      formScripts.push(item);
-      $("j-scripts").appendChild(scriptCard(item));
+    var picked = pickedSteps(data.written || data.paths, kind, cwd);
+    if (!cwd) { $("j-cwd").value = picked.cwd; }
+    picked.steps.forEach(function (st) { appendStep(newStep(st, true)); });
+  }
+
+  function addCommand() {
+    var item = newStep({ name: "", cmd: "" }, true);
+    item.more = false;
+    appendStep(item);
+    item.node.querySelector(".step-name").focus();
+  }
+
+  async function pickFolder() {
+    var data = await pickOnMachine($("j-cwd-pick"), "/api/pick-folder", undefined, "j-result");
+    if (!data || !editor) { return; }
+    showResult("j-result", "");
+    $("j-cwd").value = data.written || data.path;
+    formSteps.forEach(function (item) {
+      if (item.kind === "py" && !item.cwd.trim()) { item.options = null; loadOptions(item); renderArgs(item); }
     });
-    if (before < 2 && formScripts.length > 1) { $("j-pause").value = String(DEFAULT_PAUSE); }  // now a sequence
-    scriptChrome();
   }
 
-  function openJobForm(jobId, values) {
-    state.editing = jobId;
-    optionCache = {};  // the scripts may have changed since the form was last open
-    $("j-title").textContent = jobId ? "Edit " + values.name : "Add Python job";
-    $("j-name").value = values.name;
-    $("j-pause").value = String(values.pause);
-    formScripts = values.scripts.map(function (s) { return newScript(s.path, s.args, !jobId); });
-    renderScripts();
+  // ---- checks before and after a run
+
+  function newCheck(raw, where) {
+    var key = ["glob", "path", "url"].filter(function (k) { return raw[k] !== undefined; })[0];
+    var check = raw.check || CHECK_TYPES[where][0][0];
+    return { check: check, key: key || CHECK_KEY[check] || "path", target: key ? String(raw[key]) : "",
+             kind: raw.kind || "blocking", name_period: raw.name_period || "" };
+  }
+
+  function renderChecks(where) {
+    var box = $("j-" + where), list = formChecks[where];
+    clear(box);
+    list.forEach(function (c) { box.appendChild(checkRow(where, c)); });
+    $("j-" + where + "-sum").textContent = (where === "pre" ? "Checks before a run" : "Checks after a run") +
+      " (" + list.length + ")";
+  }
+
+  // One check: its type in words, the one target it takes, for a check
+  // before a run what an unmet check means, and for "new file" the folded
+  // name pattern.
+  function checkRow(where, c) {
+    var pairs = CHECK_TYPES[where].slice();
+    if (!pairs.some(function (p) { return p[0] === c.check; })) { pairs.push([c.check, c.check]); }
+    var type = selectOf("chk-" + (++optionSeq), pairs, c.check, function (v) {
+      c.check = v;
+      c.key = CHECK_KEY[v] || c.key;
+      renderChecks(where);
+    });
+    type.setAttribute("aria-label", "Check");
+    var target = el("input", { type: "text", className: "mono", autocomplete: "off", spellcheck: "false",
+      value: c.target, placeholder: TARGET_HINT[c.key], "aria-label": c.key,
+      oninput: function () { c.target = target.value; } });
+    var kind = null;
+    if (where === "pre") {
+      kind = selectOf("chk-" + (++optionSeq), [["blocking", "blocking"], ["input", "input"]], c.kind,
+        function (v) { c.kind = v; });
+      kind.setAttribute("aria-label", "When it is not met");
+      kind.title = "blocking: the run is skipped while the check is not met.\n" +
+        "input: the job waits for this input; an attempt without it ends as no new data.";
+    }
+    var row = el("li", { className: "ed-check" }, [el("div", { className: "ed-check-line" }, [type, target, kind,
+      el("button", { type: "button", className: "icon-btn", title: "Remove this check", "aria-label": "Remove this check",
+        onclick: function () { formChecks[where].splice(formChecks[where].indexOf(c), 1); renderChecks(where); } },
+        [icon("close")])])]);
+    if (c.check === "new_file") {
+      var np = el("input", { type: "text", className: "mono", autocomplete: "off", spellcheck: "false",
+        value: c.name_period, placeholder: "e.g. REPORT_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})", "aria-label": "Name pattern",
+        oninput: function () { c.name_period = np.value; } });
+      row.appendChild(el("details", { className: "ed-np", open: !!c.name_period }, [
+        el("summary", { text: "Name pattern" }), np,
+        el("div", { className: "hint", text: "Optional. Reads the month from the file name with the groups (?P<y>...) " +
+          "and (?P<m>...), so a file marks its month as done; needs period month." })]));
+    }
+    return row;
+  }
+
+  function addCheck(where) {
+    formChecks[where].push(newCheck({}, where));
+    renderChecks(where);
+    $("j-" + where).lastElementChild.querySelector("input").focus();
+  }
+
+  // ---- variables
+
+  function renderVars() {
+    var box = $("j-vars");
+    clear(box);
+    formVars.forEach(function (v) {
+      var key = el("input", { type: "text", className: "mono", autocomplete: "off", spellcheck: "false", value: v.key,
+        placeholder: "NAME", "aria-label": "Variable name", oninput: function () { v.key = key.value; } });
+      var value = el("input", { type: "text", className: "mono", autocomplete: "off", spellcheck: "false", value: v.value,
+        placeholder: "value", "aria-label": "Value of the variable", oninput: function () { v.value = value.value; } });
+      box.appendChild(el("div", { className: "ed-var" }, [key, el("span", { className: "ds-muted", text: "=" }), value,
+        el("button", { type: "button", className: "icon-btn", title: "Remove this variable", "aria-label": "Remove this variable",
+          onclick: function () { formVars.splice(formVars.indexOf(v), 1); renderVars(); } }, [icon("close")])]));
+    });
+  }
+
+  // ---- the schedule: the picker of the schedule dialog, moved in here
+
+  function rawToPicker(raw) {
+    if (!raw || typeof raw !== "object") { return { kind: "manual" }; }
+    var times = raw.times || [];
+    if (raw.days !== undefined) { return { kind: "days", days: raw.days, times: times }; }
+    if (raw.weekdays !== undefined) { return { kind: "weekdays", weekdays: raw.weekdays, times: times }; }
+    if (raw.business_day !== undefined) { return { kind: "business_day", n: raw.business_day, times: times }; }
+    if (raw.day !== undefined) { return { kind: "day", n: raw.day, times: times }; }
+    return { kind: "manual" };
+  }
+
+  function pickerToRaw(body) {
+    if (body.kind === "manual") { return "manual"; }
+    var out = {};
+    if (body.kind === "days") { out.days = body.days; }
+    else if (body.kind === "weekdays") { out.weekdays = body.weekdays; }
+    else { out[body.kind] = body.n; }
+    out.times = body.times;
+    return out;
+  }
+
+  function isMonthlyMode(mode) { return mode === "day" || mode === "business_day"; }
+
+  function scheduleSummary(jobId, raw) {
+    if (!raw || raw === "manual") { return "Manual, runs when you start it"; }
+    var listed = jobId ? jobById(jobId) : null;
+    return listed ? "Runs " + listed.schedule : "As set in jobs.toml";
+  }
+
+  function changeSchedule() {
+    if (!editor) { return; }
+    editor.schedOpen = true;
     placePicker("j-picker-slot");
-    loadPicker(values.schedule);
+    loadPicker(rawToPicker(editor.schedule));
+    editor.monthly = isMonthlyMode($("s-mode").value);
+    $("j-picker-slot").hidden = false;
+    $("j-sched-change").hidden = true;
+    $("j-sched-text").textContent = "Set below; the preview says what it does";
+    $("s-mode").focus();
+  }
+
+  // Between a monthly form and any other, the period follows, on screen.
+  function schedModeChanged() {
+    if (!editor || !editor.schedOpen || !$("job-dialog").open) { return; }
+    var monthly = isMonthlyMode($("s-mode").value);
+    if (monthly === editor.monthly) { return; }
+    editor.monthly = monthly;
+    var want = monthly ? "month" : "day";
+    if ($("j-period").value === want) { return; }
+    $("j-period").value = want;
+    $("j-period-note").textContent = "Period set to " + want + " to match the schedule. Change it back if this job " +
+      "counts its runs by another period.";
+    $("j-period-note").hidden = false;
+  }
+
+  // ---- open, read, save
+
+  function indexOfJob(jobs, id) {
+    for (var i = 0; i < jobs.length; i++) { if (jobs[i].id === id) { return i; } }
+    return -1;
+  }
+
+  // An id from the name, unique among the ids of jobs.toml ignoring case
+  // (as the server proposes one); "remind" is the reminder task.
+  function proposeId(name) {
+    var base = name.toLowerCase().replace(/[^a-z0-9_-]/g, "_").replace(/^_+|_+$/g, "") || "job";
+    var taken = { remind: true };
+    ((state.config && state.config.doc.jobs) || []).forEach(function (j) {
+      if (typeof j.id === "string") { taken[j.id.toLowerCase()] = true; }
+    });
+    if (!taken[base]) { return base; }
+    var n = 2;
+    while (taken[base + "_" + n]) { n++; }
+    return base + "_" + n;
+  }
+
+  // Open the editor for job `jobId`, or for a new job (prefilled from
+  // `preset` when given). Reads the configuration first.
+  async function openJobEditor(jobId, preset) {
+    var res;
+    try { res = await api("GET", "/api/config"); }
+    catch (e) { toast("The editor cannot open: the server does not answer (" + e.message + ").", "error"); return; }
+    if (!res.ok || !res.data) { toast("The editor cannot open: " + errorText(res), "error"); return; }
+    state.config = { doc: res.data.doc, version: res.data.version, writable: !!res.data.writable,
+                     reason: res.data.reason || "" };
+    var raw = preset || {};
+    if (jobId) {
+      var at = indexOfJob(state.config.doc.jobs, jobId);
+      if (at < 0) {
+        if ($("job-dialog").open) { $("job-dialog").close(); }
+        toast("Job " + jobId + " is no longer in jobs.toml.", "error");
+        refresh();
+        return;
+      }
+      raw = state.config.doc.jobs[at];
+    }
+    fillEditor(jobId, raw);
+  }
+
+  function fillEditor(jobId, raw) {
+    state.editing = jobId;
+    optionCache = {};  // the scripts may have changed since the editor was last open
+    editor = { id: jobId, schedule: raw.schedule === undefined ? "manual" : raw.schedule, schedOpen: false,
+               monthly: null, idTouched: false };
+    $("j-title").textContent = jobId ? "Edit " + (raw.name || jobId) : "Add job";
+    $("j-name").value = raw.name || "";
+    $("j-id").hidden = !!jobId;
+    $("j-id").value = jobId ? "" : proposeId(raw.name || "");
+    $("j-id-text").textContent = jobId || "";
+    $("j-id-text").hidden = !jobId;
+    $("j-cwd").value = raw.cwd || "";
+    $("j-period").value = raw.period === "month" ? "month" : "day";
+    $("j-period-note").hidden = true;
+    $("j-sched-text").textContent = scheduleSummary(jobId, editor.schedule);
+    $("j-sched-change").hidden = false;
+    $("j-picker-slot").hidden = true;
+    formSteps = (raw.steps || []).map(function (st) { return newStep(st, !jobId); });
+    renderSteps();
+    ["pre", "post"].forEach(function (where) {
+      formChecks[where] = (raw[where] || []).map(function (c) { return newCheck(c, where); });
+      renderChecks(where);
+      $("j-" + where + "-box").open = false;
+    });
+    $("j-group").value = raw.group || "";
+    $("j-follow").value = raw.follow_up || "";
+    $("j-remind").value = raw.remind_from_day === undefined || raw.remind_from_day === null ? "" : String(raw.remind_from_day);
+    $("j-pause").value = raw.pause_seconds ? String(raw.pause_seconds) : "";
+    $("j-more").open = !jobId && !!raw.pause_seconds;  // a wait proposed for a new job stays visible
+    var vars = raw.vars || {};
+    formVars = Object.keys(vars).map(function (k) { return { key: k, value: String(vars[k]) }; });
+    renderVars();
+    $("j-notes").value = raw.notes || "";
+    $("j-notes-box").open = !!raw.notes;
+    var readOnly = !state.config.writable;
+    $("j-fields").disabled = readOnly;
+    $("j-save").disabled = readOnly;
+    $("j-readonly").textContent = readOnly
+      ? "Read only: " + (state.config.reason || "the page cannot write jobs.toml.") : "";
+    $("j-readonly").hidden = !readOnly;
     showResult("j-result", "");
-    $("job-dialog").showModal();
-    $("j-name").focus();
-    $("j-name").select();
+    if (!$("job-dialog").open) { $("job-dialog").showModal(); }
+    if (!readOnly) {
+      $("j-name").focus();
+      if (!jobId) { $("j-name").select(); }
+    }
   }
 
-  async function addJob() {
-    var paths = await pickFiles($("add-job"), null);
-    if (!paths.length) { return; }
-    // one script: named after it; several: after the folder of the first
-    var name = paths.length === 1 ? scriptStem(paths[0]) : (fileName(folderOf(paths[0])) || scriptStem(paths[0]));
-    openJobForm(null, { name: name, pause: DEFAULT_PAUSE, schedule: null,
-                        scripts: paths.map(function (p) { return { path: p, args: "" }; }) });
-  }
+  // Whole seconds or days as a number; anything else as typed, so the
+  // server names what is wrong with it.
+  function intOrText(text) { return /^\d+$/.test(text) ? parseInt(text, 10) : text; }
 
-  function editJob() {
-    var job = jobById(state.selected);
-    if (!job || !(job.scripts || []).length) { return; }
-    openJobForm(job.job_id, { name: job.name, pause: job.pause_seconds || 0, schedule: job.schedule_raw,
-                              scripts: job.scripts });
+  // The job as jobs.toml holds it, from the editor.
+  function jobFromForm() {
+    var job = {}, text;
+    var id = editor.id || $("j-id").value.trim();
+    if (id) { job.id = id; }
+    job.name = $("j-name").value.trim();
+    text = $("j-group").value.trim();
+    if (text) { job.group = text; }
+    job.cwd = $("j-cwd").value.trim();
+    job.period = $("j-period").value;
+    job.schedule = editor.schedOpen ? pickerToRaw(readPicker()) : editor.schedule;
+    text = $("j-remind").value.trim();
+    if (text) { job.remind_from_day = intOrText(text); }
+    text = $("j-pause").value.trim();
+    if (text) { job.pause_seconds = intOrText(text); }
+    var vars = {}, anyVar = false;
+    formVars.forEach(function (v) {
+      if (v.key.trim()) { vars[v.key.trim()] = v.value; anyVar = true; }
+    });
+    if (anyVar) { job.vars = vars; }
+    job.steps = formSteps.map(function (item) {
+      var step = { name: item.name.trim(), cmd: item.cmd.trim() };
+      if (item.cwd.trim()) { step.cwd = item.cwd.trim(); }
+      if (item.expect !== "") { step.expect_output = item.expect; }
+      return step;
+    });
+    ["pre", "post"].forEach(function (where) {
+      var list = formChecks[where].map(function (c) {
+        var check = { check: c.check };
+        check[c.key] = c.target.trim();
+        check.kind = c.kind;
+        if (c.check === "new_file" && c.name_period.trim()) { check.name_period = c.name_period; }
+        return check;
+      });
+      if (list.length) { job[where] = list; }
+    });
+    text = $("j-follow").value.trim();
+    if (text) { job.follow_up = text; }
+    text = $("j-notes").value.replace(/\s+$/, "");
+    if (text.trim()) { job.notes = text; }
+    return job;
   }
 
   async function saveJob(ev) {
     ev.preventDefault();
-    var scripts = formScripts.map(function (s) { return { path: s.path, args: s.args.trim() }; });
-    if (!scripts.length) { showResult("j-result", "Add at least one script."); return; }
-    var pause = 0, typed = $("j-pause").value.trim();
-    if (scripts.length > 1) {
-      if (!/^\d{1,4}$/.test(typed) || parseInt(typed, 10) > 3600) {
-        showResult("j-result", "Wait between scripts: whole seconds from 0 to 3600.");
-        return;
-      }
-      pause = parseInt(typed, 10);
-    }
-    var body = { name: $("j-name").value.trim(), scripts: scripts, pause_seconds: pause, schedule: readPicker() };
-    var editing = state.editing;
-    var res;
+    if (!editor || !state.config || !state.config.writable) { return; }
+    var job = jobFromForm(), editing = state.editing, body = { version: state.config.version, job: job }, res;
     try {
       res = await busy($("j-save"), function () {
-        return editing ? api("PUT", "/api/ui-jobs/" + enc(editing), body)
-                       : api("POST", "/api/ui-jobs", body);
+        return editing ? api("PUT", "/api/config/jobs/" + enc(editing), body)
+                       : api("POST", "/api/config/jobs", body);
       });
     } catch (e) {
       formError("job-dialog", "j-result", "Job not saved, could not reach the server: " + e.message);
       return;
     }
-    if (!res.ok) { formError("job-dialog", "j-result", "Job not saved: " + errorText(res)); return; }
+    if (!res.ok) {
+      if (res.status === 409 && errorText(res).indexOf(STALE_HINT) >= 0 && $("job-dialog").open) {
+        staleBox("j-result", "Job", errorText(res), function () { openJobEditor(state.editing); });
+        return;
+      }
+      formError("job-dialog", "j-result", "Job not saved: " + errorText(res));
+      return;
+    }
+    var id = editing || res.data.id || job.id;
+    var jobs = state.config.doc.jobs, at = indexOfJob(jobs, editing);
+    job.id = id;
+    if (at >= 0) { jobs[at] = job; } else { jobs.push(job); }
+    state.config.version = res.data.version;
     $("job-dialog").close();
-    toast(savedText("Saved job " + body.name + ".", res.data), savedKind(res.data));
-    selectJob(res.data.id);
+    toast(savedText(scheduledText("Saved job " + job.name + "."), res.data), savedKind(res.data));
+    selectJob(id);  // refreshes the board
+  }
+
+  async function addPythonJob() {
+    var data = await pickOnMachine($("add-job"), "/api/pick-file?multiple=1", undefined, null);
+    if (!data) { return; }
+    var paths = data.paths, picked = pickedSteps(data.written || paths, "py", "");
+    // one script: named after it; several: after the folder of the first
+    var name = paths.length === 1 ? scriptStem(paths[0]) : (fileName(folderOf(paths[0])) || scriptStem(paths[0]));
+    openJobEditor(null, { name: name, cwd: picked.cwd, period: "day", schedule: "manual", steps: picked.steps,
+                          pause_seconds: picked.steps.length > 1 ? DEFAULT_PAUSE : 0 });
+  }
+
+  function editJob() {
+    if (state.selected) { openJobEditor(state.selected); }
   }
 
   async function deleteJob() {
     var job = jobById(state.selected);
     if (!job) { return; }
     var yes = await ask({ title: "Delete " + job.name + "?",
-      text: "The job and its Task Scheduler task are removed. Its run history stays on disk.",
+      text: state.testInstall
+        ? "The job is removed. Its run history stays on disk. A test install has no Task Scheduler task to remove."
+        : "The job and its Task Scheduler task are removed. Its run history stays on disk.",
       confirm: "Delete job", danger: true });
     if (!yes) { return; }
     var res;
-    try { res = await api("DELETE", "/api/ui-jobs/" + enc(job.job_id)); }
-    catch (e) { toast("Delete: could not reach the server: " + e.message, "error"); return; }
-    if (!res.ok) { toast("Delete: " + errorText(res), "error"); return; }
+    try {
+      res = await api("GET", "/api/config");
+      if (res.ok && res.data) {
+        state.config = { doc: res.data.doc, version: res.data.version, writable: !!res.data.writable,
+                         reason: res.data.reason || "" };
+        res = await api("DELETE", "/api/config/jobs/" + enc(job.job_id), { version: res.data.version });
+      }
+    } catch (e) { toast("Job not deleted, could not reach the server: " + e.message, "error"); return; }
+    if (!res.ok) { toast("Job not deleted: " + errorText(res), "error"); return; }
+    var at = indexOfJob(state.config.doc.jobs, job.job_id);
+    if (at >= 0) { state.config.doc.jobs.splice(at, 1); }
+    state.config.version = res.data.version;
     closeDetail();
     toast(savedText("Deleted job " + job.name + ".", res.data), savedKind(res.data));
     refresh();
@@ -6841,7 +8626,7 @@ kbd {
     switch (ev.key) {
       case "j": stepSelection(1); break;
       case "k": stepSelection(-1); break;
-      case "r": if (job && !$("d-run").disabled) { startRun(job.job_id); } break;
+      case "r": if (job && !$("d-run").disabled) { runJob(job.job_id); } break;
       case "e": if (job) { openScheduleEditor(); } break;
       case "Escape": if (state.selected) { closeDetail(); } break;
       case "/": $("find").hidden = false; $("find").focus(); break;
@@ -6860,7 +8645,9 @@ kbd {
   $("range-next").appendChild(icon("right"));
   $("d-close").appendChild(icon("close"));
   $("d-run").insertBefore(icon("play"), $("d-run").firstChild);
-  $("add-job").insertBefore(icon("plus"), $("add-job").firstChild);
+  ["add-job", "add-any-job", "j-add-py", "j-add-ps1", "j-add-cmd", "j-pre-add", "j-post-add", "j-var-add"].forEach(function (id) {
+    $(id).insertBefore(icon("plus"), $(id).firstChild);
+  });
   Array.prototype.forEach.call(document.querySelectorAll(".icon-btn.dlg-close"), function (b) { b.appendChild(icon("close")); });
   Array.prototype.forEach.call(document.querySelectorAll(".dlg-close"), function (b) {
     b.addEventListener("click", function () { b.closest("dialog").close(); });
@@ -6885,17 +8672,46 @@ kbd {
   });
 
   $("d-close").addEventListener("click", closeDetail);
-  $("d-run").addEventListener("click", function () { if (state.selected) { startRun(state.selected); } });
+  $("d-run").addEventListener("click", function () { if (state.selected) { runJob(state.selected); } });
   $("d-edit").addEventListener("click", openScheduleEditor);
   $("d-edit-job").addEventListener("click", editJob);
   $("d-delete-job").addEventListener("click", deleteJob);
   $("picker").addEventListener("input", queuePreview);
   $("s-mode").addEventListener("change", syncPicker);
+  $("s-mode").addEventListener("change", schedModeChanged);
+  $("s-mode").addEventListener("change", schedDialogModeChanged);
+  $("s-period").addEventListener("change", function () { $("s-period-note").hidden = true; });
+  $("settings-open").addEventListener("click", openSettings);
+  $("settingsform").addEventListener("submit", saveSettings);
+  $("settings-dialog").addEventListener("close", function () { settingsEdit = null; });
+  $("sched-dialog").addEventListener("close", function () { schedState = null; });
   $("s-time-add").addEventListener("click", function () { addTimeRow(""); syncPicker(); });
   $("sched").addEventListener("submit", saveSchedule);
-  $("add-job").addEventListener("click", addJob);
-  $("j-pick").addEventListener("click", addScripts);
-  $("job-dialog").addEventListener("close", function () { state.editing = null; });
+  $("add-job").addEventListener("click", addPythonJob);
+  $("add-any-job").addEventListener("click", function () { openJobEditor(null); });
+  $("j-name").addEventListener("input", function () {
+    if (editor && !editor.id && !editor.idTouched) { $("j-id").value = proposeId($("j-name").value.trim()); }
+  });
+  $("j-id").addEventListener("input", function () { if (editor) { editor.idTouched = true; } });
+  $("j-cwd").addEventListener("change", function () {
+    formSteps.forEach(function (item) {
+      if (item.kind === "py" && !item.cwd.trim()) { item.options = null; loadOptions(item); renderArgs(item); }
+    });
+  });
+  $("j-cwd-pick").addEventListener("click", pickFolder);
+  $("j-sched-change").addEventListener("click", changeSchedule);
+  $("j-period").addEventListener("change", function () { $("j-period-note").hidden = true; });
+  $("j-add-py").addEventListener("click", function () { addScripts("py"); });
+  $("j-add-ps1").addEventListener("click", function () { addScripts("ps1"); });
+  $("j-add-cmd").addEventListener("click", addCommand);
+  $("j-pre-add").addEventListener("click", function () { addCheck("pre"); });
+  $("j-post-add").addEventListener("click", function () { addCheck("post"); });
+  $("j-var-add").addEventListener("click", function () {
+    formVars.push({ key: "", value: "" });
+    renderVars();
+    $("j-vars").lastElementChild.querySelector("input").focus();
+  });
+  $("job-dialog").addEventListener("close", function () { state.editing = null; editor = null; formSteps = []; });
   $("jobform").addEventListener("submit", saveJob);
   $("c-ok").addEventListener("click", function () { $("confirm-dialog").close("ok"); });
   $("c-cancel").addEventListener("click", function () { $("confirm-dialog").close(""); });
@@ -6934,16 +8750,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 from control_center.checks import CheckResult, cached_hasher, evaluate_pre
-from control_center.config import (
-    UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
-)
+from control_center.config import Config, Job, Schedule
 from control_center.periods import (
     attempts_on, day_target, is_attempt_day, next_attempt, nth_business_day,
     period_start,
 )
 from control_center.platform import Platform
 from control_center.state import RunRecord, StateStore
-from control_center.ui_jobs import page_job
 
 
 @dataclass
@@ -7163,10 +8976,6 @@ class JobStatus:
     # Start of the newest no_new_data attempt, shown under `last` when newer.
     last_check: datetime | None = None
     source: str = "jobs.toml"
-    script: str = ""  # page jobs: the (first) script path and its arguments
-    args: str = ""
-    # page jobs: every script in run order, as {"path", "args"}
-    scripts: list[dict] = field(default_factory=list)
     pause_seconds: int = 0  # wait before each step after the first
     # The board: every kept run, newest first, and the attempts ahead.
     recent: list[RunRecord] = field(default_factory=list)
@@ -7200,9 +9009,6 @@ class JobStatus:
             "last_check": (self.last_check.isoformat(timespec="seconds")
                            if self.last_check else None),
             "source": self.source,
-            "script": self.script,
-            "args": self.args,
-            "scripts": self.scripts,
             "pause_seconds": self.pause_seconds,
             "recent": [brief_run(r) for r in self.recent],
             "upcoming": [a.isoformat(timespec="seconds")
@@ -7256,19 +9062,6 @@ def _step_fields(job: Job, latest: RunRecord | None) -> dict:
     }
 
 
-def _page_fields(job: Job) -> dict:
-    """script/args of a page job; empty for every other job (a hand-edited
-    job in jobs.ui.toml is not in page form and shows no script)."""
-    if job.source != UI_JOBS_FILE:
-        return {}
-    try:
-        pj = page_job(job)
-    except ConfigError:
-        return {}
-    return {"script": pj.script, "args": pj.args,
-            "scripts": [{"path": s.path, "args": s.args} for s in pj.scripts]}
-
-
 def job_statuses(cfg: Config, store: StateStore, platform: Platform,
                  now: datetime) -> list[JobStatus]:
     out = []
@@ -7297,374 +9090,76 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             recent=runs,
             upcoming=upcoming_runs(job, runs, now, cfg.settings.holidays),
             **_step_fields(job, running or last),
-            **_page_fields(job),
         ))
     cache.flush()
     return out
 '''
 
-FILES['control_center/ui_jobs.py'] = r'''"""Jobs added on the page, kept in jobs.ui.toml: one Python script, or
-several that run one after another (each only when the one before succeeded).
+FILES['control_center/testmode.py'] = r'''"""Test install: a second copy of the app next to the live one.
 
-The page owns that file. Every write regenerates it from the page jobs in a
-fixed layout, validates the result by loading the whole configuration from
-a temp file, copies the previous file to a backup and only then replaces it.
+A file TEST_INSTALL in the app folder switches it on. The test install must
+never register, list or delete Task Scheduler tasks (the live install owns the
+CC- tasks and would lose them) and never create the startup shortcut.
 """
 from __future__ import annotations
 
-import os
-import re
-import shutil
-from dataclasses import dataclass, replace
-from datetime import datetime
 from pathlib import Path
 
-from control_center.config import (
-    MAX_PAUSE_SECONDS, UI_JOBS_FILE, Config, ConfigError, Job, Schedule,
-    format_schedule, load_config,
-)
-from control_center.state import _write_atomic
-
-KEEP_BACKUPS = 20
-MAX_SCRIPTS = 20  # scripts in one page job
-MONTHLY_KINDS = frozenset({"day", "business_day"})
-# Placeholder expansion at load time would change these (% { }); a quote
-# would end the quoted script path in the command.
-SCRIPT_BAD_CHARS = '%{}"'
-# ... and cmd.exe would act on & | < > ^.
-ARGS_BAD_CHARS = "{}%&|<>^"
-CMD_RE = re.compile(r'python "(?P<script>[^"]*)"(?: (?P<args>.*))?',
-                    re.DOTALL)
-BACKUP_RE = re.compile(r"jobs\.ui-(\d{8}-\d{6})(?:-(\d+))?\.toml")
-HEADER = ("# jobs.ui.toml - written by the Control Center page; hand-added "
-          "comments are not kept.\n")
+TEST_MARKER = "TEST_INSTALL"
 
 
-class UiFileConflict(ConfigError):
-    """The request cannot be applied to jobs.ui.toml as it stands (broken
-    file, job owned by jobs.toml, hand-edited job); the caller maps it to
-    409."""
+def is_test_install(app_dir: Path) -> bool:
+    return (Path(app_dir) / TEST_MARKER).is_file()
 
 
-@dataclass(frozen=True)
-class Script:
-    path: str  # real absolute path, {projects} expanded
-    args: str = ""
+class NoTaskPlatform:
+    """Wraps a Platform; task and shortcut calls do nothing, the rest
+    delegates."""
 
+    def __init__(self, inner):
+        self._inner = inner
 
-@dataclass(frozen=True)
-class PageJob:
-    id: str
-    name: str
-    script: str  # the first (or only) script; real absolute path
-    args: str
-    schedule: Schedule
-    more: tuple[Script, ...] = ()  # further scripts, run in this order
-    pause_seconds: int = 0  # wait before each script after the first
+    def register_task(self, spec) -> None:
+        return None
 
-    @property
-    def scripts(self) -> tuple[Script, ...]:
-        return (Script(self.script, self.args),) + self.more
+    def delete_task(self, name: str) -> None:
+        return None
 
+    def list_tasks(self, prefix: str) -> list[str]:
+        return []
 
-def page_job(job: Job) -> PageJob:
-    """Split the steps of a page job back into scripts and arguments."""
-    scripts = []
-    for step in job.steps:
-        m = CMD_RE.fullmatch(step.cmd)
-        if m is None:
-            raise UiFileConflict(
-                f"job '{job.id}': not a page job (every step must be "
-                "'python \"<script>\" [arguments]')")
-        scripts.append(Script(m.group("script"), m.group("args") or ""))
-    first = scripts[0]
-    return PageJob(job.id, job.name, first.path, first.args, job.schedule,
-                   tuple(scripts[1:]), job.pause_seconds)
+    def create_startup_shortcut(self, *args, **kwargs) -> None:
+        return None
 
-
-def make_id(stem: str, taken: set[str]) -> str:
-    """A job id from a file stem, unique among `taken`."""
-    base = re.sub(r"[^a-z0-9_-]", "_", stem.lower()).strip("_") or "job"
-    low = {t.lower() for t in taken}  # Task Scheduler/NTFS ignore case
-    if base not in low:
-        return base
-    n = 2
-    while f"{base}_{n}" in low:
-        n += 1
-    return f"{base}_{n}"
-
-
-def validate(script: str, name: str, args: str) -> None:
-    """Raise ConfigError unless the page may save this one-script job."""
-    validate_name(name)
-    validate_script(script, args)
-
-
-def validate_name(name: str) -> None:
-    if not name.strip():
-        raise ConfigError("name must not be empty")
-    _no_control_chars("name", name)
-    if "\n" in name or "\r" in name:
-        raise ConfigError("name must be a single line")
-
-
-def _no_control_chars(label: str, text: str) -> None:
-    if any((ord(c) < 0x20 and c not in "\t\r\n") or ord(c) == 0x7F
-           for c in text):
-        raise ConfigError(f"{label} must not contain control characters")
-
-
-def validate_script(script: str, args: str) -> None:
-    """Raise ConfigError unless the page may save this script with these
-    arguments."""
-    if not Path(script).is_absolute():
-        raise ConfigError(f"script must be an absolute path: {script}")
-    if not script.lower().endswith(".py"):
-        raise ConfigError(f"script must be a .py file: {script}")
-    bad = sorted({c for c in script if c in SCRIPT_BAD_CHARS})
-    if bad:
-        raise ConfigError(
-            f"script path must not contain {' '.join(bad)}: {script}")
-    if not Path(script).is_file():
-        raise ConfigError(f"script not found: {script}")
-    _no_control_chars("arguments", args)
-    if "\n" in args or "\r" in args:
-        raise ConfigError("arguments must be a single line")
-    bad = sorted({c for c in args if c in ARGS_BAD_CHARS})
-    if bad:
-        raise ConfigError(
-            f"arguments must not contain {' '.join(bad)} (the placeholder "
-            "expansion or cmd.exe would change them)")
-
-
-# ---------------------------------------------------------------- render
-
-def _toml_str(s: str) -> str:
-    """A TOML string that tomllib reads back as exactly `s`."""
-    if not any(c == "'" or ord(c) < 0x20 or ord(c) == 0x7F for c in s):
-        return f"'{s}'"
-    out = []
-    for c in s:
-        if c in '"\\':
-            out.append("\\" + c)
-        elif c == "\t":
-            out.append("\\t")
-        elif c == "\n":
-            out.append("\\n")
-        elif c == "\r":
-            out.append("\\r")
-        elif ord(c) < 0x20 or ord(c) == 0x7F:
-            out.append(f"\\u{ord(c):04X}")
-        else:
-            out.append(c)
-    return '"' + "".join(out) + '"'
-
-
-def _with_placeholder(path: str, projects: str) -> str:
-    """`path` written as {projects}... when it lies in that folder."""
-    path = os.path.normpath(path)
-    proj = os.path.normpath(projects)
-    key, proj_key = os.path.normcase(path), os.path.normcase(proj)
-    if key == proj_key:
-        return "{projects}"
-    head = proj_key if proj_key.endswith(os.sep) else proj_key + os.sep
-    if not key.startswith(head):
-        return path
-    rest = path[len(head):]
-    # {projects} expands to the setting as written; add the separator only
-    # when the setting does not end with one.
-    sep = "" if projects.endswith(("\\", "/")) else os.sep
-    return "{projects}" + sep + rest
-
-
-def render(jobs: list[PageJob], projects: str) -> str:
-    """The whole jobs.ui.toml for these jobs."""
-    blocks = [HEADER]
-    for j in jobs:
-        scripts = j.scripts
-        several = len(scripts) > 1
-        cwd = _with_placeholder(os.path.dirname(j.script), projects)
-        period = "month" if j.schedule.kind in MONTHLY_KINDS else "day"
-        steps, used = [], set()
-        for s in scripts:
-            script = _with_placeholder(s.path, projects)
-            cmd = f'python "{script}"' + (f" {s.args}" if s.args else "")
-            # Step names are the keys of the per-step durations: keep them
-            # apart when two scripts share a file name.
-            base = "Run " + os.path.basename(s.path)
-            step_name, n = base, 1
-            while step_name in used:
-                n += 1
-                step_name = f"{base} ({n})"
-            used.add(step_name)
-            # Each script runs in its own folder, as a one-script job does.
-            own = (f", cwd = "
-                   f"{_toml_str(_with_placeholder(os.path.dirname(s.path), projects))}"
-                   if several else "")
-            steps.append(f"  {{ name = {_toml_str(step_name)}, "
-                         f"cmd = {_toml_str(cmd)}{own} }},\n")
-        pause = (f"pause_seconds = {j.pause_seconds}\n"
-                 if several and j.pause_seconds else "")
-        blocks.append(
-            "\n[[job]]\n"
-            f"id       = {_toml_str(j.id)}\n"
-            f"name     = {_toml_str(j.name)}\n"
-            f"cwd      = {_toml_str(cwd)}\n"
-            f"period   = '{period}'\n"
-            f"schedule = {format_schedule(j.schedule)}\n"
-            + pause +
-            "steps = [\n" + "".join(steps) + "]\n")
-    return "".join(blocks)
-
-
-# ---------------------------------------------------------------- writes
-
-def _page_jobs(cfg: Config) -> list[PageJob]:
-    if cfg.ui_error:
-        raise UiFileConflict(f"fix jobs.ui.toml first: {cfg.ui_error}")
-    return [page_job(j) for j in cfg.jobs if j.source == UI_JOBS_FILE]
-
-
-def _index(cfg: Config, jobs: list[PageJob], job_id: str) -> int:
-    for i, j in enumerate(jobs):
-        if j.id == job_id:
-            return i
-    if any(j.id == job_id for j in cfg.jobs):
-        raise UiFileConflict(f"job '{job_id}' is defined in jobs.toml")
-    raise KeyError(job_id)
-
-
-def _backup(ui_path: Path, backup_dir: Path) -> None:
-    """Copy the current file to backup_dir; keep the newest KEEP_BACKUPS."""
-    if not ui_path.exists():
-        return
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    # A copy in the same second gets the next suffix after the highest one
-    # present, so it always sorts as the newest (even after pruning).
-    n = 1 + max((key[1] for key, _ in _backups(backup_dir)
-                 if key[0] == stamp), default=0)
-    suffix = "" if n == 1 else f"-{n}"
-    shutil.copyfile(ui_path, backup_dir / f"jobs.ui-{stamp}{suffix}.toml")
-    for _, p in _backups(backup_dir)[:-KEEP_BACKUPS]:
-        p.unlink()
-
-
-def _backups(backup_dir: Path) -> list[tuple[tuple[str, int], Path]]:
-    """Backup files, oldest first, keyed by (stamp, suffix number)."""
-    found = []
-    for p in backup_dir.iterdir():
-        m = BACKUP_RE.fullmatch(p.name)
-        if m:
-            found.append(((m.group(1), int(m.group(2) or 1)), p))
-    return sorted(found)
-
-
-def _save(cfg: Config, jobs: list[PageJob], backup_dir: Path) -> None:
-    ui_path = cfg.path.with_name(UI_JOBS_FILE)
-
-    def verify(tmp: Path) -> None:
-        loaded = load_config(cfg.path, ui_path=tmp)
-        if loaded.ui_error:
-            raise ConfigError(f"not saved - {loaded.ui_error}")
-        _backup(ui_path, Path(backup_dir))
-
-    _write_atomic(ui_path, render(jobs, cfg.settings.projects), verify=verify)
-
-
-def _checked(job: PageJob) -> PageJob:
-    """`job` when the page may save it; raises ConfigError otherwise."""
-    validate_name(job.name)
-    if len(job.scripts) > MAX_SCRIPTS:
-        raise ConfigError(f"a job may run at most {MAX_SCRIPTS} scripts")
-    for s in job.scripts:
-        validate_script(s.path, s.args)
-    pause = job.pause_seconds
-    if (isinstance(pause, bool) or not isinstance(pause, int)
-            or not 0 <= pause <= MAX_PAUSE_SECONDS):
-        raise ConfigError("the wait between scripts must be a whole number "
-                          f"of seconds, 0..{MAX_PAUSE_SECONDS}")
-    return job
-
-
-def add_job(cfg: Config, script: str, name: str, args: str,
-            schedule: Schedule, backup_dir: Path, *,
-            more: tuple[Script, ...] = (), pause_seconds: int = 0) -> str:
-    """Add a page job; returns its new id. `more` are further scripts that
-    run after `script`, each only when the one before succeeded."""
-    jobs = _page_jobs(cfg)
-    job_id = make_id(Path(script).stem, {j.id for j in cfg.jobs})
-    job = _checked(PageJob(job_id, name, script, args, schedule,
-                           tuple(more), pause_seconds))
-    _save(cfg, jobs + [job], backup_dir)
-    return job_id
-
-
-def update_job(cfg: Config, job_id: str, script: str, name: str, args: str,
-               schedule: Schedule, backup_dir: Path, *,
-               more: tuple[Script, ...] = (), pause_seconds: int = 0) -> None:
-    """Replace everything of a page job but its id."""
-    jobs = _page_jobs(cfg)
-    i = _index(cfg, jobs, job_id)
-    jobs[i] = _checked(PageJob(job_id, name, script, args, schedule,
-                               tuple(more), pause_seconds))
-    _save(cfg, jobs, backup_dir)
-
-
-def update_schedule(cfg: Config, job_id: str, schedule: Schedule,
-                    backup_dir: Path) -> None:
-    """Change only the schedule (and with it the period) of a page job."""
-    jobs = _page_jobs(cfg)
-    i = _index(cfg, jobs, job_id)
-    jobs[i] = replace(jobs[i], schedule=schedule)
-    _save(cfg, jobs, backup_dir)
-
-
-def delete_job(cfg: Config, job_id: str, backup_dir: Path) -> None:
-    """Remove a page job from jobs.ui.toml."""
-    jobs = _page_jobs(cfg)
-    del jobs[_index(cfg, jobs, job_id)]
-    _save(cfg, jobs, backup_dir)
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
 '''
 
-FILES['jobs.example.toml'] = r'''# Control Center job definitions. Copy to jobs.toml (not tracked) and adjust.
-#
-# - Paths may use {projects}, {conda_python}, {onedrive}; %NAME% expands from
-#   the environment. {onedrive} is OneDriveCommercial, else OneDrive.
-# - Keep `schedule` on ONE line per job: the UI rewrites exactly that line.
-# - Output paths in the checks below are taken from each project's README and
-#   MUST be confirmed against the project before the first real run.
-# - No recursive globs ('**'): only '*' and '?' within one folder.
-# - Steps run in order; a step starts only when the one before succeeded.
-#   Optional per job: pause_seconds = 10 waits that long before each step
-#   after the first (a network drive may need a moment to show new files).
-#   Optional per step: cwd = '...' runs that step in another folder.
+FILES['jobs.example.toml'] = r'''# jobs.toml - written by the Control Center page; edit jobs in the page.
 
 [settings]
-# `projects` must be a drive-letter path (X:\...), not a UNC path (\\server\...):
-# steps run through cmd.exe, which cannot use a UNC working directory.
 projects   = 'X:\path\to\Projects'
 conda_root = '%LOCALAPPDATA%\Anaconda'
-conda_env  = 'Analytics'          # {conda_python} = <conda_root>\envs\<conda_env>\python.exe
+conda_env  = 'Analytics'
 remind_at  = '08:30'
-port       = 8790                 # CPLAN itself uses 8780
-holidays   = []                   # optional, 'YYYY-MM-DD'; business days are Mon-Fri minus these
+port       = 8790
+holidays   = []
 
 [[job]]
 id       = 'cplan'
 name     = 'CPLAN daily'
-group    = 'cplan'                # jobs in one group never run at the same time
+group    = 'cplan'
 cwd      = '{projects}\cplan\postgres'
-period   = 'day'                  # day | month: one success per period is enough
+period   = 'day'
 schedule = { days = 'business', times = ['07:30', '09:00', '11:00'] }
 vars     = { CPLAN_PYTHON = '{conda_python}' }
 steps = [
   { name = 'Check files', cmd = 'check.ps1', expect_output = 'RESULT: all files current' },
-  { name = 'Refresh',     cmd = 'refresh.ps1 -NoStudio' },
-  { name = 'Agent pack',  cmd = 'agentpack.ps1 -NoOpen' },
+  { name = 'Refresh', cmd = 'refresh.ps1 -NoStudio' },
+  { name = 'Agent pack', cmd = 'agentpack.ps1 -NoOpen' },
 ]
 pre = [
-  { check = 'new_file',    glob = '{onedrive}\Projekte\CPLAN\Input\*CommunicationActivities*.csv', kind = 'input' },
+  { check = 'new_file', glob = '{onedrive}\Projekte\CPLAN\Input\*CommunicationActivities*.csv', kind = 'input' },
   { check = 'files_local', glob = '{onedrive}\Projekte\CPLAN\Input\*CommunicationActivities*.csv' },
 ]
 post = [
@@ -7672,6 +9167,7 @@ post = [
   { check = 'modified', glob = '{onedrive}\Projekte\CPLAN\Output\agent-builder\upload\*' },
 ]
 follow_up = 'Re-paste into Agent Builder only if instructions.md, description.txt or starter-prompts.md changed.'
+notes = 'Jobs in one group (here cplan and cplan_stop) never run at the same time.'
 
 [[job]]
 id       = 'geduld'
@@ -7679,22 +9175,24 @@ name     = 'GEDULD monthly'
 cwd      = '{projects}\SearchAnalytics'
 period   = 'month'
 schedule = { days = 'business', times = ['18:00'] }
-remind_from_day = 5               # reminder from the 5th if still not done
+remind_from_day = 5
 steps = [
   { name = 'Profile export', cmd = 'python scripts\profile_geduld_xlsx.py --rename --no-open' },
   { name = 'Process history', cmd = 'python scripts\process_hr_history.py' },
   { name = 'Build dashboard', cmd = 'python scripts\build_standalone_dashboard.py' },
 ]
 pre = [
-  # name_period: the month a file holds, read from its name after step 1
-  # renamed it (GEDULD_2026_11_30.xlsx -> 2026-11). The month counts as done
-  # only once a file of that month was processed.
   { check = 'new_file', glob = 'mappings\Geduld\*.xlsx', kind = 'input', name_period = 'GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})' },
 ]
 post = [
   { check = 'modified', path = 'output\hr_history.parquet' },
   { check = 'modified', path = 'output\hr_dashboard_standalone.html' },
 ]
+notes = """
+reminder from the 5th if still not done
+name_period: the month a file holds, read from its name after step 1
+renamed it (GEDULD_2026_11_30.xlsx -> 2026-11). The month counts as done
+only once a file of that month was processed."""
 
 [[job]]
 id       = 'brightcove'
@@ -7703,22 +9201,23 @@ cwd      = '{projects}\brightcove_ori'
 period   = 'month'
 schedule = { business_day = 1, times = ['18:00'] }
 steps = [
-  { name = 'CMS metadata',    cmd = 'python UnifiedPipeline\scripts\1_cms_metadata.py' },
-  { name = 'Last viewed',     cmd = 'python UnifiedPipeline\scripts\2_dt_last_viewed.py' },
+  { name = 'CMS metadata', cmd = 'python UnifiedPipeline\scripts\1_cms_metadata.py' },
+  { name = 'Last viewed', cmd = 'python UnifiedPipeline\scripts\2_dt_last_viewed.py' },
   { name = 'Daily analytics', cmd = 'python UnifiedPipeline\scripts\3_daily_analytics_bulk.py' },
-  { name = 'Combine output',  cmd = 'python UnifiedPipeline\scripts\4_combine_output.py' },
-  { name = 'To parquet',      cmd = 'python UnifiedPipeline\scripts\5_to_parquet.py' },
-  # If your pipeline has UnifiedPipeline\scripts\build_standalone.py, add:
-  # { name = 'Build dashboard', cmd = 'python UnifiedPipeline\scripts\build_standalone.py' },
-  # and check UnifiedPipeline\output\brightcove_dashboard_standalone.html in post.
+  { name = 'Combine output', cmd = 'python UnifiedPipeline\scripts\4_combine_output.py' },
+  { name = 'To parquet', cmd = 'python UnifiedPipeline\scripts\5_to_parquet.py' },
 ]
 pre = [
-  { check = 'exists',         path = 'secrets.json' },
+  { check = 'exists', path = 'secrets.json' },
   { check = 'http_reachable', url = 'https://cms.api.brightcove.com/v1/accounts' },
 ]
 post = [
   { check = 'modified', glob = 'UnifiedPipeline\output\parquet\facts\*.parquet' },
 ]
+notes = """
+If your pipeline has UnifiedPipeline\\scripts\\build_standalone.py, add:
+{ name = 'Build dashboard', cmd = 'python UnifiedPipeline\\scripts\\build_standalone.py' },
+and check UnifiedPipeline\\output\\brightcove_dashboard_standalone.html in post."""
 
 [[job]]
 id       = 'cplan_stop'
@@ -7736,7 +9235,13 @@ steps = [
 NEVER_OVERWRITE = {"jobs.toml"}
 
 
+TEST_NOTE = ("Test install: never registers Task Scheduler tasks or the "
+             "startup shortcut. Delete this file to make it a live install.")
+
+
 def main(argv):
+    test = "--test" in argv
+    argv = [a for a in argv if a != "--test"]
     target = Path(argv[0]) if argv else Path(__file__).resolve().parent
     target.mkdir(parents=True, exist_ok=True)
     for key, text in sorted(FILES.items()):
@@ -7757,6 +9262,15 @@ def main(argv):
     launcher = target / "control-center.cmd"
     launcher.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii", "replace"))
     print("wrote", launcher)
+    if test:
+        (target / "TEST_INSTALL").write_text(TEST_NOTE + "\n", encoding="ascii")
+        print("wrote", target / "TEST_INSTALL")
+        print()
+        print("Test install, next steps, in", target)
+        print("  copy jobs.toml and jobs.ui.toml from the live folder here")
+        print("  control-center.cmd serve    (serves on the live port + 1; "
+              "schedules are off)")
+        return 0
     print()
     print("Next steps, in", target)
     print("  control-center.cmd init     (creates jobs.toml and the sign-in shortcut)")

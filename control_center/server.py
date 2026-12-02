@@ -9,16 +9,18 @@ import threading
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Callable
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from control_center import script_args, ui_jobs
+from control_center import config_doc, script_args
 from control_center.config import (
-    UI_JOBS_FILE, Config, ConfigError, Schedule, load_config, parse_schedule,
-    save_schedule,
+    Config, ConfigError, Schedule, _decode, _schedule_table, expand,
+    is_page_owned, load_config, parse_schedule, placeholder_context,
 )
+from control_center.config_doc import Doc, VersionConflict
 from control_center.periods import next_attempt
-from control_center.platform import Platform
-from control_center.scheduler import sync_job
+from control_center.platform import PICK_FILTERS, Platform
+from control_center.scheduler import sync_job, sync_remind
 from control_center.state import StateStore, machine_id
 from control_center.status import (
     UPCOMING_DAYS, duration_stats, job_statuses, schedule_text,
@@ -37,6 +39,10 @@ MAX_BODY = 64 * 1024
 MAX_DRAIN = 1024 * 1024
 TAIL_WINDOW = 256 * 1024
 PREVIEW_RUNS = 5  # next attempts a schedule preview lists
+NOT_CONVERTED = ("jobs.toml has not been converted yet - restart serve to "
+                 "convert it")
+STALE_VERSION = ("jobs.toml changed on disk since the page read it - reload "
+                 "and apply your change again.")
 
 
 class _Reply(Exception):
@@ -217,6 +223,8 @@ class _Handler(BaseHTTPRequestHandler):
         if method == "GET":
             if segs == ["api", "jobs"]:
                 return self._jobs()
+            if segs == ["api", "config"]:
+                return self._get_config()
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "runs":
                 return self._job_runs(segs[2])
@@ -233,22 +241,27 @@ class _Handler(BaseHTTPRequestHandler):
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
             if segs == ["api", "pick-file"]:
-                return self._pick_file(query.get("multiple") == ["1"])
+                return self._pick_file(query.get("multiple") == ["1"],
+                                       query.get("kind", ["py"])[0])
+            if segs == ["api", "pick-folder"]:
+                return self._pick_folder()
             if segs == ["api", "script-options"]:
                 return self._script_options()
-            if segs == ["api", "ui-jobs"]:
-                return self._ui_job_write(None)
             if segs == ["api", "schedule", "preview"]:
                 return self._schedule_preview()
+            if segs == ["api", "config", "jobs"]:
+                return self._add_job()
         elif method == "PUT":
-            if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
-                return self._ui_job_write(segs[2])
+            if len(segs) == 4 and segs[:3] == ["api", "config", "jobs"]:
+                return self._replace_job(segs[3])
+            if segs == ["api", "config", "settings"]:
+                return self._put_settings()
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "schedule":
                 return self._put_schedule(segs[2])
         elif method == "DELETE":
-            if len(segs) == 3 and segs[:2] == ["api", "ui-jobs"]:
-                return self._ui_job_delete(segs[2])
+            if len(segs) == 4 and segs[:3] == ["api", "config", "jobs"]:
+                return self._delete_job(segs[3])
         raise _error(404, "not found")
 
     def _jobs(self) -> dict:
@@ -256,19 +269,26 @@ class _Handler(BaseHTTPRequestHandler):
         now = srv.now()
         # last day the listing plans attempts for (JobStatus.upcoming)
         horizon = (now.date() + timedelta(days=UPCOMING_DAYS)).isoformat()
+        conv = srv.conversion
+        mode = {"test_install": bool(srv.test_install),
+                "conversion": None if conv is None else {
+                    "state": conv.state, "message": conv.message,
+                    "backups": list(conv.backups)}}
+        if conv is not None and getattr(conv, "logged", ""):
+            mode["conversion"]["logged"] = conv.logged  # read from the log
         try:
             cfg = self._config()
         except ConfigError as e:
             return {"jobs": [], "now": now.isoformat(timespec="seconds"),
                     "config_error": str(e), "ui_error": None, "holidays": [],
-                    "horizon": horizon}
+                    "horizon": horizon, **mode}
         jobs = job_statuses(cfg, srv.store, srv.platform, now)
         return {"jobs": [j.to_dict() for j in jobs],
                 "now": now.isoformat(timespec="seconds"),
                 "config_error": None, "ui_error": cfg.ui_error,
                 "holidays": sorted(d.isoformat()
                                    for d in cfg.settings.holidays),
-                "horizon": horizon}
+                "horizon": horizon, **mode}
 
     def _schedule_preview(self) -> dict:
         """What a schedule would do, without saving it: its text and the
@@ -352,169 +372,270 @@ class _Handler(BaseHTTPRequestHandler):
         raise _Reply(202, {"cancel_requested": True})
 
     def _put_schedule(self, job_id: str) -> dict:
-        cfg = self._require_job(job_id)
-        sched = _schedule_from_body(self._body_json())
-        page = cfg.job(job_id).source == UI_JOBS_FILE
-        if page:
-            def write(cfg: Config) -> None:
-                ui_jobs.update_schedule(cfg, job_id, sched, self._backup_dir())
-        else:
-            def write(cfg: Config) -> None:
-                save_schedule(cfg.path, job_id, sched)
-        out = self._write_and_sync(write, "jobs.ui.toml" if page
-                                   else "jobs.toml", job_id)
+        """The board's schedule dialog: a new schedule and period for one
+        job, written through the doc like every other page write."""
+        body = self._body_json()
+        version = _version_of(body)
+        period = body.get("period")
+        if not isinstance(period, str):
+            raise _error(400, "period must be text (day or month)")
+        sched = _schedule_from_body(body)
+        value = "manual" if sched.kind == "manual" else _schedule_table(sched)
+        out = self._doc_write(
+            lambda doc: config_doc.set_schedule(doc, job_id, value, period),
+            version, job_id)
         out["schedule"] = schedule_text(sched)
         return out
 
     def _backup_dir(self) -> Path:
         return self.server.app_dir / "state" / "backup"
 
-    def _write_and_sync(self, write, what: str,
-                        job_id: str | None = None) -> dict:
-        """Run write(cfg) under the schedule lock, then bring the task of
-        the job it changed in line: job_id, or the id write() returns for
-        a new job. Only that task is touched, so the answer does not wait
-        for the others; serve, remind and sync-schedules sync them all.
-        Returns {"sync_error"?}; maps failures to HTTP errors."""
+    # ---------------------------------------------------------- config API
+
+    def _jobs_path(self) -> Path:
+        return self.server.app_dir / "jobs.toml"
+
+    def _not_writable(self) -> str:
+        """Why the page may not write jobs.toml; "" when it may (the file
+        carries the page header, i.e. it was converted). A file that cannot
+        be read or decoded is named as such, not as unconverted."""
+        path = self._jobs_path()
+        try:
+            text = _decode(path, path.read_bytes())
+        except OSError as e:
+            return f"configuration error: {path.name}: cannot read: {e}"
+        except ConfigError as e:
+            return f"configuration error: {e}"
+        if is_page_owned(text):
+            return ""
+        conv = self.server.conversion
+        if conv is not None and conv.message:
+            return conv.message
+        return NOT_CONVERTED
+
+    def _get_config(self) -> dict:
+        """The whole file as written ({projects} unexpanded) plus the
+        version a write must name."""
+        try:
+            doc, version = config_doc.read_doc(self._jobs_path())
+        except ConfigError as e:
+            raise _error(409, f"configuration error: {e}")
+        reason = self._not_writable()
+        return {"doc": doc, "version": version, "writable": not reason,
+                "reason": reason}
+
+    def _add_job(self) -> dict:
+        body = self._body_json()
+        version, job = _version_of(body), _table_of(body, "job")
+        return self._doc_write(lambda doc: config_doc.add_job(doc, job),
+                               version, None)
+
+    def _replace_job(self, job_id: str) -> dict:
+        body = self._body_json()
+        version, job = _version_of(body), _table_of(body, "job")
+        return self._doc_write(
+            lambda doc: config_doc.replace_job(doc, job_id, job),
+            version, job_id)
+
+    def _delete_job(self, job_id: str) -> dict:
+        version = _version_of(self._body_json())
+        return self._doc_write(
+            lambda doc: config_doc.delete_job(doc, job_id), version, job_id)
+
+    def _put_settings(self) -> dict:
+        body = self._body_json()
+        version, settings = _version_of(body), _table_of(body, "settings")
+        return self._doc_write(
+            lambda doc: config_doc.replace_settings(doc, settings),
+            version, None)
+
+    def _doc_write(self, edit: Callable[[Doc], Doc], version: str,
+                   job_id: str | None) -> dict:
+        """Apply `edit` to jobs.toml when the page read `version` of it.
+
+        Everything from the read to the sync runs under the schedule lock,
+        so two page writes cannot interleave between the version check and
+        the replace. Afterwards the task of the changed job (job_id, or the
+        job the edit added) is synced, and CC-remind when remind_at changed;
+        in a test install no Task Scheduler call is made at all.
+        Returns {"version", "id"?, "sync_error"?}; maps failures to HTTP
+        errors."""
         srv = self.server
-        with srv.schedule_lock:  # one rewrite of the job files at a time
+        path = self._jobs_path()
+        with srv.schedule_lock:
+            reason = self._not_writable()
+            if reason:
+                raise _error(409, reason)
             try:
-                cfg = self._config()
+                doc, current = config_doc.read_doc(path)
             except ConfigError as e:
                 raise _error(409, f"configuration error: {e}")
+            if current != version:
+                raise _error(409, STALE_VERSION)
             try:
-                result = write(cfg)
-            except ui_jobs.UiFileConflict as e:
-                raise _error(409, str(e))
+                new = edit(doc)
+            except KeyError:
+                raise _error(404, f"unknown job '{job_id}'")
             except ConfigError as e:
                 raise _error(400, str(e))
-            except KeyError:
-                raise _error(404, "unknown job")
+            try:
+                new_version = config_doc.save(path, new, version,
+                                              self._backup_dir())
+            except VersionConflict:
+                raise _error(409, STALE_VERSION)
+            except ConfigError as e:
+                raise _error(400, str(e))
             except OSError as e:
-                raise _error(500, f"could not write {what}: {e}")
+                raise _error(500, f"could not write jobs.toml: {e}")
+            out: dict = {"version": new_version}
+            if job_id is None:
+                old_ids = {j.get("id") for j in doc["jobs"]}
+                added = [j.get("id") for j in new["jobs"]
+                         if j.get("id") not in old_ids]
+                if added:
+                    job_id = out["id"] = added[0]
             try:
                 cfg = self._config()
             except ConfigError as e:
-                raise _error(409, f"saved, but {what} is now invalid: {e}")
-            out = {} if result is None else {"id": result}
-            try:
-                sync_job(cfg, srv.platform, Path(sys.executable),
-                         srv.app_dir, result if job_id is None else job_id)
-            except RuntimeError as e:
-                out["sync_error"] = str(e)  # saved, but Task Scheduler failed
+                raise _error(409, f"saved, but jobs.toml is now invalid: {e}")
+            if srv.test_install:  # the live install owns the CC- tasks
+                return out
+            # The file is written: any scheduler failure is reported, never
+            # turned into an error answer.
+            python, errors = Path(sys.executable), []
+            if job_id:
+                try:
+                    sync_job(cfg, srv.platform, python, srv.app_dir, job_id)
+                except Exception as e:
+                    errors.append(str(e))
+            if doc["settings"].get("remind_at") \
+                    != new["settings"].get("remind_at"):
+                try:
+                    sync_remind(cfg, srv.platform, python, srv.app_dir)
+                except Exception as e:
+                    errors.append(str(e))
+            if errors:
+                out["sync_error"] = "; ".join(errors)
             return out
 
-    def _pick_file(self, multiple: bool = False) -> dict:
-        """Show the file dialog. With `multiple` several scripts may be
-        chosen; they come back sorted by name ("paths"), as numbered
-        scripts are usually meant to run in that order."""
+    def _optional_body(self) -> dict:
+        """The JSON body, or {} when the request has none."""
+        return self._body_json() if self._body_len else {}
+
+    def _written_for(self, paths: list[str], raw_cwd, settings) -> list[str]:
+        try:
+            return [config_doc.written_path(p, raw_cwd, settings,
+                                            os.environ) for p in paths]
+        except ConfigError as e:
+            raise _error(400, str(e))
+
+    def _picker_context(self):
+        """(Settings or None, the dialog's start folder)."""
+        try:
+            settings = self._config().settings
+        except ConfigError:
+            return None, ""
+        return settings, settings.projects
+
+    def _pick_file(self, multiple: bool = False, kind: str = "py") -> dict:
+        """Show the file dialog (kind: py, ps1 or any). With `multiple`
+        several files may be chosen; they come back sorted by name
+        ("paths"), as numbered scripts are usually meant to run in that
+        order. "written" holds each path as the config should hold it
+        (relative to the body's `cwd` when inside it)."""
+        if kind not in PICK_FILTERS:
+            raise _error(400, "kind must be py, ps1 or any")
+        body = self._optional_body()
+        raw_cwd = body.get("cwd")
+        if raw_cwd is not None and not isinstance(raw_cwd, str):
+            raise _error(400, "cwd must be text")
+        settings, start = self._picker_context()
+        if settings:  # a bad cwd answers 400 before any dialog opens
+            self._written_for(["x"], raw_cwd, settings)
         srv = self.server
         if not srv.pick_lock.acquire(blocking=False):
             raise _error(409, "a file dialog is already open")
         try:
-            try:
-                start = self._config().settings.projects
-            except ConfigError:
-                start = ""
             if multiple:
                 paths = sorted(
-                    srv.platform.pick_files(start),
+                    srv.platform.pick_files(start, kind),
                     key=lambda p: (re.split(r"[\\/]", p)[-1].lower(), p))
             else:
-                path = srv.platform.pick_file(start)
+                path = srv.platform.pick_file(start, kind)
                 paths = [path] if path else []
         finally:
             srv.pick_lock.release()
         if not paths:
             return {"cancelled": True}
-        return {"path": paths[0], "paths": paths}
+        written = (self._written_for(paths, raw_cwd, settings)
+                   if settings else list(paths))
+        return {"path": paths[0], "paths": paths, "written": written}
+
+    def _pick_folder(self) -> dict:
+        """Show the folder dialog. "written" applies the {projects} and
+        absolute rules."""
+        srv = self.server
+        if not srv.pick_lock.acquire(blocking=False):
+            raise _error(409, "a file dialog is already open")
+        try:
+            settings, start = self._picker_context()
+            path = srv.platform.pick_folder(start)
+        finally:
+            srv.pick_lock.release()
+        if not path:
+            return {"cancelled": True}
+        written = (self._written_for([path], None, settings)[0]
+                   if settings else path)
+        return {"path": path, "written": written}
 
     def _script_options(self) -> dict:
         """The argparse options of a script, read from its text (it is not
-        run). An unreadable script has none; the page then offers free
-        text only."""
-        path = self._body_json().get("path")
+        run). Placeholders in the path are expanded ({projects}\\...); a
+        relative path is resolved against the expanded `cwd`. An unreadable
+        script has none; the page then offers free text only."""
+        body = self._body_json()
+        path, raw_cwd = body.get("path"), body.get("cwd")
         if not isinstance(path, str) or not path:
             raise _error(400, "path must be text")
-        if not Path(path).is_absolute() or not path.lower().endswith(".py"):
-            raise _error(400, "path must be an absolute .py path")
+        if not path.lower().endswith(".py"):
+            raise _error(400, "path must be a .py path")
+        if "{" in path or "%" in path:
+            try:
+                ctx = placeholder_context(self._config().settings)
+                path = expand(path, ctx, os.environ, "path")
+            except ConfigError as e:
+                raise _error(400, str(e))
+        if not Path(path).is_absolute():
+            if not isinstance(raw_cwd, str) or not raw_cwd:
+                raise _error(400, "a relative path needs cwd")
+            try:
+                ctx = placeholder_context(self._config().settings)
+                cwd = expand(raw_cwd, ctx, os.environ, "cwd")
+            except ConfigError as e:
+                raise _error(400, str(e))
+            if not Path(cwd).is_absolute():
+                raise _error(400, "cwd must be an absolute path")
+            path = str(Path(cwd) / path)
         try:
             return script_args.script_options(Path(path))
         except OSError as e:
             return {"options": [], "subcommands": False,
                     "error": f"could not read the script: {e}"}
 
-    def _ui_target(self, job_id: str) -> None:
-        """409 unless job_id can be changed through jobs.ui.toml; 404 when
-        no such job exists."""
-        try:
-            cfg = self._config()
-        except ConfigError as e:
-            raise _error(409, f"configuration error: {e}")
-        if cfg.ui_error:
-            raise _error(409, f"fix jobs.ui.toml first: {cfg.ui_error}")
-        try:
-            job = cfg.job(job_id)
-        except ConfigError:
-            raise _error(404, f"unknown job '{job_id}'")
-        if job.source != UI_JOBS_FILE:
-            raise _error(409, f"job '{job_id}' is defined in jobs.toml")
 
-    def _ui_job_write(self, job_id: str | None) -> dict:
-        """POST (job_id None) adds a page job, PUT replaces one."""
-        body = self._body_json()
-        if job_id is not None:
-            self._ui_target(job_id)
-        name = body.get("name")
-        if not isinstance(name, str):
-            raise _error(400, "name must be text")
-        # One script as {path, args}, or several as {scripts: [{path, args}]}.
-        raw = body.get("scripts")
-        if raw is None:
-            raw = [{"path": body.get("path"), "args": body.get("args", "")}]
-        if not isinstance(raw, list) or not raw:
-            raise _error(400, "scripts must be a non-empty list")
-        scripts = []
-        for item in raw:
-            if not isinstance(item, dict) \
-                    or not isinstance(item.get("path"), str):
-                raise _error(400, "path must be text")
-            if not isinstance(item.get("args", ""), str):
-                raise _error(400, "args must be text")
-            scripts.append(ui_jobs.Script(item["path"], item.get("args", "")))
-        pause = body.get("pause_seconds", 0)
-        if isinstance(pause, bool) or not isinstance(pause, int):
-            raise _error(400, "pause_seconds must be a whole number")
-        first, more = scripts[0], tuple(scripts[1:])
-        sched_body = body.get("schedule")
-        if not isinstance(sched_body, dict):
-            raise _error(400, "schedule must be an object")
-        sched = _schedule_from_body(sched_body)
+def _version_of(body: dict) -> str:
+    """The version of jobs.toml a write body names; 400 when missing."""
+    version = body.get("version")
+    if not isinstance(version, str) or not version:
+        raise _error(400, "version must be text - reload the page")
+    return version
 
-        def write(cfg: Config):
-            if cfg.ui_error:
-                raise ui_jobs.UiFileConflict(
-                    f"fix jobs.ui.toml first: {cfg.ui_error}")
-            if job_id is None:
-                return ui_jobs.add_job(cfg, first.path, name, first.args,
-                                       sched, self._backup_dir(), more=more,
-                                       pause_seconds=pause)
-            ui_jobs.update_job(cfg, job_id, first.path, name, first.args,
-                               sched, self._backup_dir(), more=more,
-                               pause_seconds=pause)
-            return job_id
 
-        return self._write_and_sync(write, "jobs.ui.toml")
-
-    def _ui_job_delete(self, job_id: str) -> dict:
-        self._ui_target(job_id)
-
-        def write(cfg: Config):
-            ui_jobs.delete_job(cfg, job_id, self._backup_dir())
-
-        out = self._write_and_sync(write, "jobs.ui.toml", job_id)
-        out["deleted"] = job_id
-        return out
+def _table_of(body: dict, key: str) -> dict:
+    value = body.get(key)
+    if not isinstance(value, dict):
+        raise _error(400, f"{key} must be an object")
+    return value
 
 
 def _schedule_from_body(body: dict) -> Schedule:
@@ -543,8 +664,11 @@ class ControlCenterServer(ThreadingHTTPServer):
     allow_reuse_address = False  # a second serve on the port must fail
 
     def __init__(self, address, handler, app_dir: Path, platform: Platform,
-                 store: StateStore, now):
+                 store: StateStore, now, test_install: bool = False,
+                 conversion=None):
         super().__init__(address, handler)
+        self.test_install = test_install
+        self.conversion = conversion
         self.app_dir = app_dir
         self.platform = platform
         self.store = store
@@ -554,11 +678,12 @@ class ControlCenterServer(ThreadingHTTPServer):
 
 
 def make_server(app_dir: Path, platform: Platform, port: int | None = None,
-                now=datetime.now) -> ThreadingHTTPServer:
+                now=datetime.now, *, test_install: bool = False,
+                conversion=None) -> ThreadingHTTPServer:
     app_dir = Path(app_dir)
     store = StateStore(root=app_dir / "state",
                        machine=machine_id(platform.computer_name()),
                        pid_alive=platform.pid_alive)
     return ControlCenterServer(
         (HOST, DEFAULT_PORT if port is None else port), _Handler,
-        app_dir, platform, store, now)
+        app_dir, platform, store, now, test_install, conversion)

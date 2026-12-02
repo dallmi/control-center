@@ -55,6 +55,11 @@ button { font-family: var(--font-sans); }
 .live { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--grey-4); font-size: 0.8rem; }
 .live.off { color: var(--black); }
 .live.off .sq { background: var(--primary); }
+.test-mark { font-weight: 600; color: var(--black); border-left: 3px solid var(--bronze-1); padding-left: 0.45rem; }
+#conversion-note .ds-btn { margin-left: var(--sp-3); }
+.ed-period { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-3); font-size: 0.8rem; color: var(--grey-6); }
+.ed-period label { flex-direction: row; align-items: center; font-size: inherit; color: inherit; }
+#set-holidays { width: 100%; min-height: 7rem; }
 .queue { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; background: var(--surface); padding: 0.25rem 0.6rem; }
 
 /* notices above the content */
@@ -129,7 +134,6 @@ button { font-family: var(--font-sans); }
 .cell { padding: 0.7rem 0; min-width: 0; }
 .job-line { display: flex; align-items: center; gap: var(--sp-2); }
 .job-name { color: var(--black); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ds-badge.neutral.origin { font-weight: 400; flex: none; }
 .status-line { display: flex; align-items: baseline; gap: 0.45rem; margin-top: 0.15rem; font-size: 0.8rem; }
 .status-line .sq, .status-line .ds-spinner { align-self: center; }
 .status-label { color: var(--black); white-space: nowrap; }
@@ -208,9 +212,6 @@ button { font-family: var(--font-sans); }
 .detail-head .tools { flex: none; }
 .detail-title { font-size: 1.6rem; font-weight: 300; color: var(--black); line-height: 1.15; letter-spacing: -0.01em; }
 .detail-sub { margin-top: 0.3rem; color: var(--grey-4); }
-.detail-sub ol { list-style: none; margin-top: 0.35rem; }
-.detail-sub li { display: flex; gap: 0.5rem; align-items: baseline; }
-.detail-sub li .n { color: var(--grey-4); font-size: 0.75rem; min-width: 0.9rem; font-variant-numeric: tabular-nums; }
 .detail-sub code { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.8rem; color: var(--grey-6); overflow-wrap: anywhere; }
 .tools { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
 .facts {
@@ -224,6 +225,7 @@ button { font-family: var(--font-sans); }
 .note b { font-weight: 600; color: var(--black); }
 .note.blocked { border-left: 3px solid var(--bronze-1); }
 .note.failed { border-left: 3px solid var(--primary); }
+.note.follow { white-space: pre-line; }
 .part { margin-top: var(--sp-6); }
 .part-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); align-items: center; margin-bottom: var(--sp-3); }
 .run-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); align-items: center; margin-bottom: var(--sp-3); }
@@ -329,7 +331,7 @@ dialog[open] { animation: cc-rise 0.14s ease-out; }
 .form .dlg-body { overflow-y: auto; }
 .form .dlg-foot { padding-top: var(--sp-4); border-top: 1px solid var(--grey-1); }
 .scripts + .row-f { margin-top: 0.35rem; }
-#job-dialog { width: min(52rem, calc(100vw - 2rem)); }
+#job-dialog { width: min(56rem, calc(100vw - 2rem)); }
 .hint { font-size: 0.75rem; color: var(--grey-4); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
@@ -351,9 +353,6 @@ dialog[open] { animation: cc-rise 0.14s ease-out; }
   background: var(--grey-6); color: var(--white); font-size: 0.75rem; font-variant-numeric: tabular-nums;
 }
 .scripts.single .num { display: none; }
-.script-id { flex: 1; min-width: 0; }
-.script-file { color: var(--black); font-weight: 600; font-size: 0.875rem; overflow-wrap: anywhere; }
-.script-path { font-size: 0.75rem; color: var(--grey-4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .script-args { border-top: 1px solid var(--surface); padding: 0.5rem 0.75rem 0.65rem 2.4rem; }
 .scripts.single .script-args { padding-left: 0.75rem; }
 .args-toggle {
@@ -377,9 +376,65 @@ dialog[open] { animation: cc-rise 0.14s ease-out; }
 .opts input[type="checkbox"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--grey-6); }
 .opts .wide { grid-column: 2 / 4; }
 .form .args-plain input { width: 100%; }
-.pause { display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.8rem; color: var(--grey-6); }
-.form .pause label { font-size: inherit; color: inherit; }
-.form .pause input.n { width: 4rem; }
+
+/* the job editor: the fields stacked, the rarely used ones folded */
+.fields { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: var(--sp-4); }
+.ed-grid { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); gap: var(--sp-3) var(--sp-4); align-items: center; }
+.form .ed-grid > label, .ed-grid > span { font-size: 0.8rem; color: var(--grey-6); }
+.ed-grid > div > .hint { display: block; margin-top: 0.25rem; }
+.ed-line { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); align-items: center; min-width: 0; }
+.form .ed-line .hint { flex: 1 1 12rem; }
+.form .ed-wide { flex: 1 1 16rem; min-width: 0; width: 100%; }
+.form input.mono, .mono, .hint code, .ed-id code {
+  font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.8rem;
+}
+.hint code { color: var(--grey-6); }
+.ed-id { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.75rem; color: var(--grey-4); }
+.form .ed-id label { font-size: inherit; color: inherit; }
+.form .ed-id input { width: 10rem; }
+.ed-id code { color: var(--black); background: var(--surface); padding: 0.15rem 0.4rem; }
+.ed-sched { color: var(--black); }
+.form label.ed-inline { flex-direction: row; align-items: center; margin-left: var(--sp-3); font-size: 0.8rem; color: var(--grey-6); }
+.ed-picker { border-left: 3px solid var(--grey-1); padding-left: var(--sp-4); }
+.ed-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); align-items: baseline; }
+.ed-title { font-size: 0.8rem; color: var(--grey-6); }
+.ed-fold { border-top: 1px solid var(--grey-1); padding-top: var(--sp-3); }
+.ed-fold > summary { cursor: pointer; font-size: 0.8rem; color: var(--grey-6); }
+.ed-fold[open] > summary { margin-bottom: var(--sp-3); }
+.ed-checks { list-style: none; display: flex; flex-direction: column; gap: 0.5rem; margin-bottom: var(--sp-3); }
+.ed-checks:empty { display: none; }
+.ed-check-line, .ed-var { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
+.form .ed-check-line input { flex: 1 1 14rem; min-width: 0; }
+.ed-np { margin: 0.35rem 0 0 0.2rem; font-size: 0.75rem; }
+.ed-np summary { cursor: pointer; color: var(--grey-5); }
+.form .ed-np input { width: 100%; margin: 0.35rem 0 0.25rem; }
+.ed-vars { display: flex; flex-direction: column; gap: 0.4rem; }
+.ed-vars:not(:empty) { margin-bottom: var(--sp-2); }
+.form .ed-var input:first-child { flex: 0 1 11rem; min-width: 0; }
+.form .ed-var input + span + input { flex: 1 1 12rem; min-width: 0; }
+.form textarea {
+  width: 100%; resize: vertical; font-family: var(--font-sans); font-size: 0.875rem; color: var(--black);
+  background: var(--white); border: 1px solid var(--grey-3); border-radius: var(--radius); padding: 0.4rem 0.55rem;
+}
+.form textarea:focus { border-color: var(--black); outline: 1px solid var(--black); outline-offset: 0; }
+.form .script-head input { padding: 0.3rem 0.45rem; font-size: 0.8rem; }
+.form .script-head .step-name { flex: 0 1 12rem; min-width: 6rem; color: var(--black); font-weight: 600; }
+.form .script-head .step-cmd { flex: 1 1 14rem; min-width: 0; }
+.step-more-btn { font-weight: 600; letter-spacing: 0.06em; }
+.step-more-btn[aria-expanded="true"] { background: var(--surface); color: var(--black); }
+.step-renamed { padding: 0 0.75rem 0.4rem 4.2rem; }
+.scripts.single .step-renamed { padding-left: 0.75rem; }
+.step-more { border-top: 1px solid var(--surface); padding: 0.6rem 0.75rem 0.7rem 4.2rem; display: flex; flex-direction: column; gap: 0.6rem; }
+.scripts.single .step-more { padding-left: 0.75rem; }
+.step-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: var(--sp-3); }
+.form .step-fields input { width: 100%; }
+.step-more .script-args { padding: 0; border: 0; }
+.ed-reload { margin-top: var(--sp-2); }
+fieldset:disabled .grip { cursor: default; }
+@media (max-width: 640px) {
+  .ed-grid { grid-template-columns: minmax(0, 1fr); }
+  .step-renamed, .step-more { padding-left: 0.75rem; }
+}
 @media (max-width: 640px) {
   .opts { grid-template-columns: minmax(0, 1fr); }
   .opts .wide { grid-column: auto; }
@@ -426,9 +481,10 @@ kbd {
       <button type="button" id="queue-clear" class="link-btn">Clear</button>
     </span>
     <span id="live" class="live" title="The page refreshes by itself">
-      <span class="sq" aria-hidden="true"></span><span id="updated">updated --:--</span>
+      <span id="test-mark" class="test-mark" title="This page runs a test copy of the Control Center" hidden>Test install</span><span id="live-sq" class="sq" aria-hidden="true"></span><span id="updated">updated --:--</span>
     </span>
     <button type="button" id="refresh-now" class="icon-btn" title="Refresh now" aria-label="Refresh now"></button>
+    <button type="button" id="settings-open" class="ds-btn" title="Settings of the Control Center">Settings</button>
     <button type="button" id="help-open" class="icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
   </div>
 </header>
@@ -436,6 +492,7 @@ kbd {
 <main>
   <div id="offline" class="notice" role="status" hidden></div>
   <div id="banner" class="notice" hidden></div>
+  <div id="conversion-note" class="note" role="status" hidden></div>
 
   <section class="summary" aria-live="polite">
     <div>
@@ -445,6 +502,7 @@ kbd {
     <div class="summary-actions">
       <button type="button" id="run-waiting" class="ds-btn btn-solid" hidden></button>
       <button type="button" id="add-job" class="ds-btn"><span class="lbl">Add Python job</span></button>
+      <button type="button" id="add-any-job" class="ds-btn"><span class="lbl">Add job</span></button>
     </div>
   </section>
 
@@ -493,8 +551,8 @@ kbd {
         <div class="tools">
           <button type="button" id="d-run" class="ds-btn btn-solid"><span class="lbl">Run</span></button>
           <button type="button" id="d-edit" class="ds-btn">Edit schedule</button>
-          <button type="button" id="d-edit-job" class="ds-btn" hidden>Edit job</button>
-          <button type="button" id="d-delete-job" class="ds-btn" hidden>Delete job</button>
+          <button type="button" id="d-edit-job" class="ds-btn">Edit job</button>
+          <button type="button" id="d-delete-job" class="ds-btn">Delete job</button>
           <button type="button" id="d-close" class="icon-btn" title="Close (Esc)" aria-label="Close"></button>
         </div>
       </div>
@@ -594,6 +652,14 @@ kbd {
           <div id="s-preview" class="preview" aria-live="polite"></div>
         </div>
       </div>
+      <div class="ed-period">
+        <label for="s-period">Period</label>
+        <select id="s-period">
+          <option value="day">day</option>
+          <option value="month">month</option>
+        </select>
+        <span id="s-period-note" class="hint" hidden></span>
+      </div>
       <div id="s-result" class="result" hidden></div>
     </div>
     <div class="dlg-foot">
@@ -606,28 +672,100 @@ kbd {
 <dialog id="job-dialog" aria-labelledby="j-title">
   <form id="jobform" class="form" method="dialog">
     <div class="dlg-head">
-      <h2 id="j-title" class="ds-h2">Add Python job</h2>
+      <h2 id="j-title" class="ds-h2">Add job</h2>
       <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
     </div>
     <div class="dlg-body">
-      <label>Name
-        <input id="j-name" type="text" autocomplete="off">
-      </label>
-      <div class="group">
-        <span id="j-scripts-label">Script</span>
-        <ol id="j-scripts" class="scripts" aria-labelledby="j-scripts-label"></ol>
-        <div class="row-f">
-          <button type="button" id="j-pick" class="ds-btn"><span class="lbl">Add scripts</span></button>
-          <span id="j-pause-wrap" class="pause" hidden>
-            <label for="j-pause">Wait between scripts</label>
-            <input id="j-pause" class="n" type="text" inputmode="numeric" autocomplete="off">
-            <span>seconds</span>
-          </span>
+      <div id="j-readonly" class="note blocked" hidden></div>
+      <fieldset id="j-fields" class="fields">
+        <div class="ed-grid">
+          <label for="j-name">Name</label>
+          <div class="ed-line">
+            <input id="j-name" class="ed-wide" type="text" autocomplete="off">
+            <span id="j-id-wrap" class="ed-id">
+              <label for="j-id">id</label>
+              <input id="j-id" type="text" autocomplete="off" spellcheck="false">
+              <code id="j-id-text"></code>
+            </span>
+          </div>
+          <label for="j-cwd">Folder</label>
+          <div>
+            <div class="ed-line">
+              <input id="j-cwd" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
+              <button type="button" id="j-cwd-pick" class="ds-btn"><span class="lbl">Pick folder</span></button>
+            </div>
+            <span class="hint">Paths may use the placeholders <code>{projects} {onedrive} {conda_python} %NAME%</code></span>
+          </div>
+          <span>Schedule</span>
+          <div class="ed-line">
+            <span id="j-sched-text" class="ed-sched"></span>
+            <button type="button" id="j-sched-change" class="ds-btn">Change</button>
+            <label for="j-period" class="ed-inline">Period</label>
+            <select id="j-period">
+              <option value="day">day</option>
+              <option value="month">month</option>
+            </select>
+          </div>
         </div>
-        <span id="j-scripts-hint" class="hint"></span>
-        <span id="j-live" class="sr-only" aria-live="polite"></span>
-      </div>
-      <div id="j-picker-slot"></div>
+        <div id="j-picker-slot" class="ed-picker" hidden></div>
+        <span id="j-period-note" class="hint" hidden></span>
+
+        <div class="group">
+          <div class="ed-head"><span id="j-steps-label" class="ed-title">Steps</span><span id="j-steps-hint" class="hint"></span></div>
+          <ol id="j-steps" class="scripts" aria-labelledby="j-steps-label"></ol>
+          <div class="row-f">
+            <button type="button" id="j-add-py" class="ds-btn"><span class="lbl">Python script</span></button>
+            <button type="button" id="j-add-ps1" class="ds-btn"><span class="lbl">PowerShell script</span></button>
+            <button type="button" id="j-add-cmd" class="ds-btn"><span class="lbl">Command</span></button>
+          </div>
+          <span id="j-live" class="sr-only" aria-live="polite"></span>
+        </div>
+
+        <details id="j-pre-box" class="ed-fold">
+          <summary id="j-pre-sum">Checks before a run</summary>
+          <ul id="j-pre" class="ed-checks"></ul>
+          <button type="button" id="j-pre-add" class="ds-btn"><span class="lbl">Check</span></button>
+        </details>
+        <details id="j-post-box" class="ed-fold">
+          <summary id="j-post-sum">Checks after a run</summary>
+          <ul id="j-post" class="ed-checks"></ul>
+          <button type="button" id="j-post-add" class="ds-btn"><span class="lbl">Check</span></button>
+        </details>
+        <details id="j-more" class="ed-fold">
+          <summary>More: group, follow-up, remind from day, wait between steps, variables</summary>
+          <div class="ed-grid">
+            <label for="j-group">Group</label>
+            <div>
+              <input id="j-group" type="text" autocomplete="off">
+              <span class="hint">Jobs of one group never run at the same time.</span>
+            </div>
+            <label for="j-follow">Follow-up</label>
+            <div>
+              <textarea id="j-follow" rows="2"></textarea>
+              <span class="hint">Shown after a successful run: what is left to do by hand.</span>
+            </div>
+            <label for="j-remind">Remind from day</label>
+            <div class="ed-line">
+              <input id="j-remind" class="n" type="text" inputmode="numeric" autocomplete="off">
+              <span class="hint">of the month (1 to 31): from then on, a monthly job that has not run yet counts as overdue</span>
+            </div>
+            <label for="j-pause">Wait between steps</label>
+            <div class="ed-line">
+              <input id="j-pause" class="n" type="text" inputmode="numeric" autocomplete="off">
+              <span class="hint">seconds, so a network drive can show the files the next step reads</span>
+            </div>
+            <span>Variables</span>
+            <div>
+              <div id="j-vars" class="ed-vars"></div>
+              <button type="button" id="j-var-add" class="ds-btn"><span class="lbl">Variable</span></button>
+            </div>
+          </div>
+        </details>
+        <details id="j-notes-box" class="ed-fold">
+          <summary>Notes</summary>
+          <textarea id="j-notes" rows="5" aria-label="Notes"></textarea>
+        </details>
+      </fieldset>
       <div id="j-result" class="result" hidden></div>
     </div>
     <div class="dlg-foot">
@@ -644,6 +782,45 @@ kbd {
     <button type="button" id="c-ok" class="ds-btn"></button>
     <button type="button" id="c-cancel" class="ds-btn">Cancel</button>
   </div>
+</dialog>
+
+<dialog id="settings-dialog" aria-labelledby="set-title">
+  <form id="settingsform" class="form" method="dialog">
+    <div class="dlg-head">
+      <h2 id="set-title" class="ds-h2">Settings</h2>
+      <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
+    </div>
+    <div class="dlg-body">
+      <div id="set-readonly" class="note blocked" hidden></div>
+      <fieldset id="set-fields" class="fields">
+        <div class="ed-grid">
+          <label for="set-projects">Projects folder</label>
+          <input id="set-projects" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
+          <label for="set-conda-root">Conda root</label>
+          <input id="set-conda-root" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
+          <label for="set-conda-env">Conda environment</label>
+          <input id="set-conda-env" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
+          <label for="set-remind-at">Reminder time</label>
+          <input id="set-remind-at" type="time" autocomplete="off">
+          <label for="set-port">Port</label>
+          <div>
+            <input id="set-port" type="text" inputmode="numeric" autocomplete="off">
+            <span class="hint">Port changes take effect after restarting serve</span>
+          </div>
+          <label for="set-holidays">Holidays</label>
+          <div>
+            <textarea id="set-holidays" class="mono" spellcheck="false" aria-describedby="set-holidays-hint"></textarea>
+            <span id="set-holidays-hint" class="hint">One date per line, as YYYY-MM-DD</span>
+          </div>
+        </div>
+      </fieldset>
+      <div id="set-result" class="result" hidden></div>
+    </div>
+    <div class="dlg-foot">
+      <button type="submit" id="set-save" class="ds-btn ds-btn-primary"><span class="lbl">Save settings</span></button>
+      <button type="button" class="ds-btn dlg-close">Cancel</button>
+    </div>
+  </form>
 </dialog>
 
 <dialog id="help-dialog" class="narrow" aria-labelledby="h-title">
@@ -715,6 +892,8 @@ kbd {
   };
 
   var state = {
+    testInstall: false,   // the server runs as a test copy
+    conversion: null,     // {state, message, backups} of the last jobs.toml conversion
     jobs: [],
     now: null,            // server time of the last listing (Date)
     holidays: {},         // "YYYY-MM-DD" -> true
@@ -732,7 +911,8 @@ kbd {
     durations: null,      // typical durations from the job's permanent run history
     fastUntil: 0,
     pollFailed: false,    // a poll step failed during the current refresh
-    editing: null,        // job_id the job form edits, or null = adding a job
+    editing: null,        // job_id the job editor edits, or null = adding a job
+    config: null,         // { doc, version, writable, reason } as /api/config answered last
     view: { mode: "week", offset: 0 },
     filter: { bucket: "all", text: "" },
     activityRows: ACTIVITY_ROWS,
@@ -914,8 +1094,6 @@ kbd {
 
   function enc(s) { return encodeURIComponent(s); }
 
-  function isPageJob(job) { return job.source === "jobs.ui.toml"; }
-
   function remember(key, value) {
     try { window.localStorage.setItem("cc." + key, JSON.stringify(value)); } catch (e) { /* private mode */ }
   }
@@ -1095,7 +1273,7 @@ kbd {
 
   // ------------------------------------------------------------ summary
 
-  var addBlocked = false;  // jobs.toml/jobs.ui.toml unusable: no new page jobs
+  var addBlocked = false;  // jobs.toml unusable: no new jobs
 
   function jobLink(job) {
     return el("button", { type: "button", className: "link-btn", text: job.name,
@@ -1132,8 +1310,47 @@ kbd {
     });
     banner.hidden = !(data.config_error || data.ui_error);
     addBlocked = !!(data.config_error || data.ui_error);
-    $("add-job").disabled = addBlocked || picking;
-    $("add-job").title = addBlocked ? "Fix the error shown above first." : "";
+    syncPickButtons();
+    state.testInstall = !!data.test_install;
+    state.conversion = data.conversion || null;
+    $("test-mark").hidden = !state.testInstall;
+    $("live-sq").hidden = state.testInstall;
+    renderConversion();
+    $("add-job").title = $("add-any-job").title = addBlocked ? "Fix the error shown above first." : "";
+  }
+
+  // What the move of jobs.toml to the page-owned format did: a note that
+  // can be dismissed (and stays away for these backups) or, when it failed,
+  // a note that stays while the problem does. A conversion an earlier
+  // scheduled run made reaches the page from state/conversion.log
+  // (conv.logged): a failure from there can be dismissed as well, as the
+  // file it was about has been converted since.
+  function renderConversion() {
+    var box = $("conversion-note"), conv = state.conversion;
+    var names = conv && conv.backups ? conv.backups.map(function (b) { return fileName(String(b)); }) : [];
+    var key = conv && conv.state === "failed" ? "failed|" + (conv.logged || "") : names.join("|");
+    var dismissable = !!conv && (conv.state === "converted" || (conv.state === "failed" && !!conv.logged));
+    var show = !!conv && (conv.state === "failed" || conv.state === "converted") &&
+      !(dismissable && recall("convDismissed", "") === key);
+    box.hidden = !show;
+    if (!show) { box.paintedSig = null; clear(box); return; }
+    paint(box, JSON.stringify([conv.state, conv.message, key]), function () {
+      if (conv.state === "failed") {
+        box.className = "note failed";
+        box.appendChild(el("b", { text: "jobs.toml could not be converted. " }));
+        box.appendChild(document.createTextNode(conv.message || "The old files are unchanged."));
+      } else {
+        box.className = "note blocked";
+        box.appendChild(el("b", { text: "jobs.toml is now written by this page. " }));
+        box.appendChild(document.createTextNode("The files it replaced are kept as backups" +
+          (names.length ? ": " + names.join(", ") : "") + "."));
+      }
+      if (!dismissable) { return; }
+      box.appendChild(el("button", { type: "button", className: "ds-btn", text: "Dismiss", onclick: function () {
+        remember("convDismissed", key);
+        renderConversion();
+      } }));
+    });
   }
 
   function renderSummary() {
@@ -1164,7 +1381,7 @@ kbd {
     var sig = JSON.stringify([state.configError, attention.map(function (j) { return [j.job_id, j.name, attentionPhrase(j)]; }),
       running.map(function (j) { return [j.job_id, j.name]; }),
       next ? [next.job.job_id, next.job.name, stamp(next.at), rel(next.at)] : null,
-      jobs.length]);
+      jobs.length, state.testInstall]);
     paint($("headline-sub"), sig, function (p) {
       if (state.configError) { p.textContent = "No jobs are shown or run until jobs.toml is fixed."; return; }
       if (attention.length) {
@@ -1183,9 +1400,10 @@ kbd {
       if (next) {
         p.appendChild(document.createTextNode("Next up is "));
         p.appendChild(jobLink(next.job));
-        p.appendChild(document.createTextNode(", " + stamp(next.at) + " (" + rel(next.at) + ")."));
+        p.appendChild(document.createTextNode(state.testInstall ? " - " + NOT_SCHEDULED + "."
+          : ", " + stamp(next.at) + " (" + rel(next.at) + ")."));
       } else if (!jobs.length) {
-        p.textContent = "Use Add Python job, or define jobs in jobs.toml.";
+        p.textContent = "Use Add Python job, or Add job for any other command.";
       } else if (!running.length) {
         p.textContent = "Nothing is scheduled.";
       }
@@ -1415,7 +1633,7 @@ kbd {
     var queued = isQueued(job.job_id);
     return el("button", { type: "button", className: "ds-btn", title: queued ? "Waiting in the queue" : runBlockReason(job),
       disabled: !canRun(job) || queued,
-      onclick: function (ev) { ev.stopPropagation(); startRun(job.job_id); } }, [icon("play"), queued ? "Queued" : "Run"]);
+      onclick: function (ev) { ev.stopPropagation(); runJob(job.job_id); } }, [icon("play"), queued ? "Queued" : "Run"]);
   }
 
   function buildRow(job, range) {
@@ -1429,9 +1647,7 @@ kbd {
       } }, [
       el("div", { className: "cell job-cell" }, [
         el("div", { className: "job-line" }, [
-          el("span", { className: "job-name", text: job.name }),
-          isPageJob(job) ? el("span", { className: "ds-badge neutral origin",
-            text: (job.scripts || []).length > 1 ? job.scripts.length + " scripts, added in page" : "added in page" }) : null]),
+          el("span", { className: "job-name", text: job.name })]),
         el("div", { className: "status-line" }, [
           job.running ? spinner() : el("span", { className: "sq " + b, "aria-hidden": "true" }),
           el("span", { className: "status-label", text: statusLabel(job) }),
@@ -1441,8 +1657,8 @@ kbd {
         lastCheckLine(job)]),
       laneCell(job, range),
       el("div", { className: "cell next-cell" }, [
-        el("div", { className: "when", text: next ? stamp(next) : (job.schedule === "manual" ? "When you run it" : DASH),
-          title: next ? rel(next) : null }),
+        el("div", { className: "when", text: nextRunText(job, next),
+          title: next && !state.testInstall ? rel(next) : null }),
         el("div", { className: "sched-text", text: job.schedule === "manual" ? "no schedule" : job.schedule })]),
       el("div", { className: "cell act-cell" }, [runButton(job)])
     ]);
@@ -1453,7 +1669,7 @@ kbd {
 
   function renderRows(range) {
     var body = $("job-rows"), shown = visibleJobs(), keep = {}, prev = null;
-    var frame = JSON.stringify([state.view, range.start, dayNumber(nowRef())]);
+    var frame = JSON.stringify([state.view, range.start, dayNumber(nowRef()), state.testInstall]);
     shown.forEach(function (job) {
       var sig = JSON.stringify([job, frame, state.selected === job.job_id, isQueued(job.job_id),
         job.running ? clock(nowRef()) + nowRef().getSeconds() : Math.floor(nowRef().getTime() / 60000)]);
@@ -1495,7 +1711,7 @@ kbd {
             onclick: function () { state.filter = { bucket: "all", text: "" }; $("find").value = ""; renderBoard(); } }));
         } else {
           empty.appendChild(el("b", { text: "No jobs yet" }));
-          empty.appendChild(document.createTextNode("Use Add Python job for a script, or define jobs in jobs.toml."));
+          empty.appendChild(document.createTextNode("Use Add Python job for a script, or Add job for any other command."));
         }
       });
     }
@@ -1724,27 +1940,13 @@ kbd {
 
   function renderDetailHead(job) {
     $("d-title").textContent = job.name;
-    var scripts = job.scripts || [];
-    paint($("d-sub"), JSON.stringify([job.job_id, job.schedule, job.source, scripts, job.pause_seconds]), function (p) {
+    paint($("d-sub"), JSON.stringify([job.job_id, job.schedule]), function (p) {
       p.appendChild(document.createTextNode(job.schedule === "manual" ? "Runs when you start it. "
         : "Runs " + job.schedule + ". "));
-      p.appendChild(document.createTextNode(isPageJob(job) ? "Added in the page as " : "Defined in jobs.toml as "));
+      p.appendChild(document.createTextNode("Job id "));
       p.appendChild(el("code", { text: job.job_id }));
       p.appendChild(document.createTextNode("."));
-      if (scripts.length === 1) {
-        p.appendChild(el("br"));
-        p.appendChild(el("code", { text: scripts[0].path + (scripts[0].args ? " " + scripts[0].args : "") }));
-      } else if (scripts.length > 1) {
-        p.appendChild(document.createTextNode(" " + scripts.length + " scripts, each starting only when the one before succeeded" +
-          (job.pause_seconds ? ", after a wait of " + job.pause_seconds + "s" : "") + ":"));
-        p.appendChild(el("ol", {}, scripts.map(function (s, i) {
-          return el("li", { title: s.path }, [el("span", { className: "n", text: String(i + 1) }),
-            el("code", { text: fileName(s.path) + (s.args ? " " + s.args : "") })]);
-        })));
-      }
     });
-    $("d-edit-job").hidden = !(isPageJob(job) && (job.scripts || []).length);
-    $("d-delete-job").hidden = !isPageJob(job);
     var queued = isQueued(job.job_id);
     $("d-run").disabled = !canRun(job) || queued;
     $("d-run").title = queued ? "Waiting in the queue" : (runBlockReason(job) || "Run now (R)");
@@ -1757,12 +1959,11 @@ kbd {
     var logged = state.durations && state.durations.runs ? state.durations : null;
     var lastGood = good.length ? parseTime(good[0].started) : null;
     var sig = JSON.stringify([statusLabel(job), b, job.next_attempt, next ? rel(next) : "", real.length, good.length,
-      usual, logged, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule]);
+      usual, logged, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule, state.testInstall]);
     paint($("d-facts"), sig, function (dl) {
       dl.appendChild(fact("Status", [job.running ? spinner() : el("span", { className: "sq " + b, "aria-hidden": "true" }),
         statusLabel(job)]));
-      dl.appendChild(fact("Next run", next ? stamp(next) : (job.schedule === "manual" ? "When you run it" : DASH),
-        next ? rel(next) : null));
+      dl.appendChild(fact("Next run", nextRunText(job, next), next && !state.testInstall ? rel(next) : null));
       dl.appendChild(fact("Last success", lastGood ? stamp(lastGood) : "None on record", lastGood ? rel(lastGood) : null));
       dl.appendChild(fact("Typical duration", usual === null ? DASH : duration(usual),
         usual === null ? null : (logged
@@ -1808,11 +2009,10 @@ kbd {
 
   // The steps jobs.toml holds now, which the next run uses. A run keeps the
   // step list it started with, so a step added since shows up here first.
-  // Page jobs list their scripts under the title already.
   function renderPlan(job) {
     var steps = job.steps || [];
     var box = $("plan");
-    box.hidden = !steps.length || isPageJob(job);
+    box.hidden = !steps.length;
     if (box.hidden) { return; }
     var usual = {};
     ((state.durations && state.durations.steps) || []).forEach(function (st) { usual[st.name] = st.avg; });
@@ -1905,7 +2105,7 @@ kbd {
         : (run.outcome === "skipped" ? " blocked" : "")), text: reason }));
     }
     if (run.outcome === "succeeded" && job.follow_up && run.run_id === latestRunId(job)) {
-      view.appendChild(el("div", { className: "note" }, [el("b", { text: "Next: " }), job.follow_up]));
+      view.appendChild(el("div", { className: "note follow" }, [el("b", { text: "Next: " }), job.follow_up]));
     }
 
     if ((run.steps || []).length) {
@@ -2026,6 +2226,20 @@ kbd {
 
   // ------------------------------------------------------------ actions
 
+  var TEST_RUN_TEXT = "This runs the real commands against the real project folders. " +
+    "Make sure the live install is not running this job.";
+
+  // Run from a click or a key: a test install asks first, as its commands are real.
+  async function runJob(jobId) {
+    if (state.testInstall) {
+      var job = jobById(jobId);
+      var yes = await ask({ title: "Run " + (job ? job.name : jobId) + " in the test install?",
+        text: TEST_RUN_TEXT, confirm: "Run" });
+      if (!yes) { return; }
+    }
+    return startRun(jobId);
+  }
+
   async function startRun(jobId, quiet) {
     var job = jobById(jobId), name = job ? job.name : jobId;
     var res;
@@ -2061,11 +2275,12 @@ kbd {
   async function runWaiting() {
     var jobs = waitingJobs();
     if (!jobs.length) { return; }
-    var yes = jobs.length === 1 || await ask({
-      title: "Run " + jobs.length + " waiting jobs?",
-      text: jobs.map(function (j) { return j.name; }).join("\n") +
-        "\n\nThey start one after another, in this order. Keep this page open until the last one has started.",
-      confirm: "Run them" });
+    var yes = (jobs.length === 1 && !state.testInstall) || await ask({
+      title: jobs.length === 1 ? "Run " + jobs[0].name + "?" : "Run " + jobs.length + " waiting jobs?",
+      text: (state.testInstall ? TEST_RUN_TEXT + "\n\n" : "") + jobs.map(function (j) { return j.name; }).join("\n") +
+        (jobs.length === 1 ? "" :
+          "\n\nThey start one after another, in this order. Keep this page open until the last one has started."),
+      confirm: jobs.length === 1 ? "Run" : "Run them" });
     if (!yes) { return; }
     jobs.forEach(function (j) { state.queue.push(j.job_id); });
     pumpQueue();
@@ -2229,6 +2444,16 @@ kbd {
 
   function savedKind(data) { return data.sync_error ? "error" : "ok"; }
 
+  // A test install registers no tasks: a saved schedule says so.
+  var NOT_SCHEDULED = "test install: not scheduled";
+  function scheduledText(text) { return state.testInstall ? text.replace(/\.$/, "") + " - " + NOT_SCHEDULED + "." : text; }
+
+  // The next run of a job as the board and the details show it.
+  function nextRunText(job, next) {
+    if (next) { return state.testInstall ? NOT_SCHEDULED : stamp(next); }
+    return job.schedule === "manual" ? "When you run it" : DASH;
+  }
+
   // ------------------------------------------------------------ schedule editor
 
   var schedJob = null;  // job_id the schedule dialog was opened for
@@ -2238,74 +2463,239 @@ kbd {
     if ($(dialogId).open) { showResult(resultId, message); } else { toast(message, "error"); }
   }
 
-  function openScheduleEditor() {
+  var schedState = null;  // {version, writable, monthly} of the open schedule dialog
+
+  // Opens with the version and the period jobs.toml has now, so the save can
+  // tell a change made meanwhile.
+  async function openScheduleEditor() {
     var job = jobById(state.selected);
     if (!job) { return; }
+    await openScheduleFor(job);
+  }
+
+  async function openScheduleFor(job) {
+    var res;
+    try { res = await api("GET", "/api/config"); }
+    catch (e) { toast("The schedule cannot open: the server does not answer (" + e.message + ").", "error"); return; }
+    if (!res.ok || !res.data) { toast("The schedule cannot open: " + errorText(res), "error"); return; }
+    var at = indexOfJob(res.data.doc.jobs, job.job_id);
+    if (at < 0) { toast("Job " + job.name + " is no longer in jobs.toml.", "error"); refresh(); return; }
     schedJob = job.job_id;
     $("s-title").textContent = "Schedule of " + job.name;
     placePicker("s-picker-slot");
     loadPicker(job.schedule_raw);
-    showResult("s-result", "");
-    $("sched-dialog").showModal();
+    $("s-period").value = res.data.doc.jobs[at].period === "month" ? "month" : "day";
+    $("s-period-note").hidden = true;
+    schedState = { version: res.data.version, monthly: isMonthlyMode($("s-mode").value) };
+    var writable = !!res.data.writable;
+    $("s-save").disabled = !writable;
+    showResult("s-result", writable ? "" : "Read only: " + (res.data.reason || "the page cannot write jobs.toml."));
+    if (!$("sched-dialog").open) { $("sched-dialog").showModal(); }
+  }
+
+  // Between a monthly form and any other, the period follows, on screen.
+  function schedDialogModeChanged() {
+    if (!schedState || !$("sched-dialog").open) { return; }
+    var monthly = isMonthlyMode($("s-mode").value);
+    if (monthly === schedState.monthly) { return; }
+    schedState.monthly = monthly;
+    var want = monthly ? "month" : "day";
+    if ($("s-period").value === want) { return; }
+    $("s-period").value = want;
+    $("s-period-note").textContent = "Period set to " + want + " to match the schedule. Change it back if this job " +
+      "counts its runs by another period.";
+    $("s-period-note").hidden = false;
+  }
+
+  // jobs.toml changed since a dialog read it: say so, offer to reload.
+  function staleBox(id, prefix, message, reload) {
+    var box = $(id);
+    box.textContent = prefix + " not saved: " + message + " Reloading discards the changes made in this dialog.";
+    box.appendChild(el("div", { className: "ed-reload" }, [el("button", { type: "button", className: "ds-btn",
+      text: "Reload", onclick: reload })]));
+    box.hidden = false;
+    box.scrollIntoView({ block: "nearest" });
   }
 
   async function saveSchedule(ev) {
     ev.preventDefault();
     var jobId = schedJob;
-    if (!jobId) { return; }
-    var res, schedule = readPicker();
+    if (!jobId || !schedState) { return; }
+    var res, body = readPicker();
+    body.version = schedState.version;
+    body.period = $("s-period").value;
     try {
       res = await busy($("s-save"), function () {
-        return api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", schedule);
+        return api("PUT", "/api/jobs/" + enc(jobId) + "/schedule", body);
       });
     } catch (e) {
       formError("sched-dialog", "s-result", "Schedule not saved, could not reach the server: " + e.message);
       return;
     }
-    if (!res.ok) { formError("sched-dialog", "s-result", "Schedule not saved: " + errorText(res)); return; }
+    if (!res.ok) {
+      if (res.status === 409 && errorText(res).indexOf(STALE_HINT) >= 0 && $("sched-dialog").open) {
+        staleBox("s-result", "Schedule", errorText(res), function () {
+          var job = jobById(jobId);
+          if (job) { openScheduleFor(job); }
+        });
+        return;
+      }
+      formError("sched-dialog", "s-result", "Schedule not saved: " + errorText(res));
+      return;
+    }
     $("sched-dialog").close();
-    toast(savedText("Schedule saved: " + res.data.schedule + ".", res.data), savedKind(res.data));
+    toast(savedText(scheduledText("Schedule saved: " + res.data.schedule + "."), res.data), savedKind(res.data));
     refresh();
   }
 
-  // ------------------------------------------------------------ page jobs
+  // ------------------------------------------------------------ settings
 
-  var picking = false;  // the file dialog on the machine is open
+  var settingsEdit = null;  // {version, raw} of the open settings dialog
 
-  // Show the file dialog on the machine, where several scripts may be
-  // chosen; resolves to their paths, [] when cancelled. The request stays
-  // open while the dialog is, so the buttons wait meanwhile.
-  async function pickFiles(button, failId) {
-    var label = button.querySelector(".lbl").textContent;
-    picking = true;
-    $("add-job").disabled = $("j-pick").disabled = true;
-    setLabel(button, "Waiting for the file dialog...");
-    var res = null, problem = "";
-    try { res = await api("POST", "/api/pick-file?multiple=1"); }
-    catch (e) { problem = "Could not reach the server: " + e.message; }
-    picking = false;
-    $("j-pick").disabled = false;
-    $("add-job").disabled = addBlocked;
-    setLabel(button, label);
-    if (res && !res.ok) { problem = "File dialog: " + errorText(res); }
-    if (problem) {
-      if (failId) { formError("job-dialog", failId, problem); } else { toast(problem, "error"); }
-      return [];
-    }
-    return res.data && res.data.paths ? res.data.paths : [];
+  var SETTING_FIELDS = [["projects", "set-projects"], ["conda_root", "set-conda-root"],
+                        ["conda_env", "set-conda-env"], ["remind_at", "set-remind-at"]];
+
+  async function openSettings() {
+    var res;
+    try { res = await api("GET", "/api/config"); }
+    catch (e) { toast("Settings cannot open: the server does not answer (" + e.message + ").", "error"); return; }
+    if (!res.ok || !res.data) { toast("Settings cannot open: " + errorText(res), "error"); return; }
+    var raw = res.data.doc.settings || {};
+    settingsEdit = { version: res.data.version, raw: raw };
+    SETTING_FIELDS.forEach(function (f) {
+      $(f[1]).value = raw[f[0]] === undefined || raw[f[0]] === null ? "" : String(raw[f[0]]);
+    });
+    $("set-port").value = raw.port === undefined || raw.port === null ? "" : String(raw.port);
+    $("set-holidays").value = (raw.holidays || []).map(String).join("\n");
+    var writable = !!res.data.writable;
+    $("set-fields").disabled = !writable;
+    $("set-save").disabled = !writable;
+    $("set-readonly").textContent = writable ? "" : "Read only: " + (res.data.reason || "the page cannot write jobs.toml.");
+    $("set-readonly").hidden = writable;
+    showResult("set-result", "");
+    if (!$("settings-dialog").open) { $("settings-dialog").showModal(); }
   }
+
+  // The settings as the form holds them: every key as read, the form's
+  // values over it; a number stays a number, holidays a list of dates.
+  function settingsFromForm() {
+    var out = {}, raw = settingsEdit.raw;
+    Object.keys(raw).forEach(function (k) { out[k] = raw[k]; });
+    SETTING_FIELDS.forEach(function (f) {
+      var value = $(f[1]).value.trim();
+      if (value !== "" || raw[f[0]] !== undefined) { out[f[0]] = value; }
+    });
+    var port = $("set-port").value.trim();
+    if (port !== "") {
+      if (!/^\d+$/.test(port)) { throw new Error("The port must be a whole number."); }
+      out.port = parseInt(port, 10);
+    }
+    var days = $("set-holidays").value.split("\n").map(function (l) { return l.trim(); })
+      .filter(function (l) { return l !== ""; });
+    if (days.length || raw.holidays !== undefined) { out.holidays = days; }
+    return out;
+  }
+
+  async function saveSettings(ev) {
+    ev.preventDefault();
+    if (!settingsEdit) { return; }
+    var settings, res;
+    try { settings = settingsFromForm(); }
+    catch (e) { showResult("set-result", "Settings not saved: " + e.message); return; }
+    try {
+      res = await busy($("set-save"), function () {
+        return api("PUT", "/api/config/settings", { version: settingsEdit.version, settings: settings });
+      });
+    } catch (e) {
+      formError("settings-dialog", "set-result", "Settings not saved, could not reach the server: " + e.message);
+      return;
+    }
+    if (!res.ok) {
+      if (res.status === 409 && errorText(res).indexOf(STALE_HINT) >= 0 && $("settings-dialog").open) {
+        staleBox("set-result", "Settings", errorText(res), openSettings);
+        return;
+      }
+      formError("settings-dialog", "set-result", "Settings not saved: " + errorText(res));
+      return;
+    }
+    $("settings-dialog").close();
+    toast(savedText("Settings saved.", res.data), savedKind(res.data));
+    refresh();
+  }
+
+  // ------------------------------------------------------------ the job editor
+
+  // One dialog edits every job of jobs.toml in the form the file holds it
+  // ({projects} unexpanded). It reads /api/config when it opens and saves
+  // with the version it read, so a change made meanwhile is never overwritten.
+
+  var STALE_HINT = "changed on disk since the page read it";
+  var CHECK_TYPES = {
+    pre: [["new_file", "new file"], ["files_local", "file is local"], ["exists", "exists"],
+          ["http_reachable", "URL reachable"]],
+    post: [["modified", "modified"]]
+  };
+  var CHECK_KEY = { new_file: "glob", files_local: "glob", exists: "path", http_reachable: "url", modified: "glob" };
+  var TARGET_HINT = { glob: "files, e.g. inbox\\*.xlsx", path: "file or folder", url: "web address" };
+
+  var picking = false;   // a file or folder dialog on the machine is open
+  var editor = null;     // { id, schedule, schedOpen, monthly, idTouched } of the open editor
+  var formSteps = [];    // the steps in the open editor, in run order
+  var formChecks = { pre: [], post: [] };
+  var formVars = [];     // [{ key, value }]
+  var optionCache = {};  // "cwd|path" -> promise of the options a script defines
+  var optionSeq = 0;     // for the ids of the option controls
 
   function fileName(path) { return path.replace(/^.*[\\\/]/, ""); }
 
-  function folderOf(path) { return path.replace(/[\\\/][^\\\/]*$/, ""); }
+  function folderOf(path) { return /[\\\/]/.test(path) ? path.replace(/[\\\/][^\\\/]*$/, "") : ""; }
 
-  function scriptStem(path) { return fileName(path).replace(/\.py$/i, ""); }
+  function scriptStem(path) { return fileName(path).replace(/\.(py|ps1)$/i, ""); }
+
+  function needsQuotes(path) { return /[\s()&^]/.test(path); }
+
+  // `path` relative to `folder` when it lies inside it, else as it is.
+  function relativeTo(folder, path) {
+    var head = folder.replace(/[\\\/]+$/, "");
+    if (head && path.length > head.length + 1 && path.slice(0, head.length).toLowerCase() === head.toLowerCase() &&
+        /[\\\/]/.test(path.charAt(head.length))) {
+      return path.slice(head.length + 1);
+    }
+    return path;
+  }
+
+  // What a step command runs: a Python script (`python "<p>" args`,
+  // `python <p> args`, `<p>.py args`), a PowerShell script (`<p>.ps1 args`)
+  // or, when it is neither, any command, edited as plain text.
+  function splitCommand(cmd) {
+    var none = { kind: "command", path: "", args: "", form: "", quoted: false };
+    var text = (cmd || "").trim(), form = "bare", m = /^python\s+([\s\S]+)$/i.exec(text), path, rest, quoted = false;
+    if (m) { form = "python"; text = m[1]; }
+    if (text.charAt(0) === '"') {
+      var end = text.indexOf('"', 1);
+      if (end < 2) { return none; }
+      path = text.slice(1, end);
+      rest = text.slice(end + 1);
+      quoted = true;
+      if (rest && !/^\s/.test(rest)) { return none; }
+    } else {
+      m = /^(\S+)([\s\S]*)$/.exec(text);
+      if (!m) { return none; }
+      path = m[1];
+      rest = m[2];
+    }
+    var kind = /\.py$/i.test(path) ? "py" : (form === "bare" && /\.ps1$/i.test(path) ? "ps1" : "");
+    if (!kind) { return none; }
+    return { kind: kind, path: path, args: rest.trim(), form: form, quoted: quoted };
+  }
+
+  // The command of a script step after its arguments were changed.
+  function joinCommand(item) {
+    var path = item.quoted || needsQuotes(item.path) ? '"' + item.path + '"' : item.path;
+    return (item.form === "python" ? "python " : "") + path + (item.args ? " " + item.args : "");
+  }
 
   // ---- arguments: the options a script defines, as form controls
-
-  var formScripts = [];   // the scripts in the open job form, in run order
-  var optionCache = {};   // script path -> promise of its options
-  var optionSeq = 0;      // for the ids of the option controls
 
   function isFlagToken(tok) { return /^-[^\d]/.test(tok); }
 
@@ -2314,6 +2704,19 @@ kbd {
   }
 
   function quoteArg(value) { return /\s/.test(value) && value[0] !== '"' ? '"' + value + '"' : value; }
+
+  // True when an argument line chains or redirects commands (&, |, < or >
+  // outside double quotes): the controls would move arguments between the
+  // commands, so such a line is only edited as text.
+  function chainsCommands(args) {
+    var quoted = false;
+    for (var i = 0; i < args.length; i++) {
+      var c = args[i];
+      if (c === '"') { quoted = !quoted; }
+      else if (!quoted && "&|<>".indexOf(c) >= 0) { return true; }
+    }
+    return false;
+  }
 
   // Sort the argument line of a script into its options (item.values) and
   // whatever is left over (item.other).
@@ -2359,6 +2762,7 @@ kbd {
 
   // The argument line the controls of a script stand for.
   function writeArgs(item) {
+    if (!item.options) { return; }  // the options are still being read
     var first = [], rest = [];
     item.options.forEach(function (o) {
       var v = item.values[o.name];
@@ -2410,11 +2814,14 @@ kbd {
   // folds away, or a plain line when it defines none.
   function argsBox(item) {
     var box = el("div", { className: "script-args" });
-    if (!item.options || !item.options.length) {
+    var chained = chainsCommands(item.args);
+    if (!item.options || !item.options.length || chained) {
       var plain = el("input", { type: "text", autocomplete: "off", value: item.args, placeholder: "none",
-        oninput: function () { item.args = plain.value.trim(); } });
+        oninput: function () { item.args = plain.value.trim(); argsChanged(item); } });
       box.appendChild(el("label", { className: "args-plain" }, [
-        item.subcommands ? "Arguments (this script uses subcommands; type them here)" : "Arguments (optional)", plain]));
+        chained ? "Arguments (this line runs more than one command; edit it as text)"
+          : (item.subcommands ? "Arguments (this script uses subcommands; type them here)" : "Arguments (optional)"),
+        plain]));
       return box;
     }
     var count = item.options.length;
@@ -2430,7 +2837,7 @@ kbd {
       el("span", { className: "grow" }),
       el("span", { className: "ds-muted nowrap", text: count + (count === 1 ? " option" : " options") + " read from the script" })]);
     var show = function () { line.textContent = item.args; line.hidden = !item.args; none.hidden = !!item.args; };
-    var changed = function () { writeArgs(item); show(); };
+    var changed = function () { writeArgs(item); show(); argsChanged(item); };
     item.options.forEach(function (o) { optionCells(grid, item, o, changed); });
     var otherId = "opt-" + (++optionSeq);
     var other = el("input", { id: otherId, type: "text", autocomplete: "off", value: item.other,
@@ -2444,42 +2851,89 @@ kbd {
     return box;
   }
 
-  // Ask the server which options the script defines (it reads the file,
-  // it does not run it) and turn the card's plain line into the form.
+  // The command line follows the argument controls of its script step.
+  function argsChanged(item) {
+    item.cmd = joinCommand(item);
+    if (item.cmdInput) { item.cmdInput.value = item.cmd; }
+  }
+
+  // The folder a step runs in, as written: its own or the job's.
+  function stepFolder(item) { return item.cwd.trim() || $("j-cwd").value.trim(); }
+
+  // Ask the server which options a .py step's script defines (it reads the
+  // file, it does not run it) and turn the step's plain argument line into
+  // the form.
   function loadOptions(item) {
-    var path = item.path;
-    if (!optionCache[path]) {
-      optionCache[path] = api("POST", "/api/script-options", { path: path }).then(function (res) {
+    if (item.kind !== "py") { return; }
+    var cwd = stepFolder(item), key = cwd + "|" + item.path;
+    item.optionsKey = key;
+    if (!optionCache[key]) {
+      var body = { path: item.path };
+      if (cwd) { body.cwd = cwd; }
+      optionCache[key] = api("POST", "/api/script-options", body).then(function (res) {
         return res.ok && res.data ? res.data : { options: [] };
-      }, function () { delete optionCache[path]; return { options: [] }; });
+      }, function () { delete optionCache[key]; return { options: [] }; });
     }
-    optionCache[path].then(function (data) {
-      if (formScripts.indexOf(item) < 0 || item.options) { return; }
+    optionCache[key].then(function (data) {
+      if (formSteps.indexOf(item) < 0 || item.optionsKey !== key || item.options) { return; }
       item.options = data.options || [];
       item.subcommands = !!data.subcommands;
       readArgs(item);
-      if (item.node && item.node.parentNode && (item.options.length || item.subcommands)) {
-        var old = item.node;
-        old.parentNode.replaceChild(scriptCard(item), old);
-        scriptChrome();
-      }
+      if (item.options.length || item.subcommands) { renderArgs(item); }
     });
   }
 
-  function newScript(path, args, fresh) {
-    var item = { path: path, args: args || "", options: null, subcommands: false, values: {}, other: "",
-                 open: !!fresh, node: null };
-    loadOptions(item);
+  function renderArgs(item) {
+    if (!item.argsSlot) { return; }
+    clear(item.argsSlot);
+    if (item.kind === "py") { item.argsSlot.appendChild(argsBox(item)); }
+  }
+
+  // The command text was edited: a new script reads its options anew, the
+  // same script sorts its new argument line into the controls.
+  function commandEdited(item) {
+    var before = item.kind + "|" + item.path;
+    takeCommand(item);
+    if (item.kind + "|" + item.path !== before) {
+      item.options = null;
+      item.values = {};
+      item.other = "";
+      loadOptions(item);
+    } else if (item.options) {
+      readArgs(item);
+    }
+    renderArgs(item);
+  }
+
+  function takeCommand(item) {
+    var parts = splitCommand(item.cmd);
+    item.kind = parts.kind;
+    item.path = parts.path;
+    item.args = parts.args;
+    item.form = parts.form;
+    item.quoted = parts.quoted;
+  }
+
+  // A step of the editor; `fresh` for one added now (its extras show).
+  function newStep(raw, fresh) {
+    var item = { name: raw.name || "", origName: fresh ? null : (raw.name || ""), cmd: raw.cmd || "",
+                 cwd: raw.cwd || "", expect: raw.expect_output || "", more: !!fresh, open: !!fresh,
+                 options: null, subcommands: false, values: {}, other: "", optionsKey: "",
+                 node: null, cmdInput: null, argsSlot: null };
+    takeCommand(item);
     return item;
   }
 
-  // ---- the scripts of a job: cards in run order
+  // Durations are kept per step name: a new name starts a new line.
+  function isRenamed(item) { return item.origName !== null && item.name.trim() !== item.origName; }
 
-  function scriptCard(item) {
+  // ---- the steps of a job: cards in run order
+
+  function stepCard(item) {
     var li = el("li", { className: "script" });
-    var name = fileName(item.path);
+    var label = function () { return item.name.trim() || "this step"; };
     var grip = el("button", { type: "button", className: "grip", title: "Drag to change the order (or use the arrow keys)",
-      "aria-label": "Move " + name + ". Drag, or use the up and down arrow keys." }, [icon("grip")]);
+      "aria-label": "Move " + label() + ". Drag, or use the up and down arrow keys." }, [icon("grip")]);
     grip.addEventListener("pointerdown", function (ev) { dragScript(ev, li, grip); });
     grip.addEventListener("keydown", function (ev) {
       if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") { return; }
@@ -2489,40 +2943,66 @@ kbd {
     });
     li.scriptItem = item;
     item.node = li;
+    var renamed = el("div", { className: "hint step-renamed", hidden: !isRenamed(item),
+      text: "Renamed: starts a new line in Typical duration" });
+    var nameIn = el("input", { type: "text", className: "step-name", autocomplete: "off", value: item.name,
+      placeholder: "Step name", "aria-label": "Step name",
+      oninput: function () { item.name = nameIn.value; renamed.hidden = !isRenamed(item); } });
+    var cmdIn = el("input", { type: "text", className: "step-cmd mono", autocomplete: "off", spellcheck: "false",
+      value: item.cmd, placeholder: "Command, e.g. scripts\\run.py --full", "aria-label": "Command",
+      oninput: function () { item.cmd = cmdIn.value; },
+      onchange: function () { commandEdited(item); } });
+    item.cmdInput = cmdIn;
+    var more = el("div", { className: "step-more", hidden: !item.more });
+    var moreBtn = el("button", { type: "button", className: "icon-btn step-more-btn", "aria-expanded": item.more ? "true" : "false",
+      title: "Folder, expected output and arguments of this step", "aria-label": "More for " + label(),
+      onclick: function () {
+        item.more = !item.more;
+        more.hidden = !item.more;
+        moreBtn.setAttribute("aria-expanded", item.more ? "true" : "false");
+      } }, ["..."]);
+    var cwdIn = el("input", { type: "text", className: "mono", autocomplete: "off", spellcheck: "false", value: item.cwd,
+      placeholder: "the job's folder",
+      oninput: function () { item.cwd = cwdIn.value; },
+      onchange: function () { if (item.kind === "py") { item.options = null; loadOptions(item); renderArgs(item); } } });
+    var expIn = el("input", { type: "text", autocomplete: "off", value: item.expect, placeholder: "not checked",
+      oninput: function () { item.expect = expIn.value; } });
+    more.appendChild(el("div", { className: "step-fields" }, [
+      el("label", {}, ["Folder for this step", cwdIn]),
+      el("label", {}, ["Expected output (text the output must contain)", expIn])]));
+    item.argsSlot = el("div");
+    more.appendChild(item.argsSlot);
+    renderArgs(item);
     li.appendChild(el("div", { className: "script-head" }, [
-      grip, el("span", { className: "num" }),
-      el("div", { className: "script-id" }, [
-        el("div", { className: "script-file", text: name }),
-        el("div", { className: "script-path", text: folderOf(item.path), title: item.path })]),
-      el("button", { type: "button", className: "icon-btn", title: "Remove this script", "aria-label": "Remove " + name,
+      grip, el("span", { className: "num" }), nameIn, cmdIn, moreBtn,
+      el("button", { type: "button", className: "icon-btn", title: "Remove this step", "aria-label": "Remove " + label(),
         onclick: function () { removeScript(item); } }, [icon("close")])]));
-    li.appendChild(argsBox(item));
+    li.appendChild(renamed);
+    li.appendChild(more);
     return li;
   }
 
-  // Numbers, labels and the wait field follow the number of scripts.
-  function scriptChrome() {
-    var list = $("j-scripts"), n = formScripts.length;
+  // Numbers and the hint follow the number of steps.
+  function stepChrome() {
+    var list = $("j-steps"), n = formSteps.length;
     Array.prototype.forEach.call(list.children, function (li, i) { li.querySelector(".num").textContent = String(i + 1); });
     list.classList.toggle("single", n < 2);
-    $("j-scripts-label").textContent = n > 1 ? "Scripts, run from top to bottom" : "Script";
-    $("j-pause-wrap").hidden = n < 2;
-    $("j-scripts-hint").textContent = n > 1
-      ? "A script starts only when the one before succeeded. The wait gives a network drive time to show the files the next script reads."
-      : (n === 1 ? "Add more scripts to run them one after another." : "Add the script this job runs.");
+    $("j-steps-hint").textContent = n > 1
+      ? "run from top to bottom, each only when the one before succeeded; drag the grip to reorder"
+      : (n === 1 ? "" : "add what this job runs");
   }
 
-  function renderScripts() {
-    var list = $("j-scripts");
+  function renderSteps() {
+    var list = $("j-steps");
     clear(list);
-    formScripts.forEach(function (item) { list.appendChild(scriptCard(item)); });
-    scriptChrome();
+    formSteps.forEach(function (item) { list.appendChild(stepCard(item)); loadOptions(item); });
+    stepChrome();
   }
 
   // Move a card to before `before`, letting the cards it passes glide to
   // their new place.
   function moveScript(li, before) {
-    var list = $("j-scripts"), rows = Array.prototype.slice.call(list.children);
+    var list = $("j-steps"), rows = Array.prototype.slice.call(list.children);
     var tops = rows.map(function (r) { return r.getBoundingClientRect().top; });
     list.insertBefore(li, before);
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { return; }
@@ -2534,21 +3014,21 @@ kbd {
     });
   }
 
-  // The order on screen is the order the scripts run in.
+  // The order on screen is the order the steps run in.
   function syncScripts(moved) {
-    var list = $("j-scripts");
-    formScripts = Array.prototype.map.call(list.children, function (li) { return li.scriptItem; });
-    scriptChrome();
+    var list = $("j-steps");
+    formSteps = Array.prototype.map.call(list.children, function (li) { return li.scriptItem; });
+    stepChrome();
     if (moved) {
-      $("j-live").textContent = fileName(moved.path) + " is now script " + (formScripts.indexOf(moved) + 1) +
-        " of " + formScripts.length + ".";
+      $("j-live").textContent = (moved.name.trim() || "The step") + " is now step " + (formSteps.indexOf(moved) + 1) +
+        " of " + formSteps.length + ".";
     }
   }
 
   function dragScript(ev, li, grip) {
-    if (ev.button !== 0 || formScripts.length < 2) { return; }
+    if (ev.button !== 0 || formSteps.length < 2) { return; }
     ev.preventDefault();
-    var list = $("j-scripts"), settleUntil = 0;
+    var list = $("j-steps"), settleUntil = 0;
     try { grip.setPointerCapture(ev.pointerId); } catch (e) { /* not an active pointer */ }
     li.classList.add("dragging");
     var onMove = function (e) {
@@ -2580,105 +3060,434 @@ kbd {
   }
 
   function stepScript(li, by) {
-    var rows = Array.prototype.slice.call($("j-scripts").children), to = rows.indexOf(li) + by;
+    var rows = Array.prototype.slice.call($("j-steps").children), to = rows.indexOf(li) + by;
     if (to < 0 || to >= rows.length) { return; }
     moveScript(li, by < 0 ? rows[to] : rows[to].nextSibling);
     syncScripts(li.scriptItem);
   }
 
   function removeScript(item) {
-    formScripts.splice(formScripts.indexOf(item), 1);
+    formSteps.splice(formSteps.indexOf(item), 1);
     if (item.node && item.node.parentNode) { item.node.parentNode.removeChild(item.node); }
-    scriptChrome();
+    stepChrome();
   }
 
-  async function addScripts() {
-    var paths = await pickFiles($("j-pick"), "j-result");
-    if (!paths.length) { return; }
-    var before = formScripts.length;
+  function appendStep(item) {
+    formSteps.push(item);
+    $("j-steps").appendChild(stepCard(item));
+    loadOptions(item);
+    stepChrome();
+  }
+
+  // ---- file and folder dialogs on the machine
+
+  function syncPickButtons() {
+    ["j-cwd-pick", "j-add-py", "j-add-ps1"].forEach(function (id) { $(id).disabled = picking; });
+    $("add-job").disabled = addBlocked || picking;
+    $("add-any-job").disabled = addBlocked;
+  }
+
+  // Show a dialog on the machine. The request stays open while the dialog
+  // is, so the pick buttons wait meanwhile. Resolves to the answer, or null
+  // when cancelled or failed (a failure is shown in `failId` or a toast).
+  async function pickOnMachine(button, path, body, failId) {
+    var label = button.querySelector(".lbl").textContent;
+    picking = true;
+    syncPickButtons();
+    setLabel(button, "Waiting for the dialog...");
+    var res = null, problem = "";
+    try { res = await api("POST", path, body); }
+    catch (e) { problem = "Could not reach the server: " + e.message; }
+    picking = false;
+    setLabel(button, label);
+    syncPickButtons();
+    if (res && !res.ok) { problem = "Dialog: " + errorText(res); }
+    if (problem) {
+      if (failId) { formError("job-dialog", failId, problem); } else { toast(problem, "error"); }
+      return null;
+    }
+    return res.data && !res.data.cancelled ? res.data : null;
+  }
+
+  // Steps for picked scripts. Without a job folder, the folder of the first
+  // script becomes it and the paths are written relative to it.
+  function pickedSteps(written, kind, cwd) {
+    var folder = cwd || folderOf(written[0] || "");
+    return { cwd: folder, steps: written.map(function (w) {
+      var rel = cwd ? w : relativeTo(folder, w);
+      var cmd = kind === "py" ? 'python "' + rel + '"' : (needsQuotes(rel) ? '"' + rel + '"' : rel);
+      return { name: scriptStem(rel), cmd: cmd };
+    }) };
+  }
+
+  async function addScripts(kind) {
+    var cwd = $("j-cwd").value.trim();
+    var data = await pickOnMachine($(kind === "py" ? "j-add-py" : "j-add-ps1"),
+      "/api/pick-file?kind=" + kind + "&multiple=1", cwd ? { cwd: cwd } : undefined, "j-result");
+    if (!data || !editor) { return; }
     showResult("j-result", "");
-    paths.forEach(function (p) {
-      var item = newScript(p, "", true);
-      formScripts.push(item);
-      $("j-scripts").appendChild(scriptCard(item));
+    var picked = pickedSteps(data.written || data.paths, kind, cwd);
+    if (!cwd) { $("j-cwd").value = picked.cwd; }
+    picked.steps.forEach(function (st) { appendStep(newStep(st, true)); });
+  }
+
+  function addCommand() {
+    var item = newStep({ name: "", cmd: "" }, true);
+    item.more = false;
+    appendStep(item);
+    item.node.querySelector(".step-name").focus();
+  }
+
+  async function pickFolder() {
+    var data = await pickOnMachine($("j-cwd-pick"), "/api/pick-folder", undefined, "j-result");
+    if (!data || !editor) { return; }
+    showResult("j-result", "");
+    $("j-cwd").value = data.written || data.path;
+    formSteps.forEach(function (item) {
+      if (item.kind === "py" && !item.cwd.trim()) { item.options = null; loadOptions(item); renderArgs(item); }
     });
-    if (before < 2 && formScripts.length > 1) { $("j-pause").value = String(DEFAULT_PAUSE); }  // now a sequence
-    scriptChrome();
   }
 
-  function openJobForm(jobId, values) {
-    state.editing = jobId;
-    optionCache = {};  // the scripts may have changed since the form was last open
-    $("j-title").textContent = jobId ? "Edit " + values.name : "Add Python job";
-    $("j-name").value = values.name;
-    $("j-pause").value = String(values.pause);
-    formScripts = values.scripts.map(function (s) { return newScript(s.path, s.args, !jobId); });
-    renderScripts();
+  // ---- checks before and after a run
+
+  function newCheck(raw, where) {
+    var key = ["glob", "path", "url"].filter(function (k) { return raw[k] !== undefined; })[0];
+    var check = raw.check || CHECK_TYPES[where][0][0];
+    return { check: check, key: key || CHECK_KEY[check] || "path", target: key ? String(raw[key]) : "",
+             kind: raw.kind || "blocking", name_period: raw.name_period || "" };
+  }
+
+  function renderChecks(where) {
+    var box = $("j-" + where), list = formChecks[where];
+    clear(box);
+    list.forEach(function (c) { box.appendChild(checkRow(where, c)); });
+    $("j-" + where + "-sum").textContent = (where === "pre" ? "Checks before a run" : "Checks after a run") +
+      " (" + list.length + ")";
+  }
+
+  // One check: its type in words, the one target it takes, for a check
+  // before a run what an unmet check means, and for "new file" the folded
+  // name pattern.
+  function checkRow(where, c) {
+    var pairs = CHECK_TYPES[where].slice();
+    if (!pairs.some(function (p) { return p[0] === c.check; })) { pairs.push([c.check, c.check]); }
+    var type = selectOf("chk-" + (++optionSeq), pairs, c.check, function (v) {
+      c.check = v;
+      c.key = CHECK_KEY[v] || c.key;
+      renderChecks(where);
+    });
+    type.setAttribute("aria-label", "Check");
+    var target = el("input", { type: "text", className: "mono", autocomplete: "off", spellcheck: "false",
+      value: c.target, placeholder: TARGET_HINT[c.key], "aria-label": c.key,
+      oninput: function () { c.target = target.value; } });
+    var kind = null;
+    if (where === "pre") {
+      kind = selectOf("chk-" + (++optionSeq), [["blocking", "blocking"], ["input", "input"]], c.kind,
+        function (v) { c.kind = v; });
+      kind.setAttribute("aria-label", "When it is not met");
+      kind.title = "blocking: the run is skipped while the check is not met.\n" +
+        "input: the job waits for this input; an attempt without it ends as no new data.";
+    }
+    var row = el("li", { className: "ed-check" }, [el("div", { className: "ed-check-line" }, [type, target, kind,
+      el("button", { type: "button", className: "icon-btn", title: "Remove this check", "aria-label": "Remove this check",
+        onclick: function () { formChecks[where].splice(formChecks[where].indexOf(c), 1); renderChecks(where); } },
+        [icon("close")])])]);
+    if (c.check === "new_file") {
+      var np = el("input", { type: "text", className: "mono", autocomplete: "off", spellcheck: "false",
+        value: c.name_period, placeholder: "e.g. REPORT_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})", "aria-label": "Name pattern",
+        oninput: function () { c.name_period = np.value; } });
+      row.appendChild(el("details", { className: "ed-np", open: !!c.name_period }, [
+        el("summary", { text: "Name pattern" }), np,
+        el("div", { className: "hint", text: "Optional. Reads the month from the file name with the groups (?P<y>...) " +
+          "and (?P<m>...), so a file marks its month as done; needs period month." })]));
+    }
+    return row;
+  }
+
+  function addCheck(where) {
+    formChecks[where].push(newCheck({}, where));
+    renderChecks(where);
+    $("j-" + where).lastElementChild.querySelector("input").focus();
+  }
+
+  // ---- variables
+
+  function renderVars() {
+    var box = $("j-vars");
+    clear(box);
+    formVars.forEach(function (v) {
+      var key = el("input", { type: "text", className: "mono", autocomplete: "off", spellcheck: "false", value: v.key,
+        placeholder: "NAME", "aria-label": "Variable name", oninput: function () { v.key = key.value; } });
+      var value = el("input", { type: "text", className: "mono", autocomplete: "off", spellcheck: "false", value: v.value,
+        placeholder: "value", "aria-label": "Value of the variable", oninput: function () { v.value = value.value; } });
+      box.appendChild(el("div", { className: "ed-var" }, [key, el("span", { className: "ds-muted", text: "=" }), value,
+        el("button", { type: "button", className: "icon-btn", title: "Remove this variable", "aria-label": "Remove this variable",
+          onclick: function () { formVars.splice(formVars.indexOf(v), 1); renderVars(); } }, [icon("close")])]));
+    });
+  }
+
+  // ---- the schedule: the picker of the schedule dialog, moved in here
+
+  function rawToPicker(raw) {
+    if (!raw || typeof raw !== "object") { return { kind: "manual" }; }
+    var times = raw.times || [];
+    if (raw.days !== undefined) { return { kind: "days", days: raw.days, times: times }; }
+    if (raw.weekdays !== undefined) { return { kind: "weekdays", weekdays: raw.weekdays, times: times }; }
+    if (raw.business_day !== undefined) { return { kind: "business_day", n: raw.business_day, times: times }; }
+    if (raw.day !== undefined) { return { kind: "day", n: raw.day, times: times }; }
+    return { kind: "manual" };
+  }
+
+  function pickerToRaw(body) {
+    if (body.kind === "manual") { return "manual"; }
+    var out = {};
+    if (body.kind === "days") { out.days = body.days; }
+    else if (body.kind === "weekdays") { out.weekdays = body.weekdays; }
+    else { out[body.kind] = body.n; }
+    out.times = body.times;
+    return out;
+  }
+
+  function isMonthlyMode(mode) { return mode === "day" || mode === "business_day"; }
+
+  function scheduleSummary(jobId, raw) {
+    if (!raw || raw === "manual") { return "Manual, runs when you start it"; }
+    var listed = jobId ? jobById(jobId) : null;
+    return listed ? "Runs " + listed.schedule : "As set in jobs.toml";
+  }
+
+  function changeSchedule() {
+    if (!editor) { return; }
+    editor.schedOpen = true;
     placePicker("j-picker-slot");
-    loadPicker(values.schedule);
+    loadPicker(rawToPicker(editor.schedule));
+    editor.monthly = isMonthlyMode($("s-mode").value);
+    $("j-picker-slot").hidden = false;
+    $("j-sched-change").hidden = true;
+    $("j-sched-text").textContent = "Set below; the preview says what it does";
+    $("s-mode").focus();
+  }
+
+  // Between a monthly form and any other, the period follows, on screen.
+  function schedModeChanged() {
+    if (!editor || !editor.schedOpen || !$("job-dialog").open) { return; }
+    var monthly = isMonthlyMode($("s-mode").value);
+    if (monthly === editor.monthly) { return; }
+    editor.monthly = monthly;
+    var want = monthly ? "month" : "day";
+    if ($("j-period").value === want) { return; }
+    $("j-period").value = want;
+    $("j-period-note").textContent = "Period set to " + want + " to match the schedule. Change it back if this job " +
+      "counts its runs by another period.";
+    $("j-period-note").hidden = false;
+  }
+
+  // ---- open, read, save
+
+  function indexOfJob(jobs, id) {
+    for (var i = 0; i < jobs.length; i++) { if (jobs[i].id === id) { return i; } }
+    return -1;
+  }
+
+  // An id from the name, unique among the ids of jobs.toml ignoring case
+  // (as the server proposes one); "remind" is the reminder task.
+  function proposeId(name) {
+    var base = name.toLowerCase().replace(/[^a-z0-9_-]/g, "_").replace(/^_+|_+$/g, "") || "job";
+    var taken = { remind: true };
+    ((state.config && state.config.doc.jobs) || []).forEach(function (j) {
+      if (typeof j.id === "string") { taken[j.id.toLowerCase()] = true; }
+    });
+    if (!taken[base]) { return base; }
+    var n = 2;
+    while (taken[base + "_" + n]) { n++; }
+    return base + "_" + n;
+  }
+
+  // Open the editor for job `jobId`, or for a new job (prefilled from
+  // `preset` when given). Reads the configuration first.
+  async function openJobEditor(jobId, preset) {
+    var res;
+    try { res = await api("GET", "/api/config"); }
+    catch (e) { toast("The editor cannot open: the server does not answer (" + e.message + ").", "error"); return; }
+    if (!res.ok || !res.data) { toast("The editor cannot open: " + errorText(res), "error"); return; }
+    state.config = { doc: res.data.doc, version: res.data.version, writable: !!res.data.writable,
+                     reason: res.data.reason || "" };
+    var raw = preset || {};
+    if (jobId) {
+      var at = indexOfJob(state.config.doc.jobs, jobId);
+      if (at < 0) {
+        if ($("job-dialog").open) { $("job-dialog").close(); }
+        toast("Job " + jobId + " is no longer in jobs.toml.", "error");
+        refresh();
+        return;
+      }
+      raw = state.config.doc.jobs[at];
+    }
+    fillEditor(jobId, raw);
+  }
+
+  function fillEditor(jobId, raw) {
+    state.editing = jobId;
+    optionCache = {};  // the scripts may have changed since the editor was last open
+    editor = { id: jobId, schedule: raw.schedule === undefined ? "manual" : raw.schedule, schedOpen: false,
+               monthly: null, idTouched: false };
+    $("j-title").textContent = jobId ? "Edit " + (raw.name || jobId) : "Add job";
+    $("j-name").value = raw.name || "";
+    $("j-id").hidden = !!jobId;
+    $("j-id").value = jobId ? "" : proposeId(raw.name || "");
+    $("j-id-text").textContent = jobId || "";
+    $("j-id-text").hidden = !jobId;
+    $("j-cwd").value = raw.cwd || "";
+    $("j-period").value = raw.period === "month" ? "month" : "day";
+    $("j-period-note").hidden = true;
+    $("j-sched-text").textContent = scheduleSummary(jobId, editor.schedule);
+    $("j-sched-change").hidden = false;
+    $("j-picker-slot").hidden = true;
+    formSteps = (raw.steps || []).map(function (st) { return newStep(st, !jobId); });
+    renderSteps();
+    ["pre", "post"].forEach(function (where) {
+      formChecks[where] = (raw[where] || []).map(function (c) { return newCheck(c, where); });
+      renderChecks(where);
+      $("j-" + where + "-box").open = false;
+    });
+    $("j-group").value = raw.group || "";
+    $("j-follow").value = raw.follow_up || "";
+    $("j-remind").value = raw.remind_from_day === undefined || raw.remind_from_day === null ? "" : String(raw.remind_from_day);
+    $("j-pause").value = raw.pause_seconds ? String(raw.pause_seconds) : "";
+    $("j-more").open = !jobId && !!raw.pause_seconds;  // a wait proposed for a new job stays visible
+    var vars = raw.vars || {};
+    formVars = Object.keys(vars).map(function (k) { return { key: k, value: String(vars[k]) }; });
+    renderVars();
+    $("j-notes").value = raw.notes || "";
+    $("j-notes-box").open = !!raw.notes;
+    var readOnly = !state.config.writable;
+    $("j-fields").disabled = readOnly;
+    $("j-save").disabled = readOnly;
+    $("j-readonly").textContent = readOnly
+      ? "Read only: " + (state.config.reason || "the page cannot write jobs.toml.") : "";
+    $("j-readonly").hidden = !readOnly;
     showResult("j-result", "");
-    $("job-dialog").showModal();
-    $("j-name").focus();
-    $("j-name").select();
+    if (!$("job-dialog").open) { $("job-dialog").showModal(); }
+    if (!readOnly) {
+      $("j-name").focus();
+      if (!jobId) { $("j-name").select(); }
+    }
   }
 
-  async function addJob() {
-    var paths = await pickFiles($("add-job"), null);
-    if (!paths.length) { return; }
-    // one script: named after it; several: after the folder of the first
-    var name = paths.length === 1 ? scriptStem(paths[0]) : (fileName(folderOf(paths[0])) || scriptStem(paths[0]));
-    openJobForm(null, { name: name, pause: DEFAULT_PAUSE, schedule: null,
-                        scripts: paths.map(function (p) { return { path: p, args: "" }; }) });
-  }
+  // Whole seconds or days as a number; anything else as typed, so the
+  // server names what is wrong with it.
+  function intOrText(text) { return /^\d+$/.test(text) ? parseInt(text, 10) : text; }
 
-  function editJob() {
-    var job = jobById(state.selected);
-    if (!job || !(job.scripts || []).length) { return; }
-    openJobForm(job.job_id, { name: job.name, pause: job.pause_seconds || 0, schedule: job.schedule_raw,
-                              scripts: job.scripts });
+  // The job as jobs.toml holds it, from the editor.
+  function jobFromForm() {
+    var job = {}, text;
+    var id = editor.id || $("j-id").value.trim();
+    if (id) { job.id = id; }
+    job.name = $("j-name").value.trim();
+    text = $("j-group").value.trim();
+    if (text) { job.group = text; }
+    job.cwd = $("j-cwd").value.trim();
+    job.period = $("j-period").value;
+    job.schedule = editor.schedOpen ? pickerToRaw(readPicker()) : editor.schedule;
+    text = $("j-remind").value.trim();
+    if (text) { job.remind_from_day = intOrText(text); }
+    text = $("j-pause").value.trim();
+    if (text) { job.pause_seconds = intOrText(text); }
+    var vars = {}, anyVar = false;
+    formVars.forEach(function (v) {
+      if (v.key.trim()) { vars[v.key.trim()] = v.value; anyVar = true; }
+    });
+    if (anyVar) { job.vars = vars; }
+    job.steps = formSteps.map(function (item) {
+      var step = { name: item.name.trim(), cmd: item.cmd.trim() };
+      if (item.cwd.trim()) { step.cwd = item.cwd.trim(); }
+      if (item.expect !== "") { step.expect_output = item.expect; }
+      return step;
+    });
+    ["pre", "post"].forEach(function (where) {
+      var list = formChecks[where].map(function (c) {
+        var check = { check: c.check };
+        check[c.key] = c.target.trim();
+        check.kind = c.kind;
+        if (c.check === "new_file" && c.name_period.trim()) { check.name_period = c.name_period; }
+        return check;
+      });
+      if (list.length) { job[where] = list; }
+    });
+    text = $("j-follow").value.trim();
+    if (text) { job.follow_up = text; }
+    text = $("j-notes").value.replace(/\s+$/, "");
+    if (text.trim()) { job.notes = text; }
+    return job;
   }
 
   async function saveJob(ev) {
     ev.preventDefault();
-    var scripts = formScripts.map(function (s) { return { path: s.path, args: s.args.trim() }; });
-    if (!scripts.length) { showResult("j-result", "Add at least one script."); return; }
-    var pause = 0, typed = $("j-pause").value.trim();
-    if (scripts.length > 1) {
-      if (!/^\d{1,4}$/.test(typed) || parseInt(typed, 10) > 3600) {
-        showResult("j-result", "Wait between scripts: whole seconds from 0 to 3600.");
-        return;
-      }
-      pause = parseInt(typed, 10);
-    }
-    var body = { name: $("j-name").value.trim(), scripts: scripts, pause_seconds: pause, schedule: readPicker() };
-    var editing = state.editing;
-    var res;
+    if (!editor || !state.config || !state.config.writable) { return; }
+    var job = jobFromForm(), editing = state.editing, body = { version: state.config.version, job: job }, res;
     try {
       res = await busy($("j-save"), function () {
-        return editing ? api("PUT", "/api/ui-jobs/" + enc(editing), body)
-                       : api("POST", "/api/ui-jobs", body);
+        return editing ? api("PUT", "/api/config/jobs/" + enc(editing), body)
+                       : api("POST", "/api/config/jobs", body);
       });
     } catch (e) {
       formError("job-dialog", "j-result", "Job not saved, could not reach the server: " + e.message);
       return;
     }
-    if (!res.ok) { formError("job-dialog", "j-result", "Job not saved: " + errorText(res)); return; }
+    if (!res.ok) {
+      if (res.status === 409 && errorText(res).indexOf(STALE_HINT) >= 0 && $("job-dialog").open) {
+        staleBox("j-result", "Job", errorText(res), function () { openJobEditor(state.editing); });
+        return;
+      }
+      formError("job-dialog", "j-result", "Job not saved: " + errorText(res));
+      return;
+    }
+    var id = editing || res.data.id || job.id;
+    var jobs = state.config.doc.jobs, at = indexOfJob(jobs, editing);
+    job.id = id;
+    if (at >= 0) { jobs[at] = job; } else { jobs.push(job); }
+    state.config.version = res.data.version;
     $("job-dialog").close();
-    toast(savedText("Saved job " + body.name + ".", res.data), savedKind(res.data));
-    selectJob(res.data.id);
+    toast(savedText(scheduledText("Saved job " + job.name + "."), res.data), savedKind(res.data));
+    selectJob(id);  // refreshes the board
+  }
+
+  async function addPythonJob() {
+    var data = await pickOnMachine($("add-job"), "/api/pick-file?multiple=1", undefined, null);
+    if (!data) { return; }
+    var paths = data.paths, picked = pickedSteps(data.written || paths, "py", "");
+    // one script: named after it; several: after the folder of the first
+    var name = paths.length === 1 ? scriptStem(paths[0]) : (fileName(folderOf(paths[0])) || scriptStem(paths[0]));
+    openJobEditor(null, { name: name, cwd: picked.cwd, period: "day", schedule: "manual", steps: picked.steps,
+                          pause_seconds: picked.steps.length > 1 ? DEFAULT_PAUSE : 0 });
+  }
+
+  function editJob() {
+    if (state.selected) { openJobEditor(state.selected); }
   }
 
   async function deleteJob() {
     var job = jobById(state.selected);
     if (!job) { return; }
     var yes = await ask({ title: "Delete " + job.name + "?",
-      text: "The job and its Task Scheduler task are removed. Its run history stays on disk.",
+      text: state.testInstall
+        ? "The job is removed. Its run history stays on disk. A test install has no Task Scheduler task to remove."
+        : "The job and its Task Scheduler task are removed. Its run history stays on disk.",
       confirm: "Delete job", danger: true });
     if (!yes) { return; }
     var res;
-    try { res = await api("DELETE", "/api/ui-jobs/" + enc(job.job_id)); }
-    catch (e) { toast("Delete: could not reach the server: " + e.message, "error"); return; }
-    if (!res.ok) { toast("Delete: " + errorText(res), "error"); return; }
+    try {
+      res = await api("GET", "/api/config");
+      if (res.ok && res.data) {
+        state.config = { doc: res.data.doc, version: res.data.version, writable: !!res.data.writable,
+                         reason: res.data.reason || "" };
+        res = await api("DELETE", "/api/config/jobs/" + enc(job.job_id), { version: res.data.version });
+      }
+    } catch (e) { toast("Job not deleted, could not reach the server: " + e.message, "error"); return; }
+    if (!res.ok) { toast("Job not deleted: " + errorText(res), "error"); return; }
+    var at = indexOfJob(state.config.doc.jobs, job.job_id);
+    if (at >= 0) { state.config.doc.jobs.splice(at, 1); }
+    state.config.version = res.data.version;
     closeDetail();
     toast(savedText("Deleted job " + job.name + ".", res.data), savedKind(res.data));
     refresh();
@@ -2775,7 +3584,7 @@ kbd {
     switch (ev.key) {
       case "j": stepSelection(1); break;
       case "k": stepSelection(-1); break;
-      case "r": if (job && !$("d-run").disabled) { startRun(job.job_id); } break;
+      case "r": if (job && !$("d-run").disabled) { runJob(job.job_id); } break;
       case "e": if (job) { openScheduleEditor(); } break;
       case "Escape": if (state.selected) { closeDetail(); } break;
       case "/": $("find").hidden = false; $("find").focus(); break;
@@ -2794,7 +3603,9 @@ kbd {
   $("range-next").appendChild(icon("right"));
   $("d-close").appendChild(icon("close"));
   $("d-run").insertBefore(icon("play"), $("d-run").firstChild);
-  $("add-job").insertBefore(icon("plus"), $("add-job").firstChild);
+  ["add-job", "add-any-job", "j-add-py", "j-add-ps1", "j-add-cmd", "j-pre-add", "j-post-add", "j-var-add"].forEach(function (id) {
+    $(id).insertBefore(icon("plus"), $(id).firstChild);
+  });
   Array.prototype.forEach.call(document.querySelectorAll(".icon-btn.dlg-close"), function (b) { b.appendChild(icon("close")); });
   Array.prototype.forEach.call(document.querySelectorAll(".dlg-close"), function (b) {
     b.addEventListener("click", function () { b.closest("dialog").close(); });
@@ -2819,17 +3630,46 @@ kbd {
   });
 
   $("d-close").addEventListener("click", closeDetail);
-  $("d-run").addEventListener("click", function () { if (state.selected) { startRun(state.selected); } });
+  $("d-run").addEventListener("click", function () { if (state.selected) { runJob(state.selected); } });
   $("d-edit").addEventListener("click", openScheduleEditor);
   $("d-edit-job").addEventListener("click", editJob);
   $("d-delete-job").addEventListener("click", deleteJob);
   $("picker").addEventListener("input", queuePreview);
   $("s-mode").addEventListener("change", syncPicker);
+  $("s-mode").addEventListener("change", schedModeChanged);
+  $("s-mode").addEventListener("change", schedDialogModeChanged);
+  $("s-period").addEventListener("change", function () { $("s-period-note").hidden = true; });
+  $("settings-open").addEventListener("click", openSettings);
+  $("settingsform").addEventListener("submit", saveSettings);
+  $("settings-dialog").addEventListener("close", function () { settingsEdit = null; });
+  $("sched-dialog").addEventListener("close", function () { schedState = null; });
   $("s-time-add").addEventListener("click", function () { addTimeRow(""); syncPicker(); });
   $("sched").addEventListener("submit", saveSchedule);
-  $("add-job").addEventListener("click", addJob);
-  $("j-pick").addEventListener("click", addScripts);
-  $("job-dialog").addEventListener("close", function () { state.editing = null; });
+  $("add-job").addEventListener("click", addPythonJob);
+  $("add-any-job").addEventListener("click", function () { openJobEditor(null); });
+  $("j-name").addEventListener("input", function () {
+    if (editor && !editor.id && !editor.idTouched) { $("j-id").value = proposeId($("j-name").value.trim()); }
+  });
+  $("j-id").addEventListener("input", function () { if (editor) { editor.idTouched = true; } });
+  $("j-cwd").addEventListener("change", function () {
+    formSteps.forEach(function (item) {
+      if (item.kind === "py" && !item.cwd.trim()) { item.options = null; loadOptions(item); renderArgs(item); }
+    });
+  });
+  $("j-cwd-pick").addEventListener("click", pickFolder);
+  $("j-sched-change").addEventListener("click", changeSchedule);
+  $("j-period").addEventListener("change", function () { $("j-period-note").hidden = true; });
+  $("j-add-py").addEventListener("click", function () { addScripts("py"); });
+  $("j-add-ps1").addEventListener("click", function () { addScripts("ps1"); });
+  $("j-add-cmd").addEventListener("click", addCommand);
+  $("j-pre-add").addEventListener("click", function () { addCheck("pre"); });
+  $("j-post-add").addEventListener("click", function () { addCheck("post"); });
+  $("j-var-add").addEventListener("click", function () {
+    formVars.push({ key: "", value: "" });
+    renderVars();
+    $("j-vars").lastElementChild.querySelector("input").focus();
+  });
+  $("job-dialog").addEventListener("close", function () { state.editing = null; editor = null; formSteps = []; });
   $("jobform").addEventListener("submit", saveJob);
   $("c-ok").addEventListener("click", function () { $("confirm-dialog").close("ok"); });
   $("c-cancel").addEventListener("click", function () { $("confirm-dialog").close(""); });

@@ -58,9 +58,11 @@ class Platform(Protocol):
 
     def http_status(self, url: str, timeout: float) -> int | None: ...
 
-    def pick_file(self, initial_dir: str) -> str | None: ...
+    def pick_file(self, initial_dir: str, kind: str = "py") -> str | None: ...
 
-    def pick_files(self, initial_dir: str) -> list[str]: ...
+    def pick_files(self, initial_dir: str, kind: str = "py") -> list[str]: ...
+
+    def pick_folder(self, initial_dir: str) -> str | None: ...
 
 
 # ------------------------------------------------------------ script builders
@@ -243,12 +245,18 @@ def http_status_script(url: str, timeout: float) -> str:
     ]) + "\n"
 
 
-def pick_file_script(initial_dir: str, multiple: bool = False) -> str:
-    """PowerShell that shows a Python-file open dialog in front of every
-    window and prints `PICKED:` plus the Base64 of the UTF-8 path (the
-    script itself stays ASCII; a cancelled dialog prints nothing). With
-    `multiple` several files can be chosen: one line each."""
-    return "\n".join([
+PICK_FILTERS = {
+    "py": "Python files (*.py)|*.py",
+    "ps1": "PowerShell scripts (*.ps1)|*.ps1",
+    "any": "All files (*.*)|*.*",
+}
+
+
+def _owner_lines(initial_dir: str) -> list[str]:
+    """The script head shared by both dialogs: an invisible TopMost owner
+    brings the dialog in front of the browser; it stays on screen (the
+    dialog centres on its owner)."""
+    return [
         "$ErrorActionPreference = 'Stop'",
         "Add-Type -AssemblyName System.Windows.Forms",
         "Add-Type -AssemblyName System.Drawing",
@@ -265,11 +273,45 @@ def pick_file_script(initial_dir: str, multiple: bool = False) -> str:
         "$owner.Size = New-Object System.Drawing.Size(1, 1)",
         "$owner.Show()",
         "$owner.Activate()",
+    ]
+
+
+def pick_folder_script(initial_dir: str) -> str:
+    """PowerShell that shows a folder dialog in front of every window and
+    prints `PICKED:` plus the Base64 of the UTF-8 path; cancelled prints
+    nothing."""
+    return "\n".join(_owner_lines(initial_dir) + [
+        "try {",
+        "    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog",
+        "    $dlg.Description = 'Choose a folder'",
+        "    if ($dir -and (Test-Path -LiteralPath $dir -PathType Container))"
+        " { $dlg.SelectedPath = $dir }",
+        "    if ($dlg.ShowDialog($owner) -eq "
+        "[System.Windows.Forms.DialogResult]::OK) {",
+        "        $bytes = [System.Text.Encoding]::UTF8.GetBytes("
+        "$dlg.SelectedPath)",
+        "        Write-Output ('PICKED:' + "
+        "[System.Convert]::ToBase64String($bytes))",
+        "    }",
+        "} finally {",
+        "    $owner.Dispose()",
+        "}",
+    ]) + "\n"
+
+
+def pick_file_script(initial_dir: str, multiple: bool = False,
+                     kind: str = "py") -> str:
+    """PowerShell that shows an open-file dialog (filter by `kind`: py,
+    ps1 or any) in front of every window and prints `PICKED:` plus the
+    Base64 of the UTF-8 path (the script itself stays ASCII; a cancelled
+    dialog prints nothing). With `multiple` several files can be chosen:
+    one line each."""
+    return "\n".join(_owner_lines(initial_dir) + [
         "try {",
         "    $dlg = New-Object System.Windows.Forms.OpenFileDialog",
-        "    $dlg.Filter = 'Python files (*.py)|*.py'",
-        "    $dlg.Title = 'Choose Python scripts'" if multiple
-        else "    $dlg.Title = 'Choose a Python script'",
+        f"    $dlg.Filter = '{PICK_FILTERS[kind]}'",
+        "    $dlg.Title = 'Choose files'" if multiple
+        else "    $dlg.Title = 'Choose a file'",
         "    $dlg.Multiselect = $true" if multiple
         else "    $dlg.Multiselect = $false",
         "    if ($dir -and (Test-Path -LiteralPath $dir -PathType Container))"
@@ -432,24 +474,35 @@ class WindowsPlatform:
             return None
         return parse_http_status(r.stdout)
 
-    def pick_file(self, initial_dir: str) -> str | None:
+    def pick_file(self, initial_dir: str, kind: str = "py") -> str | None:
         """Show the file dialog on the user's screen; None when cancelled,
         timed out or failed."""
         try:
-            r = self._run_ps(pick_file_script(initial_dir), timeout=600)
+            r = self._run_ps(pick_file_script(initial_dir, kind=kind),
+                             timeout=600)
         except Exception:  # timeout, PowerShell missing: no choice made
             return None
         return parse_pick_output(r.stdout)
 
-    def pick_files(self, initial_dir: str) -> list[str]:
+    def pick_files(self, initial_dir: str, kind: str = "py") -> list[str]:
         """Like pick_file, but several files may be chosen; [] when
         cancelled, timed out or failed."""
         try:
-            r = self._run_ps(pick_file_script(initial_dir, multiple=True),
-                             timeout=600)
+            r = self._run_ps(
+                pick_file_script(initial_dir, multiple=True, kind=kind),
+                timeout=600)
         except Exception:
             return []
         return parse_pick_outputs(r.stdout)
+
+    def pick_folder(self, initial_dir: str) -> str | None:
+        """Show the folder dialog; None when cancelled, timed out or
+        failed."""
+        try:
+            r = self._run_ps(pick_folder_script(initial_dir), timeout=600)
+        except Exception:
+            return None
+        return parse_pick_output(r.stdout)
 
     def notify(self, title: str, body: str) -> None:
         try:
@@ -616,14 +669,18 @@ class PosixPlatform:
         from control_center.checks import default_http_get
         return default_http_get(url, timeout)
 
-    def pick_file(self, initial_dir: str) -> str | None:
-        paths = self.pick_files(initial_dir)
+    def pick_file(self, initial_dir: str, kind: str = "py") -> str | None:
+        paths = self.pick_files(initial_dir, kind)
         return paths[0] if paths else None
 
-    def pick_files(self, initial_dir: str) -> list[str]:
+    def pick_files(self, initial_dir: str, kind: str = "py") -> list[str]:
         """Development: the paths in CONTROL_CENTER_PICK (os.pathsep apart)."""
         picked = os.environ.get("CONTROL_CENTER_PICK") or ""
         return [p for p in picked.split(os.pathsep) if p]
+
+    def pick_folder(self, initial_dir: str) -> str | None:
+        """Development: the folder in CONTROL_CENTER_PICK_DIR."""
+        return os.environ.get("CONTROL_CENTER_PICK_DIR") or None
 
     def create_startup_shortcut(self, name: str, target: str, arguments: str,
                                 workdir: str) -> None:

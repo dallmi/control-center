@@ -512,3 +512,16 @@ def test_duration_stats_counts_only_succeeded_runs():
 def test_duration_stats_empty():
     assert duration_stats([]) == {"runs": 0, "all_runs": 0, "avg": None,
                                   "longest": None, "last": None, "steps": []}
+
+
+def test_to_dict_has_source_but_no_page_script_fields(tmp_path):
+    """Page jobs are ordinary jobs now: the listing carries where a job
+    came from, but no script/args split of its steps."""
+    store = StateStore(tmp_path / "state", "m", lambda pid: True)
+    cfg = Config(tmp_path / "jobs.toml",
+                 Settings("", Path("."), "e", Path("."), "08:30", 8790, HOLS, ""),
+                 (job(id="a"),))
+    (st,) = job_statuses(cfg, store, FakePlatform(), at(MON, "08:00"))
+    d = st.to_dict()
+    assert d["source"] == "jobs.toml"
+    assert not {"script", "args", "scripts"} & set(d)

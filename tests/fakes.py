@@ -40,6 +40,8 @@ class FakePlatform:
         self.picked: str | None = None  # what pick_file answers
         self.picked_many: list[str] = []  # what pick_files answers
         self.pick_dirs: list[str] = []
+        self.pick_kinds: list[str] = []  # the kind of each file dialog
+        self.picked_dir: str | None = None  # what pick_folder answers
         self.awake_calls: list[bool] = []  # every keep_awake(on) in order
 
     def notify(self, title: str, body: str) -> None:
@@ -95,10 +97,16 @@ class FakePlatform:
         self.spawned.append((list(argv), Path(cwd)))
         return 40000 + len(self.spawned)
 
-    def pick_file(self, initial_dir: str) -> str | None:
+    def pick_file(self, initial_dir: str, kind: str = "py") -> str | None:
         self.pick_dirs.append(initial_dir)
+        self.pick_kinds.append(kind)
         return self.picked
 
-    def pick_files(self, initial_dir: str) -> list[str]:
+    def pick_files(self, initial_dir: str, kind: str = "py") -> list[str]:
         self.pick_dirs.append(initial_dir)
+        self.pick_kinds.append(kind)
         return list(self.picked_many)
+
+    def pick_folder(self, initial_dir: str) -> str | None:
+        self.pick_dirs.append(initial_dir)
+        return self.picked_dir

@@ -70,3 +70,27 @@ def test_dotfiles_are_not_bundled(tmp_path):
     builder.ROOT = tmp_path
     assert list(builder.bundled_files()) == [
         "control_center/static/index.html", "jobs.example.toml"]
+
+
+def _run_installer(*args):
+    subprocess.run([sys.executable, str(INSTALLER), *map(str, args)],
+                   check=True, capture_output=True)
+
+
+def test_installer_test_flag_writes_marker(tmp_path):
+    _run_installer(tmp_path / "a", "--test")
+    assert (tmp_path / "a" / "TEST_INSTALL").read_text().strip()
+    _run_installer("--test", tmp_path / "b")  # flag before the folder
+    assert (tmp_path / "b" / "TEST_INSTALL").is_file()
+    assert (tmp_path / "b" / "control_center" / "__main__.py").is_file()
+
+
+def test_installer_without_flag_writes_no_marker(tmp_path):
+    _install(tmp_path)
+    assert not (tmp_path / "TEST_INSTALL").exists()
+
+
+def test_installer_rerun_keeps_existing_marker(tmp_path):
+    _run_installer(tmp_path, "--test")
+    _install(tmp_path)
+    assert (tmp_path / "TEST_INSTALL").is_file()

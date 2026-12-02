@@ -2,13 +2,18 @@
 
 For working on the page and for screenshots: nothing here touches a real
 jobs.toml or state/. The demo app folder gets its own copy of the package (so
-Run on the page starts real, short demo runs), a jobs.toml, one page job and
-about four weeks of invented runs in every outcome. The page itself is served
-from this checkout, so an edit to static/index.html shows on reload.
+Run on the page starts real, short demo runs), a page-owned jobs.toml
+(seven configured jobs and two that were added on the page) and about four
+weeks of invented runs in every outcome. The page itself is served from this
+checkout, so an edit to static/index.html shows on reload.
 
     python scripts/demo.py                 # temp folder, port 8791
     python scripts/demo.py <folder>        # reuse/refresh that folder
     python scripts/demo.py --no-serve      # only write the demo folder
+    python scripts/demo.py --old-layout    # the former hand-written pair
+                                           # (jobs.toml + jobs.ui.toml), so
+                                           # serve's one-time conversion can
+                                           # be watched
 
 macOS/Linux only (development machine); needs `python` on PATH for the steps.
 """
@@ -26,9 +31,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from control_center import ui_jobs  # noqa: E402
 from control_center.__main__ import main as cc_main  # noqa: E402
-from control_center.config import Schedule, load_config  # noqa: E402
+from control_center.config import load_config  # noqa: E402
+from control_center.config_doc import read_doc, render  # noqa: E402
 from control_center.periods import is_business_day, nth_business_day  # noqa: E402
 from control_center.platform import current_platform  # noqa: E402
 from control_center.state import StateStore, machine_id  # noqa: E402
@@ -55,6 +60,9 @@ if a.fail:
 print(f"{a.label}: done")
 '''
 
+# The configured jobs in the former hand-written layout. The default demo
+# reads them into the page-owned jobs.toml (comments are dropped there);
+# --old-layout writes them as they are, comments included.
 JOBS_TOML = """# Demo configuration written by scripts/demo.py - safe to delete.
 [settings]
 projects   = '{projects}'
@@ -71,6 +79,7 @@ group    = 'cplan'
 cwd      = '{{projects}}/cplan'
 period   = 'day'
 schedule = {{ days = 'business', times = ['07:30', '09:00', '11:00'] }}
+# three attempts a day: a failed morning is repaired by the next one
 steps = [
   {{ name = 'Check files', cmd = 'step.py --seconds 3 --label check' }},
   {{ name = 'Refresh',     cmd = 'step.py --seconds 9 --lines 12 --label refresh' }},
@@ -96,7 +105,7 @@ name     = 'GEDULD monthly'
 cwd      = '{{projects}}/geduld'
 period   = 'month'
 schedule = {{ days = 'business', times = ['18:00'] }}
-remind_from_day = 5
+remind_from_day = 5               # reminder from the 5th if still not done
 steps = [
   {{ name = 'Profile export',  cmd = 'step.py --seconds 3 --label profile' }},
   {{ name = 'Process history', cmd = 'step.py --seconds 6 --label history' }},
@@ -195,9 +204,42 @@ SEQ_SCRIPTS = {
         'p.add_argument("--notify", action="store_true", help="send the summary mail")'),
 }
 
+# The two jobs that were added on the page: one script run by hand, and a
+# sequence of four scripts, each only after the one before succeeded. They
+# become ordinary jobs; --old-layout keeps them in the page's old
+# jobs.ui.toml.
+UI_JOBS_TOML = """\
+# jobs.ui.toml - written by the Control Center page; hand-added comments are not kept.
 
-def write_app(target: Path, port: int, today) -> None:
-    """The package copy, the step script per job folder and jobs.toml."""
+[[job]]
+id       = 'newsletter_stats'
+name     = 'Newsletter stats'
+cwd      = '{projects}/newsletter'
+period   = 'day'
+schedule = 'manual'
+steps = [
+  { name = 'Run newsletter_stats.py', cmd = 'python "{projects}/newsletter/newsletter_stats.py" --seconds 6 --label stats' },
+]
+
+[[job]]
+id       = '01_export_raw'
+name     = 'Month-end tables'
+cwd      = '{projects}/monthend'
+period   = 'month'
+schedule = { business_day = 2, times = ['06:30'] }
+pause_seconds = 5
+steps = [
+  { name = 'Run 01_export_raw.py', cmd = 'python "{projects}/monthend/01_export_raw.py" --source archive', cwd = '{projects}/monthend' },
+  { name = 'Run 02_clean_data.py', cmd = 'python "{projects}/monthend/02_clean_data.py" --strict', cwd = '{projects}/monthend' },
+  { name = 'Run 03_build_tables.py', cmd = 'python "{projects}/monthend/03_build_tables.py" --mode monthly --full', cwd = '{projects}/monthend' },
+  { name = 'Run 04_publish.py', cmd = 'python "{projects}/monthend/04_publish.py" test', cwd = '{projects}/monthend' },
+]
+"""
+
+
+def write_app(target: Path, port: int, today, old_layout: bool = False) -> None:
+    """The package copy, the step script per job folder and jobs.toml (and
+    with `old_layout` the former jobs.ui.toml)."""
     shutil.copytree(ROOT / "control_center", target / "control_center",
                     dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns("__pycache__"))
@@ -217,16 +259,30 @@ def write_app(target: Path, port: int, today) -> None:
     holiday = today + timedelta(days=11)
     while holiday.weekday() >= 5:
         holiday += timedelta(days=1)
-    (target / "jobs.toml").write_text(
-        JOBS_TOML.format(projects=projects.as_posix(), port=port,
-                         holidays=f"'{holiday.isoformat()}'"),
-        encoding="utf-8", newline="\n")
+    jobs_text = JOBS_TOML.format(projects=projects.as_posix(), port=port,
+                                 holidays=f"'{holiday.isoformat()}'")
     for stale in ("jobs.ui.toml", "state"):
         path = target / stale
         if path.is_dir():
             shutil.rmtree(path)
         elif path.exists():
             path.unlink()
+    if old_layout:
+        (target / "jobs.toml").write_text(jobs_text, encoding="utf-8",
+                                          newline="\n")
+        (target / "jobs.ui.toml").write_text(UI_JOBS_TOML, encoding="utf-8",
+                                             newline="\n")
+        return
+    # page-owned: both parts become ordinary jobs of one jobs.toml
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "a.toml").write_text(jobs_text, encoding="utf-8",
+                                          newline="\n")
+        (Path(tmp) / "b.toml").write_text(UI_JOBS_TOML, encoding="utf-8",
+                                          newline="\n")
+        doc, _ = read_doc(Path(tmp) / "a.toml")
+        doc["jobs"] += read_doc(Path(tmp) / "b.toml")[0]["jobs"]
+    (target / "jobs.toml").write_text(render(doc), encoding="utf-8",
+                                      newline="\n")
 
 
 class Seeder:
@@ -358,31 +414,13 @@ def seed(target: Path, now: datetime) -> None:
             s.run("headcount", s.at(d, "16:30"),
                   seconds=s.rng.uniform(300, 380))
 
-    # One job added on the page, run by hand now and then.
-    script = target / "projects" / "newsletter" / "newsletter_stats.py"
-    jid = ui_jobs.add_job(cfg, str(script), "Newsletter stats",
-                          "--seconds 6 --label stats", Schedule("manual"),
-                          target / "state" / "backup")
-    s.cfg = load_config(target / "jobs.toml")
+    jid, seq = "newsletter_stats", "01_export_raw"
     s.run(jid, s.at(today - timedelta(days=12), "10:05"), trigger="manual",
           seconds=45)
     s.run(jid, s.at(today - timedelta(days=5), "14:20"), "cancelled",
           trigger="manual", seconds=20, reason="cancelled by user")
     s.run(jid, s.at(today - timedelta(days=5), "14:22"), trigger="manual",
           seconds=50)
-
-    # A sequence: four scripts in order, each only after the one before
-    # succeeded, with a short wait in between.
-    folder = target / "projects" / "monthend"
-    first, *rest = sorted(SEQ_SCRIPTS)
-    seq = ui_jobs.add_job(
-        s.cfg, str(folder / first), "Month-end tables", "--source archive",
-        Schedule("business_day", None, 2, ("06:30",)),
-        target / "state" / "backup",
-        more=tuple(ui_jobs.Script(str(folder / name), args) for name, args in
-                   zip(rest, ("--strict", "--mode monthly --full", "test"))),
-        pause_seconds=5)
-    s.cfg = load_config(target / "jobs.toml")
     for back in (61, 31):
         s.run(seq, s.at(today - timedelta(days=back), "06:30"), seconds=900)
     s.run(seq, s.at(today - timedelta(days=3), "06:30"), "failed",
@@ -397,6 +435,9 @@ def main(argv: list[str]) -> int:
                                              "new temp folder)")
     p.add_argument("--port", type=int, default=8791)
     p.add_argument("--no-serve", action="store_true")
+    p.add_argument("--old-layout", action="store_true",
+                   help="write the former hand-written jobs.toml and the "
+                        "page's jobs.ui.toml; serve converts them at start")
     args = p.parse_args(argv)
     target = (Path(args.folder).resolve() if args.folder
               else Path(tempfile.mkdtemp(prefix="control-center-demo-")))
@@ -407,7 +448,7 @@ def main(argv: list[str]) -> int:
         str(target / "projects" / "monthend" / name)
         for name in sorted(SEQ_SCRIPTS, reverse=True)))
     now = datetime.now()
-    write_app(target, args.port, now.date())
+    write_app(target, args.port, now.date(), args.old_layout)
     seed(target, now)
     print(f"demo app folder: {target}")
     if args.no_serve:

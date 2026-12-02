@@ -102,18 +102,28 @@ def _write_atomic(path: Path, text: str,
             except OSError:
                 pass
             raise
-    # On Windows the replace fails while another process (the UI, a virus
-    # scanner) has the target open; that lasts moments, so try again.
+    try:
+        _replace_retrying(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _replace_retrying(src: Path, dst: Path) -> None:
+    """os.replace(src, dst), tried again on PermissionError.
+
+    On Windows the replace fails while another process (the UI, a virus
+    scanner) has a file open; that lasts moments, so try again. The last
+    PermissionError is raised after REPLACE_ATTEMPTS tries."""
     for attempt in range(1, REPLACE_ATTEMPTS + 1):
         try:
-            os.replace(tmp, path)
+            os.replace(src, dst)
             return
         except PermissionError:
             if attempt == REPLACE_ATTEMPTS:
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
                 raise
             time.sleep(REPLACE_RETRY_DELAY)
 

@@ -38,8 +38,8 @@ def test_page_shows_last_check_line():
 def test_page_has_picker_and_job_form():
     html = PAGE.read_text(encoding="ascii")
     for marker in ['id="s-wd-mon"', 'id="s-wd-sun"', 'type="time"', 'id="s-time-add"',
-                   'id="add-job"', 'id="jobform"', 'id="j-pick"', 'id="d-edit-job"',
-                   'id="d-delete-job"', "/api/pick-file", "/api/ui-jobs", "ui_error",
+                   'id="add-job"', 'id="jobform"', 'id="d-edit-job"',
+                   'id="d-delete-job"', "/api/pick-file", "ui_error",
                    "addBlocked"]:
         assert marker in html
 
@@ -97,8 +97,8 @@ def test_page_shows_typical_durations():
 
 def test_page_has_script_sequences_and_argument_forms():
     html = PAGE.read_text(encoding="ascii")
-    for marker in ['id="j-scripts"', 'id="j-pause"', "/api/pick-file?multiple=1",
-                   "/api/script-options", "job.scripts", "pause_seconds",
+    for marker in ['id="j-steps"', 'id="j-pause"', "/api/pick-file?multiple=1",
+                   "/api/script-options", "pause_seconds",
                    "function dragScript(", "function readArgs(",
                    "function writeArgs("]:
         assert marker in html
@@ -118,3 +118,53 @@ def test_page_previews_the_configured_steps():
     for marker in ['id="plan-view"', "job.steps", "job.steps_changed",
                    "function renderPlan("]:
         assert marker in html
+
+
+def test_page_has_general_job_editor():
+    html = PAGE.read_text(encoding="ascii")
+    for marker in ['id="j-steps"', 'id="j-pre"', 'id="j-post"', 'id="j-notes"',
+                   'id="j-period"', 'id="j-cwd-pick"', 'id="add-any-job"',
+                   "/api/config", "function splitCommand(", "function jobFromForm("]:
+        assert marker in html
+    assert "/api/ui-jobs" not in html and "added in page" not in html
+
+
+def test_page_has_settings_period_and_test_cues():
+    html = PAGE.read_text(encoding="ascii")
+    for marker in ['id="settings-dialog"', 'id="s-period"', 'id="test-mark"',
+                   'id="conversion-note"', "test_install",
+                   "This runs the real commands against the real project folders."]:
+        assert marker in html
+
+
+def test_page_keeps_shell_chains_as_text_and_follows_folder_changes():
+    html = PAGE.read_text(encoding="ascii")
+    # a line with &, |, < or > outside quotes never becomes option controls
+    assert "function chainsCommands(" in html
+    assert "chainsCommands(item.args)" in html
+    # writeArgs before the options are read changes nothing
+    assert "if (!item.options) { return; }" in html
+    # both job-folder handlers redraw the argument controls at once
+    assert html.count("item.options = null; loadOptions(item); renderArgs(item);") == 3
+
+
+def test_page_follow_up_spans_lines():
+    html = PAGE.read_text(encoding="ascii")
+    assert '<textarea id="j-follow"' in html
+    assert '<input id="j-follow"' not in html
+    assert ".note.follow { white-space: pre-line; }" in html
+
+
+def test_page_says_a_test_install_schedules_nothing():
+    html = PAGE.read_text(encoding="ascii")
+    assert '"test install: not scheduled"' in html
+    assert html.count("scheduledText(") == 3  # definition, schedule, job save
+    assert "nextRunText(job, next)" in html
+    assert "A test install has no Task Scheduler task to remove." in html
+    assert "conv.logged" in html
+
+
+def test_page_never_sends_jobs_to_the_file():
+    html = PAGE.read_text(encoding="ascii")
+    assert "define jobs in jobs.toml" not in html
+    assert "or Add job for any other command" in html

@@ -1,3 +1,4 @@
+import dataclasses
 from datetime import date
 from pathlib import Path
 
@@ -5,7 +6,7 @@ import pytest
 
 from control_center.config import (
     Check, ConfigError, Schedule, format_schedule, load_config,
-    parse_schedule, save_schedule,
+    PAGE_HEADER, is_page_owned, parse_schedule,
 )
 from tests.fakes import write_config
 
@@ -174,79 +175,19 @@ def test_weekdays_schedule_rejects(bad):
         parse_schedule({"weekdays": bad, "times": ["09:00"]}, "x")
 
 
-def test_save_schedule_writes_weekdays(tmp_path):
-    jobs = (
-        "[[job]]\n"
-        "id = 'j'\n"
-        "name = 'J'\n"
-        "cwd = '{projects}\\j'\n"
-        "period = 'day'\n"
-        "schedule = 'manual'\n"
-        "steps = [ { name = 'S', cmd = 'a.ps1' } ]\n"
-    )
-    p = write_config(tmp_path, jobs)
-    new = Schedule("weekdays", times=("09:00",), weekdays=("tue", "thu"))
-    save_schedule(p, "j", new)
-    assert load_config(p, env=ENV).job("j").schedule == new
-
-
-def test_save_schedule_roundtrip(tmp_path):
-    jobs = (
-        "# top comment\n"
-        "[[job]]\n"
-        "id = 'other'\n"
-        "name = 'Other'\n"
-        "cwd = '{projects}\\o'\n"
-        "period = 'day'\n"
-        "schedule = 'manual'   \n"
-        "steps = [ { name = 'S', cmd = 'a.ps1' } ]\n"
-        "\n"
-        "[[job]]\n"
-        "id = 'geduld'\n"
-        "name = 'GEDULD'\n"
-        "# keep this comment\n"
-        "cwd = '{projects}\\g'\n"
-        "period = 'month'\n"
-        "  schedule = { days = 'business', times = ['18:00'] }\n"
-        "steps = [\n"
-        "  { name = 'S', cmd = 'a.ps1' },\n"
-        "]\n"
-        "# tail comment\n"
-    )
-    p = write_config(tmp_path, jobs)
-    before = p.read_text().splitlines()
-    new = Schedule("days", "daily", None, ("06:00",))
-    save_schedule(p, "geduld", new)
-    assert load_config(p, env=ENV).job("geduld").schedule == new
-    assert load_config(p, env=ENV).job("other").schedule == Schedule("manual")
-    after = p.read_text().splitlines()
-    assert len(after) == len(before)
-    changed = [i for i, (a, b) in enumerate(zip(before, after)) if a != b]
-    assert len(changed) == 1
-    assert "geduld" not in after[changed[0]]
-    assert after[changed[0]].lstrip().startswith("schedule")
-    assert "# keep this comment" in after
-
-
-def test_save_schedule_inserts_when_missing(tmp_path):
-    jobs = job_block(schedule=None)
-    p = write_config(tmp_path, jobs)
-    before = p.read_text().splitlines()
-    save_schedule(p, "j1", Schedule("day", None, 2, ("08:00",)))
-    after = p.read_text().splitlines()
-    assert len(after) == len(before) + 1
-    assert load_config(p, env=ENV).job("j1").schedule == Schedule(
-        "day", None, 2, ("08:00",))
-    idx = after.index("id = 'j1'")
-    assert after[idx + 1].startswith("schedule")
-
-
-def test_save_schedule_unknown_job_or_invalid(tmp_path):
-    p = write_config(tmp_path, job_block())
-    with pytest.raises(ConfigError):
-        save_schedule(p, "zzz", Schedule("manual"))
-    with pytest.raises(ConfigError):
-        save_schedule(p, "j1", Schedule("days", "weekly", None, ("07:00",)))
+def test_example_is_page_owned_and_loads():
+    text = (ROOT / "jobs.example.toml").read_text(encoding="ascii")
+    assert is_page_owned(text)
+    assert "\r" not in text
+    env = {"OneDrive": "D:\\OneDrive"}
+    cfg = load_config(ROOT / "jobs.example.toml", env=env)
+    assert len(cfg.jobs) >= 3
+    # the page-owned example loads exactly what the hand-written one did
+    old = load_config(ROOT / "tests" / "fixtures" / "jobs.old-layout.toml",
+                      env=env)
+    assert cfg.settings == old.settings
+    assert [dataclasses.replace(j, source="") for j in cfg.jobs] == \
+        [dataclasses.replace(j, source="") for j in old.jobs]
 
 
 def test_example_file_parses():
@@ -322,51 +263,6 @@ def test_bom_file_loads(tmp_path):
     p = write_config(tmp_path, job_block(name="'Grüße'"))
     p.write_bytes(b"\xef\xbb\xbf" + p.read_bytes())
     assert load_config(p, env=ENV).jobs[0].name == "Grüße"
-
-
-def test_save_schedule_invalid_result_leaves_file_untouched(tmp_path):
-    # Valid TOML, but the schedule spans lines: rewriting only the first
-    # line would leave a dangling fragment and break the file.
-    jobs = job_block(
-        schedule="{ days = 'business', times = [\n  '07:30',\n] }")
-    p = write_config(tmp_path, jobs)
-    assert load_config(p, env=ENV).job("j1").schedule.times == ("07:30",)
-    before = p.read_bytes()
-    with pytest.raises(ConfigError) as exc:
-        save_schedule(p, "j1", Schedule("manual"))
-    assert "jobs.toml" in str(exc.value)
-    assert p.read_bytes() == before
-    assert sorted(x.name for x in tmp_path.iterdir()) == ["jobs.toml"]
-
-
-def test_save_schedule_retries_replace(tmp_path, monkeypatch):
-    from control_center import config, state
-    p = write_config(tmp_path, job_block())
-    real = state.os.replace
-    calls = []
-
-    def flaky(src, dst):
-        calls.append(dst)
-        if len(calls) <= 2:
-            raise PermissionError(13, "Access is denied")
-        return real(src, dst)
-
-    monkeypatch.setattr(state.os, "replace", flaky)
-    monkeypatch.setattr(state, "REPLACE_RETRY_DELAY", 0)
-    save_schedule(p, "j1", Schedule("day", None, 2, ("08:00",)))
-    assert len(calls) == 3
-    assert load_config(p, env=ENV).job("j1").schedule.n == 2
-    assert sorted(x.name for x in tmp_path.iterdir()) == ["jobs.toml"]
-
-
-def test_save_schedule_keeps_bom_and_crlf(tmp_path):
-    p = write_config(tmp_path, job_block())
-    p.write_bytes(b"\xef\xbb\xbf" + p.read_bytes().replace(b"\n", b"\r\n"))
-    save_schedule(p, "j1", Schedule("day", None, 2, ("08:00",)))
-    data = p.read_bytes()
-    assert data.startswith(b"\xef\xbb\xbf[settings]")
-    assert b"schedule = { day = 2, times = ['08:00'] }\r\n" in data
-    assert data.count(b"\n") == data.count(b"\r\n")
 
 
 # ------------------------------------------------ name_period (content hashes)
@@ -523,3 +419,62 @@ def test_step_cwd_must_be_text_and_expandable(tmp_path):
         with pytest.raises(ConfigError, match="cwd"):
             load_config(write_config(tmp_path, job_block(steps=steps)),
                         env=ENV)
+
+
+# ------------------------------------------------- notes, page-owned file
+
+JOB = """
+[[job]]
+id = 'alpha'
+name = 'Alpha'
+cwd = '{projects}'
+period = 'day'
+steps = [{ name = 'Go', cmd = 'echo a' }]
+"""
+UI_JOB = """
+[[job]]
+id = 'beta'
+name = 'Beta'
+cwd = '{projects}'
+period = 'day'
+steps = [{ name = 'Go', cmd = 'python "D:\\Tools\\b.py"' }]
+"""
+
+
+def test_notes_key_is_accepted_and_ignored(tmp_path):
+    write_config(tmp_path, JOB.replace("period", "notes = 'why'\nperiod"))
+    cfg = load_config(tmp_path / "jobs.toml")
+    assert cfg.jobs[0].id == "alpha"
+
+
+def test_notes_must_be_a_string(tmp_path):
+    write_config(tmp_path, JOB.replace("period", "notes = 5\nperiod"))
+    with pytest.raises(ConfigError, match="job 'alpha': notes must be a string"):
+        load_config(tmp_path / "jobs.toml")
+
+
+def test_page_owned_file_ignores_leftover_ui_file(tmp_path):
+    p = write_config(tmp_path, JOB)
+    p.write_text(PAGE_HEADER + p.read_text(), encoding="utf-8")
+    (tmp_path / "jobs.ui.toml").write_text(UI_JOB)
+    cfg = load_config(p)
+    assert [j.id for j in cfg.jobs] == ["alpha"] and cfg.ui_error is None
+
+
+def test_hand_written_file_still_reads_ui_file(tmp_path):
+    p = write_config(tmp_path, JOB)
+    (tmp_path / "jobs.ui.toml").write_text(UI_JOB)
+    assert [j.id for j in load_config(p).jobs] == ["alpha", "beta"]
+
+
+def test_is_page_owned():
+    assert is_page_owned("\ufeff" + PAGE_HEADER + "[settings]\n")
+    assert not is_page_owned("# my jobs\n" + PAGE_HEADER)
+
+
+def test_no_old_write_path_is_kept():
+    """The page writes jobs.toml through config_doc only."""
+    from control_center import config
+    for name in ("save_schedule", "_valid_toml", "_SCHED_RE", "_ID_RE",
+                 "_HEADER_RE"):
+        assert not hasattr(config, name), name

@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 import sys
 import threading
 import urllib.error
@@ -7,7 +9,9 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from control_center.platform import TaskSpec
+from control_center.config import PAGE_HEADER
+from control_center.convert import ConversionResult
+from control_center.platform import TaskSpec, TaskTrigger
 from control_center.server import make_server
 from control_center.state import StateStore, machine_id
 from tests.fakes import FakePlatform, write_config
@@ -48,11 +52,13 @@ class Client:
         return status, json.loads(raw)
 
 
-@pytest.fixture
-def env(tmp_path):
-    write_config(tmp_path, JOB)
-    plat = FakePlatform()
-    server = make_server(tmp_path, plat, port=0, now=lambda: NOW)
+def _serve(tmp_path, plat, page_owned=False, job=JOB, **kw):
+    """Start a server on tmp_path; yields (client, plat, store, tmp_path)."""
+    path = write_config(tmp_path, job)
+    if page_owned:
+        path.write_text(PAGE_HEADER + path.read_text(encoding="utf-8"),
+                        encoding="utf-8", newline="\n")
+    server = make_server(tmp_path, plat, port=0, now=lambda: NOW, **kw)
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     store = StateStore(tmp_path / "state", machine_id(plat.computer_name()),
@@ -62,6 +68,38 @@ def env(tmp_path):
     yield client, plat, store, tmp_path
     server.shutdown()
     server.server_close()
+
+
+@pytest.fixture
+def env(tmp_path):
+    """A hand-written jobs.toml (not converted yet)."""
+    yield from _serve(tmp_path, FakePlatform())
+
+
+@pytest.fixture
+def conv_env(tmp_path):
+    """A converted, page-owned jobs.toml."""
+    yield from _serve(tmp_path, FakePlatform(), page_owned=True)
+
+
+class NoTaskCalls(FakePlatform):
+    """Fails the test on any Task Scheduler call."""
+
+    def register_task(self, spec):
+        raise AssertionError(f"register_task({spec.name}) in test mode")
+
+    def delete_task(self, name):
+        raise AssertionError(f"delete_task({name}) in test mode")
+
+    def list_tasks(self, prefix):
+        raise AssertionError("list_tasks in test mode")
+
+
+@pytest.fixture
+def conv_env_test(tmp_path):
+    """conv_env in a test install."""
+    yield from _serve(tmp_path, NoTaskCalls(), page_owned=True,
+                      test_install=True)
 
 
 def test_binds_loopback_only(env):
@@ -131,27 +169,6 @@ def test_run_conflict_409(env):
     assert status == 409
     assert "error" in data
     assert plat.spawned == []
-
-
-def test_schedule_put_saves_and_syncs(env):
-    client, plat, _, tmp_path = env
-    status, data = client.json("PUT", "/api/jobs/alpha/schedule", {
-        "kind": "days", "days": "business", "times": ["07:30", "09:00"]})
-    assert status == 200
-    assert data == {"schedule": "workdays 07:30 (+1)"}
-    assert "days = 'business'" in (tmp_path / "jobs.toml").read_text()
-    assert "CC-alpha" in plat.tasks
-
-
-def test_schedule_put_invalid_400(env):
-    client, plat, _, tmp_path = env
-    before = (tmp_path / "jobs.toml").read_text()
-    status, data = client.json("PUT", "/api/jobs/alpha/schedule", {
-        "kind": "days", "days": "business", "times": ["7:30"]})
-    assert status == 400
-    assert "times" in data["error"]
-    assert (tmp_path / "jobs.toml").read_text() == before
-    assert plat.tasks == {}
 
 
 def test_log_tail_last_lines(env):
@@ -318,23 +335,6 @@ def test_log_tail_of_large_log(env):
     assert len(lines) == 5000 and lines[-1] == f"line {n-1:06d}"
 
 
-def test_schedule_reload_failure_409(env, monkeypatch):
-    client, _, _, _ = env
-    from control_center import server as srv
-    calls = {"n": 0}
-    real = srv.load_config
-
-    def flaky(path, *a, **k):
-        calls["n"] += 1
-        if calls["n"] >= 2:  # first call is the pre-check
-            raise srv.ConfigError("boom")
-        return real(path, *a, **k)
-    monkeypatch.setattr(srv, "load_config", flaky)
-    status, data = client.json("PUT", "/api/jobs/alpha/schedule",
-                               {"kind": "manual"})
-    assert status == 409 and "boom" in data["error"]
-
-
 def test_run_conflict_when_group_member_runs(env):
     client, plat, store, tmp_path = env
     write_config(tmp_path, JOB.replace("schedule =", "group = 'cplan'\nschedule ="))
@@ -346,34 +346,6 @@ def test_run_conflict_when_group_member_runs(env):
     assert plat.spawned == []
     assert store.acquire("alpha", 2, NOW) is not None  # probe released it
     lock.release()
-
-
-def test_schedule_puts_are_serialised(env, monkeypatch):
-    client, _, _, _ = env
-    from control_center import server as srv
-    active = {"now": 0, "max": 0}
-    real = srv.save_schedule
-
-    def slow(*a, **k):
-        import time
-        active["now"] += 1
-        active["max"] = max(active["max"], active["now"])
-        time.sleep(0.1)
-        try:
-            return real(*a, **k)
-        finally:
-            active["now"] -= 1
-    monkeypatch.setattr(srv, "save_schedule", slow)
-    results = []
-    threads = [threading.Thread(target=lambda: results.append(client.json(
-        "PUT", "/api/jobs/alpha/schedule", {"kind": "manual"})[0]))
-        for _ in range(3)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert results == [200, 200, 200]
-    assert active["max"] == 1
 
 
 def _put_run(store, outcome, started):
@@ -401,40 +373,14 @@ def test_jobs_listing_only_no_new_data(env):
     assert job["last_check"] == "2026-11-30T09:00:00"
 
 
-# ------------------------------------------------------------ page jobs
-
-WEEKLY_BODY = {"kind": "weekdays", "weekdays": ["tue", "thu"],
-               "times": ["09:00"]}
-
-
-def _script(tmp_path, name="export.py"):
-    folder = tmp_path / "tools"
-    folder.mkdir(exist_ok=True)
-    p = folder / name
-    p.write_text("print('hi')\n", encoding="utf-8")
-    return str(p)
-
-
-def _ui_body(tmp_path, **over):
-    body = {"path": _script(tmp_path), "name": "Export", "args": "--quiet",
-            "schedule": {"kind": "days", "days": "business",
-                         "times": ["07:30"]}}
-    body.update(over)
-    return body
-
-
-def _add(client, tmp_path, **over):
-    status, data = client.json("POST", "/api/ui-jobs",
-                               _ui_body(tmp_path, **over))
-    assert status == 200, data
-    return data["id"]
-
+# ------------------------------------------------------------ file dialog
 
 def test_pick_file_endpoint(env):
     client, plat, _, _ = env
     plat.picked = "D:\\Tools\\x.py"
     assert client.json("POST", "/api/pick-file") == (
-        200, {"path": "D:\\Tools\\x.py", "paths": ["D:\\Tools\\x.py"]})
+        200, {"path": "D:\\Tools\\x.py", "paths": ["D:\\Tools\\x.py"],
+              "written": ["D:\\Tools\\x.py"]})
     assert len(plat.pick_dirs) == 1
     plat.picked = None
     assert client.json("POST", "/api/pick-file") == (200, {"cancelled": True})
@@ -450,166 +396,6 @@ def test_pick_file_second_call_409(env):
         srv.pick_lock.release()
     assert status == 409 and "error" in data
     assert plat.pick_dirs == []
-
-
-def test_ui_job_add_edit_delete(env):
-    client, plat, _, tmp_path = env
-    jid = _add(client, tmp_path, schedule={
-        "kind": "days", "days": "business", "times": ["07:30"]})
-    assert jid == "export"
-    _, _, raw = client.call("GET", "/api/jobs")
-    job = next(j for j in json.loads(raw)["jobs"] if j["job_id"] == jid)
-    assert job["source"] == "jobs.ui.toml"
-    assert job["script"] == _script(tmp_path)
-    assert job["args"] == "--quiet"
-    alpha = next(j for j in json.loads(raw)["jobs"]
-                 if j["job_id"] == "alpha")
-    assert alpha["script"] == "" and alpha["args"] == ""
-    assert "CC-export" in plat.tasks
-    assert (tmp_path / "jobs.ui.toml").exists()
-
-    status, data = client.json("PUT", f"/api/ui-jobs/{jid}", _ui_body(
-        tmp_path, name="Renamed", args="", schedule=WEEKLY_BODY))
-    assert (status, data) == (200, {"id": jid})
-    _, _, raw = client.call("GET", "/api/jobs")
-    job = next(j for j in json.loads(raw)["jobs"] if j["job_id"] == jid)
-    assert job["name"] == "Renamed" and job["args"] == ""
-    assert job["schedule_raw"]["kind"] == "weekdays"
-    assert plat.tasks["CC-export"].triggers[0].kind == "weekly"
-
-    status, data = client.json("DELETE", f"/api/ui-jobs/{jid}")
-    assert (status, data) == (200, {"deleted": jid})
-    assert "CC-export" not in plat.tasks
-    _, _, raw = client.call("GET", "/api/jobs")
-    assert [j["job_id"] for j in json.loads(raw)["jobs"]] == ["alpha"]
-    assert list((tmp_path / "state" / "backup").glob("jobs.ui-*.toml"))
-
-
-def test_ui_job_add_invalid_400(env):
-    client, plat, _, tmp_path = env
-    status, data = client.json("POST", "/api/ui-jobs", _ui_body(
-        tmp_path, path=str(tmp_path / "missing.py")))
-    assert status == 400 and "not found" in data["error"]
-    status, data = client.json("POST", "/api/ui-jobs", _ui_body(
-        tmp_path, schedule={"kind": "days", "days": "business",
-                            "times": ["7:30"]}))
-    assert status == 400 and "times" in data["error"]
-    status, data = client.json("POST", "/api/ui-jobs", {"name": "x"})
-    assert status == 400
-    status, data = client.json("POST", "/api/ui-jobs", _ui_body(
-        tmp_path, name=5))
-    assert status == 400
-    assert not (tmp_path / "jobs.ui.toml").exists()
-
-
-def test_ui_job_unknown_id_404(env):
-    client, _, _, tmp_path = env
-    assert client.json("PUT", "/api/ui-jobs/nope",
-                       _ui_body(tmp_path))[0] == 404
-    assert client.json("DELETE", "/api/ui-jobs/nope")[0] == 404
-
-
-def test_ui_job_put_on_jobs_toml_job_409(env):
-    client, _, _, tmp_path = env
-    before = (tmp_path / "jobs.toml").read_text()
-    status, data = client.json("PUT", "/api/ui-jobs/alpha",
-                               _ui_body(tmp_path))
-    assert status == 409 and "jobs.toml" in data["error"]
-    status, data = client.json("DELETE", "/api/ui-jobs/alpha")
-    assert status == 409 and "jobs.toml" in data["error"]
-    assert (tmp_path / "jobs.toml").read_text() == before
-    assert not (tmp_path / "jobs.ui.toml").exists()
-
-
-def test_schedule_put_weekdays_on_page_job(env):
-    client, plat, _, tmp_path = env
-    jid = _add(client, tmp_path, schedule={
-        "kind": "day", "n": 5, "times": ["18:00"]})
-    ui = tmp_path / "jobs.ui.toml"
-    assert "period   = 'month'" in ui.read_text()
-    status, data = client.json("PUT", f"/api/jobs/{jid}/schedule",
-                               WEEKLY_BODY)
-    assert status == 200 and "schedule" in data
-    assert "period   = 'day'" in ui.read_text()
-    assert "weekdays" in ui.read_text()
-    assert "schedule = { weekdays" not in (tmp_path / "jobs.toml").read_text()
-    assert plat.tasks["CC-export"].triggers[0].kind == "weekly"
-    status, _ = client.json("PUT", f"/api/jobs/{jid}/schedule", {
-        "kind": "business_day", "n": 3, "times": ["08:00"]})
-    assert status == 200
-    assert "period   = 'month'" in ui.read_text()
-
-
-def test_schedule_put_weekdays_on_jobs_toml_job(env):
-    client, plat, _, tmp_path = env
-    status, _ = client.json("PUT", "/api/jobs/alpha/schedule", WEEKLY_BODY)
-    assert status == 200
-    assert "weekdays" in (tmp_path / "jobs.toml").read_text()
-
-
-def test_ui_job_writes_refused_while_ui_error(env):
-    client, plat, _, tmp_path = env
-    jid = _add(client, tmp_path)
-    ui = tmp_path / "jobs.ui.toml"
-    ui.write_text("[[job]]\nid = ", encoding="utf-8")
-    broken = ui.read_text()
-    calls = [
-        ("POST", "/api/ui-jobs", _ui_body(tmp_path)),
-        ("PUT", f"/api/ui-jobs/{jid}", _ui_body(tmp_path)),
-        ("PUT", "/api/ui-jobs/alpha", _ui_body(tmp_path)),
-        ("DELETE", f"/api/ui-jobs/{jid}", None),
-        ("PUT", f"/api/jobs/{jid}/schedule", WEEKLY_BODY),
-    ]
-    for method, path, body in calls:
-        status, data = client.json(method, path, body)
-        assert status == 409, (method, path, data)
-        assert "jobs.ui.toml" in data["error"]
-    assert ui.read_text() == broken
-    assert "CC-export" in plat.tasks  # the broken file hides, not deletes
-
-
-def test_hand_edited_job_in_ui_file_409(env):
-    client, _, _, tmp_path = env
-    (tmp_path / "jobs.ui.toml").write_text(
-        "[[job]]\nid = 'hand'\nname = 'Hand'\ncwd = '{projects}'\n"
-        "period = 'day'\nschedule = 'manual'\n"
-        "steps = [{ name = 'Go', cmd = 'echo hi' }]\n", encoding="utf-8")
-    status, data = client.json("DELETE", "/api/ui-jobs/hand")
-    assert status == 409 and "not a page job" in data["error"]
-    _, _, raw = client.call("GET", "/api/jobs")
-    hand = next(j for j in json.loads(raw)["jobs"] if j["job_id"] == "hand")
-    assert hand["script"] == "" and hand["args"] == ""
-
-
-def test_ui_job_write_oserror_is_readable_500(env, monkeypatch):
-    client, _, _, tmp_path = env
-    from control_center import ui_jobs
-
-    def boom(*a, **k):
-        raise PermissionError("backup folder is read-only")
-
-    jid = _add(client, tmp_path)
-    monkeypatch.setattr(ui_jobs, "_backup", boom)
-    status, data = client.json("DELETE", f"/api/ui-jobs/{jid}")
-    assert status == 500
-    assert data["error"].startswith("could not write jobs.ui.toml: ")
-    assert "read-only" in data["error"]
-
-
-def test_delete_requires_csrf_header(env):
-    client, plat, _, tmp_path = env
-    jid = _add(client, tmp_path)
-    status, _, _ = client.call("DELETE", f"/api/ui-jobs/{jid}", header=False)
-    assert status == 403
-    assert "CC-export" in plat.tasks
-
-
-def test_delete_bad_host_rejected(env):
-    client, _, _, tmp_path = env
-    jid = _add(client, tmp_path)
-    status, _, _ = client.call("DELETE", f"/api/ui-jobs/{jid}",
-                               host="evil.example:80")
-    assert status == 403
 
 
 # ------------------------------------------------ board data, schedule preview
@@ -666,7 +452,7 @@ def test_schedule_preview_changes_nothing_and_needs_the_header(env):
     assert client.call("POST", "/api/schedule/preview", body, header=False)[0] == 403
 
 
-# ------------------------------------------------ script sequences, script options
+# ------------------------------------------------ several files, script options
 
 def test_pick_several_files_sorted_by_name(env):
     client, plat, _, _ = env
@@ -680,47 +466,6 @@ def test_pick_several_files_sorted_by_name(env):
     plat.picked_many = []
     assert client.json("POST", "/api/pick-file?multiple=1") == (
         200, {"cancelled": True})
-
-
-def test_ui_job_with_several_scripts(env):
-    client, plat, _, tmp_path = env
-    a, b = _script(tmp_path, "a.py"), _script(tmp_path, "b.py")
-    body = {"name": "Seq", "pause_seconds": 10,
-            "scripts": [{"path": a, "args": "--full"}, {"path": b}],
-            "schedule": {"kind": "manual"}}
-    status, data = client.json("POST", "/api/ui-jobs", body)
-    assert (status, data) == (200, {"id": "a"})
-    _, listing = client.json("GET", "/api/jobs")
-    job = next(j for j in listing["jobs"] if j["job_id"] == "a")
-    assert job["scripts"] == [{"path": a, "args": "--full"},
-                              {"path": b, "args": ""}]
-    assert job["script"] == a and job["args"] == "--full"
-    assert job["pause_seconds"] == 10
-    alpha = next(j for j in listing["jobs"] if j["job_id"] == "alpha")
-    assert alpha["scripts"] == [] and alpha["pause_seconds"] == 0
-
-    body["scripts"].reverse()
-    body["pause_seconds"] = 0
-    assert client.json("PUT", "/api/ui-jobs/a", body)[0] == 200
-    _, listing = client.json("GET", "/api/jobs")
-    job = next(j for j in listing["jobs"] if j["job_id"] == "a")
-    assert [s["path"] for s in job["scripts"]] == [b, a]
-    assert job["pause_seconds"] == 0
-
-
-def test_ui_job_scripts_invalid_400(env):
-    client, _, _, tmp_path = env
-    a = _script(tmp_path, "a.py")
-    base = {"name": "Seq", "schedule": {"kind": "manual"}}
-    for scripts in ([], "a.py", [a], [{"path": 5}], [{"path": a, "args": 1}]):
-        status, data = client.json("POST", "/api/ui-jobs",
-                                   dict(base, scripts=scripts))
-        assert status == 400 and "error" in data, scripts
-    for pause in ("10", 1.5, True, -1, 4000):
-        status, data = client.json("POST", "/api/ui-jobs", dict(
-            base, scripts=[{"path": a}, {"path": a}], pause_seconds=pause))
-        assert status == 400 and "error" in data, pause
-    assert not (tmp_path / "jobs.ui.toml").exists()
 
 
 def test_script_options_endpoint(env):
@@ -754,24 +499,524 @@ def test_script_options_rejects_bad_paths_and_survives_missing_files(env):
                        header=False)[0] == 403
 
 
-def test_saving_touches_only_the_task_of_the_saved_job(env):
-    """A save answers after one call to Task Scheduler: the other tasks are
-    left to the full sync of serve, remind and sync-schedules."""
+def test_pick_file_answers_written_paths(conv_env):
+    client, plat, _, tmp_path = conv_env
+    cwd = tmp_path / "job"
+    plat.picked_many = [str(cwd / "b.py"), str(tmp_path / "far" / "a.py")]
+    status, data = client.json("POST", "/api/pick-file?multiple=1&kind=ps1",
+                               {"cwd": str(cwd)})
+    assert status == 200
+    assert plat.pick_kinds == ["ps1"]
+    assert data["paths"] == [str(tmp_path / "far" / "a.py"), str(cwd / "b.py")]
+    sep = os.sep  # projects is tmp_path in this fixture
+    assert data["written"] == [f"{{projects}}{sep}far{sep}a.py", "b.py"]
+    assert data["path"] == data["paths"][0]
+    status, data = client.json("POST", "/api/pick-file?multiple=1")
+    assert status == 200 and data["written"] == [
+        f"{{projects}}{sep}far{sep}a.py", f"{{projects}}{sep}job{sep}b.py"]
+
+
+def test_pick_file_rejects_bad_input_before_any_dialog(conv_env):
+    client, plat, _, _ = conv_env
+    plat.picked = plat.picked_dir = "D:\\Tools\\x.py"
+    assert client.json("POST", "/api/pick-file?kind=bogus")[0] == 400
+    assert client.json("POST", "/api/pick-file", {"cwd": 5})[0] == 400
+    for q in ("", "?multiple=1"):
+        status, data = client.json("POST", "/api/pick-file" + q,
+                                   {"cwd": "{nope}\\a"})
+        assert status == 400 and "unknown placeholder" in data["error"]
+    assert plat.pick_dirs == []  # no dialog was opened
+
+
+def test_pick_folder_endpoint(conv_env):
+    client, plat, _, tmp_path = conv_env
+    assert client.json("POST", "/api/pick-folder") == (
+        200, {"cancelled": True})
+    plat.picked_dir = str(tmp_path / "x")
+    assert client.json("POST", "/api/pick-folder") == (
+        200, {"path": str(tmp_path / "x"),
+              "written": "{projects}" + os.sep + "x"})
+    plat.picked_dir = os.sep + "elsewhere"
+    assert client.json("POST", "/api/pick-folder")[1]["written"] \
+        == os.sep + "elsewhere"
+    srv = client.server
+    assert srv.pick_lock.acquire(blocking=False)
+    try:
+        assert client.json("POST", "/api/pick-folder")[0] == 409
+    finally:
+        srv.pick_lock.release()
+
+
+def test_script_options_resolves_relative_path(conv_env):
+    client, _, _, tmp_path = conv_env
+    job = tmp_path / "jobdir"
+    job.mkdir()
+    (job / "run.py").write_text(
+        "import argparse\np = argparse.ArgumentParser()\n"
+        "p.add_argument('--full', action='store_true')\n", encoding="utf-8")
+    status, data = client.json("POST", "/api/script-options",
+                               {"path": "run.py", "cwd": str(job)})
+    assert status == 200 and data["options"][0]["name"] == "--full"
+    assert client.json("POST", "/api/script-options",
+                       {"path": "run.py"})[0] == 400
+    status, data = client.json("POST", "/api/script-options",
+                               {"path": "run.py", "cwd": "{nope}"})
+    assert status == 400 and "unknown placeholder" in data["error"]
+
+
+def test_script_options_expands_placeholders_in_the_path(conv_env):
+    # Steps hold paths as the page writes them: {projects}\... when the
+    # script lies in the projects folder (projects is tmp_path here).
+    client, _, _, tmp_path = conv_env
+    job = tmp_path / "jobdir"
+    job.mkdir()
+    (job / "run.py").write_text(
+        "import argparse\np = argparse.ArgumentParser()\n"
+        "p.add_argument('--full', action='store_true')\n", encoding="utf-8")
+    path = "{projects}" + os.sep + "jobdir" + os.sep + "run.py"
+    status, data = client.json("POST", "/api/script-options", {"path": path})
+    assert status == 200 and data["options"][0]["name"] == "--full"
+    status, data = client.json("POST", "/api/script-options",
+                               {"path": "{nope}" + os.sep + "run.py"})
+    assert status == 400 and "unknown placeholder" in data["error"]
+
+
+# ------------------------------------------------------------ config API
+
+NOT_CONVERTED = ("jobs.toml has not been converted yet - restart serve to "
+                 "convert it")
+STALE = ("jobs.toml changed on disk since the page read it - reload and "
+         "apply your change again.")
+WEEKLY_BODY = {"kind": "weekdays", "weekdays": ["tue", "thu"],
+               "times": ["09:00"]}
+BETA = {"name": "Beta", "cwd": "{projects}", "period": "day",
+        "schedule": {"days": "business", "times": ["07:30"]},
+        "steps": [{"name": "Go", "cmd": "echo beta"}]}
+
+
+def _version(client):
+    status, data = client.json("GET", "/api/config")
+    assert status == 200, data
+    return data["version"]
+
+
+def _ids(client):
+    _, data = client.json("GET", "/api/config")
+    return [j["id"] for j in data["doc"]["jobs"]]
+
+
+def test_get_config_returns_raw_doc_and_version(conv_env):
+    client, _, _, tmp_path = conv_env
+    status, data = client.json("GET", "/api/config")
+    assert status == 200
+    assert data["writable"] is True and data["reason"] == ""
+    assert data["version"] == hashlib.sha256(
+        (tmp_path / "jobs.toml").read_bytes()).hexdigest()
+    (alpha,) = data["doc"]["jobs"]
+    assert alpha["id"] == "alpha"
+    assert alpha["cwd"] == "{projects}"  # as written, not expanded
+    assert alpha["steps"] == [{"name": "Go", "cmd": "echo hi"}]
+    assert data["doc"]["settings"]["conda_env"] == "Analytics"
+
+
+def test_writes_refused_until_converted(env):
     client, plat, _, tmp_path = env
-    plat.tasks["CC-stale"] = TaskSpec("CC-stale", "e", "a", "w", ())
-    jid = _add(client, tmp_path, schedule={
-        "kind": "days", "days": "business", "times": ["07:30"]})
-    assert set(plat.tasks) == {"CC-" + jid, "CC-stale"}
-    assert plat.deleted == []
-
-    status, _ = client.json("PUT", f"/api/jobs/{jid}/schedule",
-                            {"kind": "manual"})
+    status, data = client.json("GET", "/api/config")
     assert status == 200
-    assert plat.deleted == ["CC-" + jid]
-    assert set(plat.tasks) == {"CC-stale"}
+    assert data["writable"] is False and data["reason"] == NOT_CONVERTED
+    assert data["doc"]["jobs"][0]["id"] == "alpha"
+    version = data["version"]
+    before = (tmp_path / "jobs.toml").read_bytes()
+    calls = [
+        ("POST", "/api/config/jobs", {"version": version, "job": BETA}),
+        ("PUT", "/api/config/jobs/alpha", {"version": version, "job": BETA}),
+        ("DELETE", "/api/config/jobs/alpha", {"version": version}),
+        ("PUT", "/api/config/settings",
+         {"version": version, "settings": data["doc"]["settings"]}),
+        ("PUT", "/api/jobs/alpha/schedule",
+         dict(WEEKLY_BODY, version=version, period="day")),
+    ]
+    for method, path, body in calls:
+        assert client.json(method, path, body) == (
+            409, {"error": NOT_CONVERTED}), (method, path)
+    # a failed conversion names its own reason
+    client.server.conversion = ConversionResult(
+        "failed", "not converted - jobs.ui.toml is broken")
+    assert client.json(*calls[0]) == (
+        409, {"error": "not converted - jobs.ui.toml is broken"})
+    assert client.json("GET", "/api/config")[1]["reason"] == \
+        "not converted - jobs.ui.toml is broken"
+    assert (tmp_path / "jobs.toml").read_bytes() == before
+    assert plat.tasks == {} and plat.deleted == []
+    assert not (tmp_path / "state" / "backup").exists()
 
-    status, _ = client.json("PUT", f"/api/jobs/{jid}/schedule", WEEKLY_BODY)
-    assert status == 200 and set(plat.tasks) == {"CC-" + jid, "CC-stale"}
-    status, _ = client.json("DELETE", f"/api/ui-jobs/{jid}")
+
+def test_add_edit_delete_job_round_trip(conv_env):
+    client, plat, _, tmp_path = conv_env
+    v0 = _version(client)
+    status, data = client.json("POST", "/api/config/jobs",
+                               {"version": v0, "job": BETA})
+    assert status == 200, data
+    assert data["id"] == "beta" and data["version"] != v0
+    assert set(data) == {"id", "version"}
+    assert _version(client) == data["version"]
+    assert _ids(client) == ["alpha", "beta"]
+    text = (tmp_path / "jobs.toml").read_text(encoding="utf-8")
+    assert text.startswith(PAGE_HEADER) and "cwd      = '{projects}'" in text
+    assert plat.tasks["CC-beta"].triggers == (
+        TaskTrigger("weekdays", "07:30"),)
+    _, listing = client.json("GET", "/api/jobs")
+    assert [j["job_id"] for j in listing["jobs"]] == ["alpha", "beta"]
+
+    edited = dict(BETA, name="Beta renamed", schedule="manual")
+    status, data2 = client.json("PUT", "/api/config/jobs/beta",
+                                {"version": data["version"], "job": edited})
+    assert status == 200, data2
+    assert set(data2) == {"version"}
+    _, cfg = client.json("GET", "/api/config")
+    beta = cfg["doc"]["jobs"][1]
+    assert beta["name"] == "Beta renamed" and beta["schedule"] == "manual"
+    assert "CC-beta" not in plat.tasks  # manual now: its task is gone
+
+    status, data3 = client.json("DELETE", "/api/config/jobs/beta",
+                                {"version": data2["version"]})
+    assert status == 200, data3
+    assert _ids(client) == ["alpha"]
+    assert len(list((tmp_path / "state" / "backup").glob("jobs-*.toml"))) == 3
+
+    v = data3["version"]
+    assert client.json("PUT", "/api/config/jobs/nope",
+                       {"version": v, "job": BETA})[0] == 404
+    assert client.json("DELETE", "/api/config/jobs/nope",
+                       {"version": v})[0] == 404
+    assert client.json("PUT", "/api/jobs/nope/schedule",
+                       {"kind": "manual", "period": "day",
+                        "version": v})[0] == 404
+
+
+def test_stale_version_is_409_and_file_unchanged(conv_env):
+    client, plat, _, tmp_path = conv_env
+    old = _version(client)
+    path = tmp_path / "jobs.toml"
+    path.write_text(path.read_text(encoding="utf-8") + "# hand edit\n",
+                    encoding="utf-8", newline="\n")
+    before = path.read_bytes()
+    for method, url, body in [
+            ("POST", "/api/config/jobs", {"version": old, "job": BETA}),
+            ("PUT", "/api/config/jobs/alpha", {"version": old, "job": BETA}),
+            ("DELETE", "/api/config/jobs/alpha", {"version": old}),
+            ("PUT", "/api/config/settings",
+             {"version": old, "settings": {"projects": "x"}}),
+            ("PUT", "/api/jobs/alpha/schedule",
+             {"kind": "manual", "period": "day", "version": old})]:
+        assert client.json(method, url, body) == (409, {"error": STALE}), url
+    assert path.read_bytes() == before
+    assert plat.tasks == {}
+    assert not (tmp_path / "state" / "backup").exists()
+
+
+def test_invalid_job_is_400_and_file_unchanged(conv_env):
+    client, plat, _, tmp_path = conv_env
+    v = _version(client)
+    path = tmp_path / "jobs.toml"
+    before = path.read_bytes()
+    status, data = client.json("POST", "/api/config/jobs", {
+        "version": v, "job": dict(BETA, period="week")})
+    assert status == 400 and "period" in data["error"]
+    # ids ignore case (Task Scheduler, NTFS)
+    status, data = client.json("POST", "/api/config/jobs", {
+        "version": v, "job": dict(BETA, id="ALPHA")})
+    assert status == 400 and "ignore case" in data["error"]
+    status, data = client.json("PUT", "/api/config/jobs/alpha", {
+        "version": v, "job": dict(BETA, id="other")})
+    assert status == 400 and "id" in data["error"]
+    for body in ({"job": BETA}, {"version": 5, "job": BETA},
+                 {"version": v}, {"version": v, "job": "x"}):
+        status, data = client.json("POST", "/api/config/jobs", body)
+        assert status == 400 and "error" in data, body
+    status, data = client.json("PUT", "/api/config/settings",
+                               {"version": v, "settings": []})
+    assert status == 400
+    settings = client.json("GET", "/api/config")[1]["doc"]["settings"]
+    status, data = client.json("PUT", "/api/config/settings", {
+        "version": v, "settings": dict(settings, port="eighty")})
+    assert status == 400 and "port" in data["error"]
+    assert path.read_bytes() == before
+    assert plat.tasks == {}
+    assert not (tmp_path / "state" / "backup").exists()
+
+
+def test_delete_removes_the_task(conv_env):
+    client, plat, _, tmp_path = conv_env
+    v = _version(client)
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule",
+                               dict(WEEKLY_BODY, version=v, period="day"))
+    assert status == 200, data
+    plat.tasks["CC-other"] = TaskSpec("CC-other", "e", "a", "w", ())
+    assert "CC-alpha" in plat.tasks
+    status, data = client.json("DELETE", "/api/config/jobs/alpha",
+                               {"version": data["version"]})
+    assert status == 200, data
+    assert "CC-alpha" not in plat.tasks
+    assert plat.deleted == ["CC-alpha"]
+    assert set(plat.tasks) == {"CC-other"}  # only that job's task
+    assert _ids(client) == []
+
+
+def test_schedule_put_takes_period_and_version(conv_env):
+    client, plat, _, tmp_path = conv_env
+    v = _version(client)
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule", {
+        "kind": "business_day", "n": 3, "times": ["08:00"],
+        "period": "month", "version": v})
+    assert status == 200, data
+    assert data["schedule"] == "3rd business day 08:00"
+    assert data["version"] != v and set(data) == {"schedule", "version"}
+    text = (tmp_path / "jobs.toml").read_text(encoding="utf-8")
+    assert "period   = 'month'" in text
+    assert "schedule = { business_day = 3, times = ['08:00'] }" in text
+    assert "CC-alpha" in plat.tasks
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule", {
+        "kind": "manual", "period": "day", "version": data["version"]})
+    assert status == 200, data
+    text = (tmp_path / "jobs.toml").read_text(encoding="utf-8")
+    assert "schedule = 'manual'" in text and "period   = 'day'" in text
+    assert "CC-alpha" not in plat.tasks
+    v = data["version"]
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule",
+                               {"kind": "manual", "period": "day"})
+    assert status == 400 and "version" in data["error"]
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule",
+                               {"kind": "manual", "version": v})
+    assert status == 400 and "period" in data["error"]
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule", {
+        "kind": "days", "days": "business", "times": ["7:30"],
+        "period": "day", "version": v})
+    assert status == 400 and "times" in data["error"]
+    assert _version(client) == v
+
+
+def test_settings_save_resyncs_remind_task(conv_env):
+    client, plat, _, tmp_path = conv_env
+    _, cfg = client.json("GET", "/api/config")
+    settings = dict(cfg["doc"]["settings"], remind_at="07:45")
+    status, data = client.json("PUT", "/api/config/settings",
+                               {"version": cfg["version"],
+                                "settings": settings})
+    assert status == 200, data
+    assert set(data) == {"version"}
+    assert plat.tasks["CC-remind"].triggers == (
+        TaskTrigger("daily", "07:45"),)
+    assert set(plat.tasks) == {"CC-remind"}  # no job task touched
+    assert "remind_at  = '07:45'" in (tmp_path / "jobs.toml").read_text(
+        encoding="utf-8")
+    # remind_at unchanged: no Task Scheduler call
+    plat.tasks.clear()
+    status, data = client.json("PUT", "/api/config/settings", {
+        "version": data["version"],
+        "settings": dict(settings, conda_env="Other")})
+    assert status == 200, data
+    assert plat.tasks == {} and plat.deleted == []
+
+
+def test_test_install_writes_without_any_task_call(conv_env_test):
+    client, plat, _, tmp_path = conv_env_test
+    _, cfg = client.json("GET", "/api/config")
+    assert cfg["writable"] is True
+    v = cfg["version"]
+    status, data = client.json("POST", "/api/config/jobs",
+                               {"version": v, "job": BETA})
+    assert (status, set(data)) == (200, {"id", "version"}), data
+    status, data = client.json("PUT", "/api/config/jobs/beta", {
+        "version": data["version"], "job": dict(BETA, name="B2")})
+    assert (status, set(data)) == (200, {"version"}), data
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule",
+                               dict(WEEKLY_BODY, version=data["version"],
+                                    period="day"))
+    assert (status, set(data)) == (200, {"schedule", "version"}), data
+    status, data = client.json("PUT", "/api/config/settings", {
+        "version": data["version"],
+        "settings": dict(cfg["doc"]["settings"], remind_at="07:45")})
+    assert (status, set(data)) == (200, {"version"}), data
+    status, data = client.json("DELETE", "/api/config/jobs/beta",
+                               {"version": data["version"]})
+    assert (status, set(data)) == (200, {"version"}), data
+    text = (tmp_path / "jobs.toml").read_text(encoding="utf-8")
+    assert "weekdays" in text and "07:45" in text and "Beta" not in text
+    assert plat.tasks == {} and plat.deleted == []
+
+
+def test_listing_carries_test_install_and_conversion(conv_env):
+    client, _, _, tmp_path = conv_env
+    _, data = client.json("GET", "/api/jobs")
+    assert data["test_install"] is False and data["conversion"] is None
+    client.server.test_install = True
+    client.server.conversion = ConversionResult(
+        "converted", "jobs.toml now belongs to the page",
+        ["jobs-before-page-20261202-080000.toml"])
+    _, data = client.json("GET", "/api/jobs")
+    assert data["test_install"] is True
+    assert data["conversion"] == {
+        "state": "converted", "message": "jobs.toml now belongs to the page",
+        "backups": ["jobs-before-page-20261202-080000.toml"]}
+    (tmp_path / "jobs.toml").write_text("not toml [", encoding="utf-8")
+    _, data = client.json("GET", "/api/jobs")
+    assert data["config_error"]
+    assert data["test_install"] is True
+    assert data["conversion"]["state"] == "converted"
+    # one read back from state/conversion.log says when it was written
+    client.server.conversion = ConversionResult(
+        "converted", "", ["jobs-before-page-20261202-080000.toml"],
+        logged="2026-12-02T08:00:00")
+    _, data = client.json("GET", "/api/jobs")
+    assert data["conversion"]["logged"] == "2026-12-02T08:00:00"
+
+
+def test_get_config_of_a_broken_file_is_409(conv_env):
+    client, _, _, tmp_path = conv_env
+    (tmp_path / "jobs.toml").write_text(PAGE_HEADER + "not toml [",
+                                        encoding="utf-8")
+    status, data = client.json("GET", "/api/config")
+    assert status == 409 and "invalid TOML" in data["error"]
+
+
+def test_page_writes_are_serialised(conv_env, monkeypatch):
+    """Two writes with the same version: the lock spans read, check and
+    replace, so exactly one wins and the other gets 409."""
+    client, _, _, _ = conv_env
+    from control_center import config_doc
+    active = {"now": 0, "max": 0}
+    real = config_doc.save
+
+    def slow(*a, **k):
+        import time
+        active["now"] += 1
+        active["max"] = max(active["max"], active["now"])
+        time.sleep(0.1)
+        try:
+            return real(*a, **k)
+        finally:
+            active["now"] -= 1
+    monkeypatch.setattr(config_doc, "save", slow)
+    v = _version(client)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(client.json(
+        "PUT", "/api/jobs/alpha/schedule",
+        {"kind": "manual", "period": "day", "version": v})[0]))
+        for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == [200, 409, 409]
+    assert active["max"] == 1
+
+
+def test_reload_failure_after_save_is_409(conv_env, monkeypatch):
+    client, _, _, _ = conv_env
+    from control_center import server as srv
+
+    def boom(path, *a, **k):
+        raise srv.ConfigError("boom")
+    v = _version(client)
+    monkeypatch.setattr(srv, "load_config", boom)
+    status, data = client.json("PUT", "/api/jobs/alpha/schedule",
+                               {"kind": "manual", "period": "day",
+                                "version": v})
+    assert status == 409 and "boom" in data["error"]
+
+
+def test_write_oserror_is_readable_500(conv_env, monkeypatch):
+    client, _, _, _ = conv_env
+    from control_center import config_doc
+
+    def boom(*a, **k):
+        raise PermissionError("backup folder is read-only")
+    monkeypatch.setattr(config_doc, "_backup", boom)
+    status, data = client.json("DELETE", "/api/config/jobs/alpha",
+                               {"version": _version(client)})
+    assert status == 500
+    assert data["error"].startswith("could not write jobs.toml: ")
+    assert "read-only" in data["error"]
+
+
+def test_sync_error_is_reported_with_the_new_version(conv_env):
+    client, plat, _, tmp_path = conv_env
+
+    def refuse(spec):
+        raise RuntimeError("Task Scheduler said no")
+    plat.register_task = refuse
+    v = _version(client)
+    status, data = client.json("POST", "/api/config/jobs",
+                               {"version": v, "job": BETA})
     assert status == 200
-    assert set(plat.tasks) == {"CC-stale"}
+    assert data["sync_error"] == "Task Scheduler said no"
+    assert data["version"] == _version(client) and data["id"] == "beta"
+
+
+def test_config_writes_need_the_header_and_host(conv_env):
+    client, plat, _, tmp_path = conv_env
+    before = (tmp_path / "jobs.toml").read_bytes()
+    body = {"version": _version(client)}
+    assert client.call("DELETE", "/api/config/jobs/alpha", body,
+                       header=False)[0] == 403
+    status, _, _ = client.call("DELETE", "/api/config/jobs/alpha", body,
+                               host="evil.example:80")
+    assert status == 403
+    assert (tmp_path / "jobs.toml").read_bytes() == before
+
+
+def test_page_job_api_is_gone(conv_env):
+    client, _, _, _ = conv_env
+    assert client.json("POST", "/api/ui-jobs", {"name": "x"})[0] == 404
+    assert client.json("PUT", "/api/ui-jobs/alpha", {"name": "x"})[0] == 404
+    assert client.json("DELETE", "/api/ui-jobs/alpha")[0] == 404
+
+
+def test_unreadable_file_names_the_real_reason(conv_env):
+    client, _, _, tmp_path = conv_env
+    v = _version(client)
+    path = tmp_path / "jobs.toml"
+    client.server.conversion = ConversionResult("done")
+    path.write_bytes(path.read_bytes().replace(b"Analytics", b"Gr\xfc\xdfe"))
+    for method, url, body in [
+            ("DELETE", "/api/config/jobs/alpha", {"version": v}),
+            ("PUT", "/api/jobs/alpha/schedule",
+             {"kind": "manual", "period": "day", "version": v})]:
+        status, data = client.json(method, url, body)
+        assert status == 409, data
+        assert "not UTF-8" in data["error"], data
+        assert "not been converted" not in data["error"]
+    path.unlink()
+    status, data = client.json("DELETE", "/api/config/jobs/alpha",
+                               {"version": v})
+    assert status == 409 and "cannot read" in data["error"], data
+
+
+@pytest.mark.parametrize("fail", ["register_task", "list_tasks"])
+def test_any_sync_failure_still_answers_with_the_new_version(conv_env, fail):
+    client, plat, _, tmp_path = conv_env
+
+    def boom(*a):
+        raise ValueError("unexpected answer from Task Scheduler")
+    setattr(plat, fail, boom)
+    v = _version(client)
+    # register_task fails on the add, list_tasks on the delete
+    status, data = client.json("POST", "/api/config/jobs",
+                               {"version": v, "job": BETA})
+    assert status == 200, data
+    if fail == "register_task":
+        assert "unexpected answer" in data["sync_error"]
+    status, data = client.json("DELETE", "/api/config/jobs/beta",
+                               {"version": data["version"]})
+    assert status == 200, data
+    if fail == "list_tasks":
+        assert "unexpected answer" in data["sync_error"]
+    assert data["version"] == _version(client)
+    settings = client.json("GET", "/api/config")[1]["doc"]["settings"]
+    status, data = client.json("PUT", "/api/config/settings", {
+        "version": data["version"],
+        "settings": dict(settings, remind_at="07:45")})
+    assert status == 200, data
+    if fail == "register_task":
+        assert "unexpected answer" in data["sync_error"]
