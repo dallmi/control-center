@@ -390,6 +390,35 @@ def test_projects_placeholder_windows_rules(monkeypatch, path, projects,
     assert config_doc._with_placeholder(path, projects) == expected
 
 
+def _settings(projects):
+    return types.SimpleNamespace(projects=projects, conda_python="",
+                                 onedrive="")
+
+
+def test_written_path_relative_projects_absolute(monkeypatch):
+    from control_center import config_doc
+    monkeypatch.setattr(config_doc, "os",
+                        types.SimpleNamespace(path=ntpath, sep="\\"))
+    st = _settings("D:\\Tools\\proj")
+    w = lambda p, cwd=None: config_doc.written_path(p, cwd, st, {})
+    # inside the job folder: relative
+    assert w("d:\\tools\\proj\\Rep\\run.py", "{projects}\\Rep") == "run.py"
+    assert w("D:\\Tools\\proj\\Rep\\sub\\a.ps1", "{projects}\\Rep") \
+        == "sub\\a.ps1"
+    assert w("D:\\Tools\\proj\\Rep", "{projects}\\Rep") == "."
+    # outside the job folder but inside projects
+    assert w("D:\\Tools\\proj\\Other\\x.py", "{projects}\\Rep") == \
+        "{projects}\\Other\\x.py"
+    # without cwd: the same two rules
+    assert w("D:\\Tools\\proj\\Other\\x.py") == "{projects}\\Other\\x.py"
+    # elsewhere: absolute; a sibling sharing the cwd prefix is outside
+    assert w("E:\\x\\y.py", "{projects}\\Rep") == "E:\\x\\y.py"
+    assert w("D:\\Tools\\proj\\Rep2\\y.py", "D:\\Tools\\proj\\Rep") == \
+        "{projects}\\Rep2\\y.py"
+    with pytest.raises(ConfigError, match="unknown placeholder"):
+        w("D:\\x.py", "{nope}\\a")
+
+
 # ---------------------------------------------------------------- odd input
 
 @pytest.mark.parametrize("key", ["a.b", "x y", "ä"])

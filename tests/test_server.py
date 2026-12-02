@@ -378,7 +378,8 @@ def test_pick_file_endpoint(env):
     client, plat, _, _ = env
     plat.picked = "D:\\Tools\\x.py"
     assert client.json("POST", "/api/pick-file") == (
-        200, {"path": "D:\\Tools\\x.py", "paths": ["D:\\Tools\\x.py"]})
+        200, {"path": "D:\\Tools\\x.py", "paths": ["D:\\Tools\\x.py"],
+              "written": ["D:\\Tools\\x.py"]})
     assert len(plat.pick_dirs) == 1
     plat.picked = None
     assert client.json("POST", "/api/pick-file") == (200, {"cancelled": True})

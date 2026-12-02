@@ -18,8 +18,8 @@ from datetime import date, datetime, time
 from pathlib import Path
 
 from control_center.config import (
-    PAGE_HEADER, ConfigError, _decode, format_schedule, load_config,
-    parse_schedule,
+    PAGE_HEADER, ConfigError, Settings, _decode, expand, format_schedule,
+    load_config, parse_schedule, placeholder_context,
 )
 from control_center.state import _write_atomic
 
@@ -76,6 +76,25 @@ def _with_placeholder(path: str, projects: str) -> str:
     # when the setting does not end with one.
     sep = "" if projects.endswith(("\\", "/")) else os.sep
     return "{projects}" + sep + rest
+
+
+def written_path(path: str, raw_cwd: str | None, settings: Settings,
+                 env) -> str:
+    """`path` the way the config should hold it: relative to the expanded
+    `raw_cwd` when it lies inside, else {projects}\\... when it lies in the
+    projects folder, else as given. Raises ConfigError when `raw_cwd` holds
+    an unknown placeholder."""
+    path = os.path.normpath(path)
+    if raw_cwd:
+        cwd = os.path.normpath(expand(
+            raw_cwd, placeholder_context(settings), env, "cwd"))
+        key, cwd_key = os.path.normcase(path), os.path.normcase(cwd)
+        if key == cwd_key:
+            return "."
+        head = cwd_key if cwd_key.endswith(os.sep) else cwd_key + os.sep
+        if key.startswith(head):
+            return path[len(head):]
+    return _with_placeholder(path, settings.projects)
 
 
 # ---------------------------------------------------------------- read

@@ -14,12 +14,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from control_center import config_doc, script_args
 from control_center.config import (
-    Config, ConfigError, Schedule, _decode, _schedule_table, is_page_owned,
-    load_config, parse_schedule,
+    Config, ConfigError, Schedule, _decode, _schedule_table, expand,
+    is_page_owned, load_config, parse_schedule, placeholder_context,
 )
 from control_center.config_doc import Doc, VersionConflict
 from control_center.periods import next_attempt
-from control_center.platform import Platform
+from control_center.platform import PICK_FILTERS, Platform
 from control_center.scheduler import sync_job, sync_remind
 from control_center.state import StateStore, machine_id
 from control_center.status import (
@@ -241,7 +241,10 @@ class _Handler(BaseHTTPRequestHandler):
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
             if segs == ["api", "pick-file"]:
-                return self._pick_file(query.get("multiple") == ["1"])
+                return self._pick_file(query.get("multiple") == ["1"],
+                                       query.get("kind", ["py"])[0])
+            if segs == ["api", "pick-folder"]:
+                return self._pick_folder()
             if segs == ["api", "script-options"]:
                 return self._script_options()
             if segs == ["api", "schedule", "preview"]:
@@ -513,40 +516,95 @@ class _Handler(BaseHTTPRequestHandler):
                 out["sync_error"] = "; ".join(errors)
             return out
 
-    def _pick_file(self, multiple: bool = False) -> dict:
-        """Show the file dialog. With `multiple` several scripts may be
-        chosen; they come back sorted by name ("paths"), as numbered
-        scripts are usually meant to run in that order."""
+    def _optional_body(self) -> dict:
+        """The JSON body, or {} when the request has none."""
+        return self._body_json() if self._body_len else {}
+
+    def _written_for(self, paths: list[str], raw_cwd, settings) -> list[str]:
+        try:
+            return [config_doc.written_path(p, raw_cwd, settings,
+                                            os.environ) for p in paths]
+        except ConfigError as e:
+            raise _error(400, str(e))
+
+    def _picker_context(self):
+        """(Settings or None, the dialog's start folder)."""
+        try:
+            settings = self._config().settings
+        except ConfigError:
+            return None, ""
+        return settings, settings.projects
+
+    def _pick_file(self, multiple: bool = False, kind: str = "py") -> dict:
+        """Show the file dialog (kind: py, ps1 or any). With `multiple`
+        several files may be chosen; they come back sorted by name
+        ("paths"), as numbered scripts are usually meant to run in that
+        order. "written" holds each path as the config should hold it
+        (relative to the body's `cwd` when inside it)."""
+        if kind not in PICK_FILTERS:
+            raise _error(400, "kind must be py, ps1 or any")
+        body = self._optional_body()
+        raw_cwd = body.get("cwd")
+        if raw_cwd is not None and not isinstance(raw_cwd, str):
+            raise _error(400, "cwd must be text")
         srv = self.server
         if not srv.pick_lock.acquire(blocking=False):
             raise _error(409, "a file dialog is already open")
         try:
-            try:
-                start = self._config().settings.projects
-            except ConfigError:
-                start = ""
+            settings, start = self._picker_context()
             if multiple:
                 paths = sorted(
-                    srv.platform.pick_files(start),
+                    srv.platform.pick_files(start, kind),
                     key=lambda p: (re.split(r"[\\/]", p)[-1].lower(), p))
             else:
-                path = srv.platform.pick_file(start)
+                path = srv.platform.pick_file(start, kind)
                 paths = [path] if path else []
         finally:
             srv.pick_lock.release()
         if not paths:
             return {"cancelled": True}
-        return {"path": paths[0], "paths": paths}
+        written = (self._written_for(paths, raw_cwd, settings)
+                   if settings else list(paths))
+        return {"path": paths[0], "paths": paths, "written": written}
+
+    def _pick_folder(self) -> dict:
+        """Show the folder dialog. "written" applies the {projects} and
+        absolute rules."""
+        srv = self.server
+        if not srv.pick_lock.acquire(blocking=False):
+            raise _error(409, "a file dialog is already open")
+        try:
+            settings, start = self._picker_context()
+            path = srv.platform.pick_folder(start)
+        finally:
+            srv.pick_lock.release()
+        if not path:
+            return {"cancelled": True}
+        written = (self._written_for([path], None, settings)[0]
+                   if settings else path)
+        return {"path": path, "written": written}
 
     def _script_options(self) -> dict:
         """The argparse options of a script, read from its text (it is not
-        run). An unreadable script has none; the page then offers free
-        text only."""
-        path = self._body_json().get("path")
+        run). A relative path is resolved against the expanded `cwd`. An
+        unreadable script has none; the page then offers free text only."""
+        body = self._body_json()
+        path, raw_cwd = body.get("path"), body.get("cwd")
         if not isinstance(path, str) or not path:
             raise _error(400, "path must be text")
-        if not Path(path).is_absolute() or not path.lower().endswith(".py"):
-            raise _error(400, "path must be an absolute .py path")
+        if not path.lower().endswith(".py"):
+            raise _error(400, "path must be a .py path")
+        if not Path(path).is_absolute():
+            if not isinstance(raw_cwd, str) or not raw_cwd:
+                raise _error(400, "a relative path needs cwd")
+            try:
+                ctx = placeholder_context(self._config().settings)
+                cwd = expand(raw_cwd, ctx, os.environ, "cwd")
+            except ConfigError as e:
+                raise _error(400, str(e))
+            if not Path(cwd).is_absolute():
+                raise _error(400, "cwd must be an absolute path")
+            path = str(Path(cwd) / path)
         try:
             return script_args.script_options(Path(path))
         except OSError as e:

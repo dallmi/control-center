@@ -457,3 +457,37 @@ def test_posix_keep_awake_is_a_no_op(tmp_path):
     p = PosixPlatform(tmp_path)
     p.keep_awake(True)
     p.keep_awake(False)
+
+
+# ------------------------------------------------ file kinds and folders
+
+def test_pick_file_script_filters_by_kind():
+    ps1 = pick_file_script("D:\\Tools", kind="ps1")
+    assert "PowerShell scripts (*.ps1)|*.ps1" in ps1
+    assert "*.py" not in ps1
+    assert "All files (*.*)|*.*" in pick_file_script("D:\\Tools", kind="any")
+    assert "Python files (*.py)|*.py" in pick_file_script("D:\\Tools")
+
+
+def test_pick_folder_script_uses_folder_dialog():
+    from control_center.platform import pick_folder_script
+    s = pick_folder_script("D:\\Tools\\\u00dcbersicht")
+    s.encode("ascii")
+    assert "FolderBrowserDialog" in s and "OpenFileDialog" not in s
+    assert "$owner.TopMost = $true" in s and "ToBase64String" in s
+    assert "$dlg.SelectedPath" in s
+
+
+def test_windows_pick_folder(monkeypatch):
+    import base64
+    import types
+    out = ["PICKED:" + base64.b64encode(b"D:\\a").decode() + "\r\n"]
+
+    def fake_run_ps(self, script, timeout=60):
+        assert "FolderBrowserDialog" in script and timeout == 600
+        return types.SimpleNamespace(stdout=out[0])
+
+    monkeypatch.setattr(WindowsPlatform, "_run_ps", fake_run_ps)
+    assert WindowsPlatform().pick_folder("D:\\x") == "D:\\a"
+    out[0] = ""
+    assert WindowsPlatform().pick_folder("D:\\x") is None
