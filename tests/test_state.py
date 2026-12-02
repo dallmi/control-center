@@ -473,3 +473,17 @@ def test_written_round_trip_and_prune(tmp_path):
     assert store.read_written("job", ids[-1]) == w
     assert store.read_written("job", ids[0]) is None
     assert not store._written_path("job", ids[0]).exists()
+
+
+def test_written_keeps_unreachable_folders_and_legacy_is_empty(tmp_path):
+    import json
+    from control_center.delivery import Written
+    store, _ = make_store(tmp_path)
+    w = Written([], "unreachable: Q:/Team", ["Q:/Team"])
+    store.write_written("job", "r1", w)
+    assert store.read_written("job", "r1") == w
+    path = store._written_path("job", "r1")
+    data = json.loads(path.read_text())
+    del data["unreachable"]  # a list written before the field existed
+    path.write_text(json.dumps(data))
+    assert store.read_written("job", "r1").unreachable == []

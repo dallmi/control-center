@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Callable
 
 from control_center.config import HOW_RE, Job, OutputRule
-from control_center.outputs import match, target_folder, with_option
+from control_center.outputs import DATE_MARK, match, target_folder, with_option
 from control_center.script_scan import ScanResult
 
 _ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
@@ -88,6 +88,15 @@ class Written:
     # "time" | "cap" | "unreachable: <folder>, ..."; the error text when the
     # recording failed outright
     incomplete: str | None = None
+    unreachable: list[str] = field(default_factory=list)  # folders, as text
+
+
+def _is_dir(path: Path) -> bool:
+    """A folder that cannot be looked at (share denied) counts as missing."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
 
 
 def _norm(path: Path) -> str:
@@ -105,7 +114,9 @@ def record_written(folders: list[Path], since: datetime, skip: Path, *,
     """Files in `folders` (and up to `depth` levels below) whose mtime is at
     or after `since`, compared in whole seconds. `skip` and everything below
     it is never listed. Stops early on `budget` seconds or `cap` entries;
-    folders that cannot be read are named in `incomplete`."""
+    folders that cannot be read are named in `incomplete` and `unreachable`.
+    A watched folder that does not exist while its parent does holds nothing
+    the run wrote, so it is skipped silently."""
     start = monotonic()
     floor = since.replace(microsecond=0).timestamp()
     entries: dict[str, dict] = {}
@@ -121,7 +132,10 @@ def record_written(folders: list[Path], since: datetime, skip: Path, *,
         try:
             with os.scandir(folder) as it:
                 children = list(it)
-        except OSError:
+        except OSError as exc:
+            if (level == 0 and isinstance(exc, FileNotFoundError)
+                    and _is_dir(folder.parent) and folder.parent != folder):
+                continue  # not there (yet): nothing written in it
             unreachable.append(str(folder))
             continue
         for child in children:
@@ -154,7 +168,7 @@ def record_written(folders: list[Path], since: datetime, skip: Path, *,
     out = sorted(entries.values(), key=lambda e: e["path"])
     if stop is None and unreachable:
         stop = "unreachable: " + ", ".join(unreachable)
-    return Written(out, stop)
+    return Written(out, stop, unreachable)
 
 
 # -- delivery ---------------------------------------------------------
@@ -170,14 +184,6 @@ class SettingPlan:
     cmds: dict[int, str] = field(default_factory=dict)  # step index -> cmd
     targets: dict[int, Path] = field(default_factory=dict)  # rule index
     missing: list[str] = field(default_factory=list)  # deliver_to not there
-
-
-def _is_dir(path: Path) -> bool:
-    """A folder that cannot be looked at (share denied) counts as missing."""
-    try:
-        return path.is_dir()
-    except OSError:
-        return False
 
 
 def plan_settings(job: Job, run_start: datetime) -> SettingPlan:
@@ -330,6 +336,43 @@ def _deliver_setting(r: int, rule: OutputRule, written: Written,
     return _copy_all(r, files, beat, "copied_instead", COPIED_INSTEAD)
 
 
+def _overlaps(a, b) -> bool:
+    """One folder at or below the other (case-insensitive, / equals \\)."""
+    pa = [x.casefold() for x in _parts(a)]
+    pb = [x.casefold() for x in _parts(b)]
+    n = min(len(pa), len(pb))
+    return pa[:n] == pb[:n]
+
+
+def _rule_folders(rule: OutputRule, target: Path | None) -> list[str]:
+    """The folders a rule's files are written in: for a copy rule the part
+    of the source before its first date marker (a file rule's own folder);
+    for a setting rule the setting folder and the target."""
+    if rule.how != "copy":
+        return [str(f) for f in (rule.setting_folder, target) if f is not None]
+    text = rule.source.replace("\\", "/")
+    if DATE_MARK in text:
+        return [text[:text.index(DATE_MARK)].rsplit("/", 1)[0]]
+    if rule.kind == "file":
+        return [text.rsplit("/", 1)[0]]
+    return [text]
+
+
+def _blind_spot(rule: OutputRule, target: Path | None,
+                written: Written) -> str | None:
+    """Why the run's list cannot tell whether the rule's files were written,
+    or None when it can."""
+    inc = written.incomplete
+    if inc is None:
+        return None
+    if not inc.startswith("unreachable: "):
+        return inc  # time, cap, or the recording failed
+    own = _rule_folders(rule, target)
+    hit = [u for u in written.unreachable
+           if any(_overlaps(u, f) for f in own)]
+    return "unreachable: " + ", ".join(hit) if hit else None
+
+
 def deliver(job: Job, written: Written, run_start: datetime,
             plan: SettingPlan, beat: Callable[[], None]) -> Delivery:
     """Deliver the files this run wrote, one item per output rule. A problem
@@ -337,6 +380,7 @@ def deliver(job: Job, written: Written, run_start: datetime,
     items: list[dict] = []
     missing: list[str] = []
     for r, rule in enumerate(job.outputs):
+        target = None
         try:
             if rule.how == "copy":
                 item = _deliver_copy(r, rule, written, run_start, beat)
@@ -347,10 +391,12 @@ def deliver(job: Job, written: Written, run_start: datetime,
         except Exception as exc:
             item = _item(r, "failed", rule.deliver_to,
                          reason=f"{type(exc).__name__}: {exc}")
-        if item["status"] == "not_produced" and written.incomplete:
+        blind = (_blind_spot(rule, target, written)
+                 if item["status"] == "not_produced" else None)
+        if blind:
             # Not seen is not proof of not written: never fail the run.
             item = _item(r, "failed", rule.deliver_to, reason=(
-                f"could not record what the run wrote ({written.incomplete})"))
+                f"could not record what the run wrote ({blind})"))
         items.append(item)
         if item["status"] == "not_produced" and rule.required:
             missing.append(rule.source)

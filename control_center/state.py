@@ -373,7 +373,8 @@ class StateStore:
         """Keep what a run wrote (a `delivery.Written`) next to its record."""
         _write_atomic(self._written_path(job_id, run_id),
                       json.dumps({"entries": w.entries,
-                                  "incomplete": w.incomplete}, indent=2))
+                                  "incomplete": w.incomplete,
+                                  "unreachable": w.unreachable}, indent=2))
 
     def read_written(self, job_id: str, run_id: str):
         """The `Written` kept for a run, or None when missing or unreadable."""
@@ -382,8 +383,11 @@ class StateStore:
         if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
             return None
         inc = data.get("incomplete")
+        unreachable = data.get("unreachable", [])
         return Written(list(data["entries"]),
-                       inc if isinstance(inc, str) else None)
+                       inc if isinstance(inc, str) else None,
+                       [u for u in unreachable if isinstance(u, str)]
+                       if isinstance(unreachable, list) else [])
 
     # -- history ------------------------------------------------------
 

@@ -57,9 +57,19 @@ def test_time_budget(tmp_path):
 
 
 def test_unreachable_folder_is_named(tmp_path):
-    w = record_written([tmp_path / "gone"], START, tmp_path / "state")
+    gone = tmp_path / "gone" / "deeper"  # its parent is absent too
+    w = record_written([gone], START, tmp_path / "state")
     assert w.entries == [] and w.incomplete.startswith("unreachable:")
     assert "gone" in w.incomplete
+    assert w.unreachable == [str(gone)]
+
+
+def test_missing_root_with_existing_parent_is_no_blind_spot(tmp_path):
+    put(tmp_path / "new.csv", when=datetime(2026, 3, 2, 10))
+    w = record_written([tmp_path, tmp_path / "not-yet"], START,
+                       tmp_path / "state")
+    assert names(w) == ["new.csv"]
+    assert w.incomplete is None and w.unreachable == []
 
 
 def test_state_folder_is_never_listed(tmp_path):
@@ -405,4 +415,53 @@ def test_incomplete_recording_never_counts_as_not_produced(tmp_path):
     assert d.items[0]["status"] == "failed"
     assert d.items[0]["reason"] == "could not record what the run wrote (cap)"
     assert d.items[1]["status"] == "delivered"  # matched files still go
+    assert d.missing_required == []
+
+
+def test_unreachable_folder_unrelated_to_the_rule_is_not_produced(tmp_path):
+    (tmp_path / "T").mkdir()
+    source = str(tmp_path / "out" / "a.csv")
+    rule = OutputRule(source=source, kind="file", deliver_to=tmp_path / "T",
+                      required=True)
+    job = job_with(tmp_path, rule)
+    w = Written([], "unreachable: Q:/Elsewhere", ["Q:/Elsewhere"])
+    d = deliver(job, w, RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "not_produced"
+    assert d.missing_required == [source]
+
+
+@pytest.mark.parametrize("source, kind, blind", [
+    ("rep/<date>/a.csv", "file", "rep"),           # folder before the marker
+    ("rep/a_<date>.csv", "file", "REP"),           # marker in the file name
+    ("rep/a.csv", "file", "rep/a.csv/.."),         # no marker: the file's folder
+    ("rep/a.csv", "file", "."),                    # unreachable above the rule
+    ("rep/<date>", "folder", "rep/2027_01/sub"),   # unreachable below the rule
+    ("rep/out", "folder", "rep/out"),
+])
+def test_unreachable_folder_overlapping_the_rule_softens_it(tmp_path, source,
+                                                           kind, blind):
+    (tmp_path / "T").mkdir()
+    rule = OutputRule(source=str(tmp_path / source), kind=kind,
+                      deliver_to=tmp_path / "T", required=True)
+    job = job_with(tmp_path, rule)
+    folder = os.path.normpath(str(tmp_path / blind))
+    w = Written([], f"unreachable: {folder}", [folder])
+    d = deliver(job, w, RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "failed"
+    assert d.items[0]["reason"] == \
+        f"could not record what the run wrote (unreachable: {folder})"
+    assert d.missing_required == []
+
+
+@pytest.mark.parametrize("which", ["setting", "target"])
+def test_unreachable_setting_or_target_softens_a_setting_rule(tmp_path, which):
+    (tmp_path / "T").mkdir()
+    rule = OutputRule(source=str(tmp_path / "old"), kind="folder",
+                      deliver_to=tmp_path / "T", how="env:OUT_DIR",
+                      setting_folder=tmp_path / "old", required=True)
+    job = job_with(tmp_path, rule)
+    folder = str(tmp_path / ("old" if which == "setting" else "T"))
+    w = Written([], f"unreachable: {folder}", [folder])
+    d = deliver(job, w, RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "failed"
     assert d.missing_required == []

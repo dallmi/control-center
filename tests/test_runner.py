@@ -1221,8 +1221,7 @@ def test_required_rule_not_produced_fails_run(tmp_path, env):
     store, plat = env
     target = tmp_path / "target"
     target.mkdir()
-    (tmp_path / "old").mkdir()  # watched; a missing one would be unreachable
-    source = str(tmp_path / "old")
+    source = str(tmp_path / "old")  # not there; its parent is
     job = _with_outputs(
         make_job(tmp_path, [Step("A", py("pass"))]),
         OutputRule(source=source, kind="folder", deliver_to=target,
@@ -1449,3 +1448,36 @@ def test_cut_short_recording_never_fails_a_required_rule(tmp_path, env,
     assert rec.deliveries[0]["status"] == "failed"
     assert rec.deliveries[0]["reason"] == \
         "could not record what the run wrote (cap)"
+
+
+def test_unreachable_folder_unrelated_to_a_required_rule_still_fails(
+        tmp_path, env):
+    store, plat = env
+    job = replace(_required_copy_job(tmp_path),
+                  steps=(Step("A", py("pass")),),
+                  watch=(tmp_path / "offline" / "share",))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "failed"
+    assert rec.reason == ("exited 0 but did not write: "
+                          + str(tmp_path / "out" / "a.csv"))
+    w = store.read_written("j", rec.run_id)
+    assert w.unreachable == [str(tmp_path / "offline" / "share")]
+
+
+def test_unreachable_folder_overlapping_a_required_rule_is_softened(
+        tmp_path, env):
+    store, plat = env
+    (tmp_path / "target").mkdir()
+    share = tmp_path / "offline" / "share"
+    job = replace(
+        _with_outputs(
+            make_job(tmp_path, [Step("A", py("pass"))]),
+            OutputRule(source=str(share / "a.csv"), kind="file",
+                       deliver_to=tmp_path / "target", required=True)),
+        watch=(share,))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    reason = f"could not record what the run wrote (unreachable: {share})"
+    assert rec.deliveries[0]["status"] == "failed"
+    assert rec.deliveries[0]["reason"] == reason
+    assert plat.notifications == [("Job: output not delivered", reason)]
