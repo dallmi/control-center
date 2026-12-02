@@ -267,7 +267,7 @@ Center never creates it) and how:
   One setting serves one output. With a setting the script itself writes into
   the chosen folder, so the promise that nothing in the target is deleted or
   touched covers copies only. The dialog proposes the folder the setting
-  points to today (a relative value is read in the step's folder) and lets you
+  currently points to (a relative value is read in the step's folder) and lets you
   choose any folder from the output's own folder up.
 
 **Newest only or Keep history.** **Newest only** replaces the file of the same
@@ -283,7 +283,9 @@ month for a report about the month before) or from the file's path
 Excel or an unreachable drive makes that output `failed`; the run stays
 `succeeded`, the board adds "Succeeded - N output(s) not delivered" and the
 output's row shows the reason. Fix the cause and click **Deliver again**: it
-repeats the copy of that run's files without running the job. A delivery
+repeats the copy of that run's files without running the job. If a file was
+moved or deleted since the run, the row says "source file no longer exists";
+run the job again instead. A delivery
 result is one of `delivered`, `not_produced`, `failed`, `copied_instead`
 (a setting that had no effect, so the file was copied).
 
