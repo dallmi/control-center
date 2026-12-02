@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import sys
 import traceback
@@ -125,6 +126,29 @@ def _log_conversion(result: ConversionResult, state_root: Path) -> None:
         pass
 
 
+def _logged_conversion(state_root: Path) -> ConversionResult | None:
+    """The newest "converted" or "failed" entry of state/conversion.log,
+    or None. Each entry is a block written by _log_conversion:
+    "=== <time> <state>", the message lines, an optional "backups: " line
+    and a blank line. Never raises."""
+    try:
+        text = (state_root / "conversion.log").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    found = None
+    for block in re.split(r"(?m)^=== ", text)[1:]:
+        lines = block.rstrip("\n").split("\n")
+        head = lines[0].split(" ")
+        if len(head) != 2 or head[1] not in ("converted", "failed"):
+            continue
+        body, backups = lines[1:], []
+        if body and body[-1].startswith("backups: "):
+            backups = body.pop()[len("backups: "):].split(", ")
+        found = ConversionResult(head[1], "\n".join(body), backups,
+                                 logged=head[0])
+    return found
+
+
 def _convert(app_dir: Path, store: StateStore) -> ConversionResult | None:
     """Convert a hand-written jobs.toml once, before the config is loaded.
     Skipped when there is no jobs.toml yet (fresh install before init)."""
@@ -160,6 +184,10 @@ def _serve(args, platform: Platform, app_dir: Path, store: StateStore,
            test_install: bool = False) -> int:
     port = 8790
     conversion = _convert(app_dir, store)
+    if conversion is not None and conversion.state == "done":
+        # a scheduled run or the reminder may have converted first: the
+        # page shows that conversion until it is dismissed there
+        conversion = _logged_conversion(app_dir / "state") or conversion
     try:
         cfg = load_config(app_dir / "jobs.toml")
     except ConfigError as err:
@@ -1537,6 +1565,9 @@ def save(path: Path, doc: Doc, expected_version: str,
 
 # ---------------------------------------------------------------- page input
 
+MULTILINE_KEYS = ("notes", "follow_up")  # job texts that may span lines
+
+
 def _control(c: str, multiline: bool) -> bool:
     """A control character the page may not write (a tab always may; line
     breaks only where the field spans lines)."""
@@ -1568,11 +1599,11 @@ def _check_text(value: object, where: str, multiline: bool = False) -> None:
 
 def _check_job_text(job: dict) -> None:
     """The control-character check for one job from the page; only `notes`
-    may span lines."""
+    and `follow_up` may span lines."""
     w = f"job '{job.get('id')}'"
     for k, v in job.items():
         _check_text(k, f"{w}: key")
-        _check_text(v, f"{w}: {k}", multiline=(k == "notes"))
+        _check_text(v, f"{w}: {k}", multiline=(k in MULTILINE_KEYS))
 
 
 # ---------------------------------------------------------------- edits
@@ -1684,6 +1715,7 @@ class ConversionResult:
     state: str  # done | converted | failed | busy
     message: str = ""
     backups: list[str] = field(default_factory=list)  # file names
+    logged: str = ""  # when read back from state/conversion.log: its time
 
 
 # ---------------------------------------------------------------- comments
@@ -1945,7 +1977,10 @@ def convert_if_needed(app_dir: Path, store: StateStore, now: datetime,
         try:
             return _convert(app_dir, now, env)
         finally:
-            lock.release()
+            try:
+                lock.release()
+            except Exception:  # noqa: BLE001 - the files are already done
+                pass  # a stale lock is taken over by the next process
     except RestoreFailed as e:
         return ConversionResult("failed", str(e), e.backups)
     except Exception as e:  # noqa: BLE001 - reported, never raised
@@ -3775,6 +3810,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "conversion": None if conv is None else {
                     "state": conv.state, "message": conv.message,
                     "backups": list(conv.backups)}}
+        if conv is not None and getattr(conv, "logged", ""):
+            mode["conversion"]["logged"] = conv.logged  # read from the log
         try:
             cfg = self._config()
         except ConfigError as e:
@@ -5230,6 +5267,7 @@ button { font-family: var(--font-sans); }
 .note b { font-weight: 600; color: var(--black); }
 .note.blocked { border-left: 3px solid var(--bronze-1); }
 .note.failed { border-left: 3px solid var(--primary); }
+.note.follow { white-space: pre-line; }
 .part { margin-top: var(--sp-6); }
 .part-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); align-items: center; margin-bottom: var(--sp-3); }
 .run-head { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); align-items: center; margin-bottom: var(--sp-3); }
@@ -5745,7 +5783,7 @@ kbd {
             </div>
             <label for="j-follow">Follow-up</label>
             <div>
-              <input id="j-follow" class="ed-wide" type="text" autocomplete="off">
+              <textarea id="j-follow" rows="2"></textarea>
               <span class="hint">Shown after a successful run: what is left to do by hand.</span>
             </div>
             <label for="j-remind">Remind from day</label>
@@ -6325,12 +6363,17 @@ kbd {
 
   // What the move of jobs.toml to the page-owned format did: a note that
   // can be dismissed (and stays away for these backups) or, when it failed,
-  // a note that stays while the problem does.
+  // a note that stays while the problem does. A conversion an earlier
+  // scheduled run made reaches the page from state/conversion.log
+  // (conv.logged): a failure from there can be dismissed as well, as the
+  // file it was about has been converted since.
   function renderConversion() {
     var box = $("conversion-note"), conv = state.conversion;
     var names = conv && conv.backups ? conv.backups.map(function (b) { return fileName(String(b)); }) : [];
-    var key = names.join("|");
-    var show = !!conv && (conv.state === "failed" || (conv.state === "converted" && recall("convDismissed", "") !== key));
+    var key = conv && conv.state === "failed" ? "failed|" + (conv.logged || "") : names.join("|");
+    var dismissable = !!conv && (conv.state === "converted" || (conv.state === "failed" && !!conv.logged));
+    var show = !!conv && (conv.state === "failed" || conv.state === "converted") &&
+      !(dismissable && recall("convDismissed", "") === key);
     box.hidden = !show;
     if (!show) { box.paintedSig = null; clear(box); return; }
     paint(box, JSON.stringify([conv.state, conv.message, key]), function () {
@@ -6338,12 +6381,13 @@ kbd {
         box.className = "note failed";
         box.appendChild(el("b", { text: "jobs.toml could not be converted. " }));
         box.appendChild(document.createTextNode(conv.message || "The old files are unchanged."));
-        return;
+      } else {
+        box.className = "note blocked";
+        box.appendChild(el("b", { text: "jobs.toml is now written by this page. " }));
+        box.appendChild(document.createTextNode("The files it replaced are kept as backups" +
+          (names.length ? ": " + names.join(", ") : "") + "."));
       }
-      box.className = "note blocked";
-      box.appendChild(el("b", { text: "jobs.toml is now written by this page. " }));
-      box.appendChild(document.createTextNode("The files it replaced are kept as backups" +
-        (names.length ? ": " + names.join(", ") : "") + "."));
+      if (!dismissable) { return; }
       box.appendChild(el("button", { type: "button", className: "ds-btn", text: "Dismiss", onclick: function () {
         remember("convDismissed", key);
         renderConversion();
@@ -6379,7 +6423,7 @@ kbd {
     var sig = JSON.stringify([state.configError, attention.map(function (j) { return [j.job_id, j.name, attentionPhrase(j)]; }),
       running.map(function (j) { return [j.job_id, j.name]; }),
       next ? [next.job.job_id, next.job.name, stamp(next.at), rel(next.at)] : null,
-      jobs.length]);
+      jobs.length, state.testInstall]);
     paint($("headline-sub"), sig, function (p) {
       if (state.configError) { p.textContent = "No jobs are shown or run until jobs.toml is fixed."; return; }
       if (attention.length) {
@@ -6398,9 +6442,10 @@ kbd {
       if (next) {
         p.appendChild(document.createTextNode("Next up is "));
         p.appendChild(jobLink(next.job));
-        p.appendChild(document.createTextNode(", " + stamp(next.at) + " (" + rel(next.at) + ")."));
+        p.appendChild(document.createTextNode(state.testInstall ? " - " + NOT_SCHEDULED + "."
+          : ", " + stamp(next.at) + " (" + rel(next.at) + ")."));
       } else if (!jobs.length) {
-        p.textContent = "Use Add Python job, or define jobs in jobs.toml.";
+        p.textContent = "Use Add Python job, or Add job for any other command.";
       } else if (!running.length) {
         p.textContent = "Nothing is scheduled.";
       }
@@ -6654,8 +6699,8 @@ kbd {
         lastCheckLine(job)]),
       laneCell(job, range),
       el("div", { className: "cell next-cell" }, [
-        el("div", { className: "when", text: next ? stamp(next) : (job.schedule === "manual" ? "When you run it" : DASH),
-          title: next ? rel(next) : null }),
+        el("div", { className: "when", text: nextRunText(job, next),
+          title: next && !state.testInstall ? rel(next) : null }),
         el("div", { className: "sched-text", text: job.schedule === "manual" ? "no schedule" : job.schedule })]),
       el("div", { className: "cell act-cell" }, [runButton(job)])
     ]);
@@ -6666,7 +6711,7 @@ kbd {
 
   function renderRows(range) {
     var body = $("job-rows"), shown = visibleJobs(), keep = {}, prev = null;
-    var frame = JSON.stringify([state.view, range.start, dayNumber(nowRef())]);
+    var frame = JSON.stringify([state.view, range.start, dayNumber(nowRef()), state.testInstall]);
     shown.forEach(function (job) {
       var sig = JSON.stringify([job, frame, state.selected === job.job_id, isQueued(job.job_id),
         job.running ? clock(nowRef()) + nowRef().getSeconds() : Math.floor(nowRef().getTime() / 60000)]);
@@ -6708,7 +6753,7 @@ kbd {
             onclick: function () { state.filter = { bucket: "all", text: "" }; $("find").value = ""; renderBoard(); } }));
         } else {
           empty.appendChild(el("b", { text: "No jobs yet" }));
-          empty.appendChild(document.createTextNode("Use Add Python job for a script, or define jobs in jobs.toml."));
+          empty.appendChild(document.createTextNode("Use Add Python job for a script, or Add job for any other command."));
         }
       });
     }
@@ -6956,12 +7001,11 @@ kbd {
     var logged = state.durations && state.durations.runs ? state.durations : null;
     var lastGood = good.length ? parseTime(good[0].started) : null;
     var sig = JSON.stringify([statusLabel(job), b, job.next_attempt, next ? rel(next) : "", real.length, good.length,
-      usual, logged, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule]);
+      usual, logged, lastGood ? stamp(lastGood) + rel(lastGood) : "", job.schedule, state.testInstall]);
     paint($("d-facts"), sig, function (dl) {
       dl.appendChild(fact("Status", [job.running ? spinner() : el("span", { className: "sq " + b, "aria-hidden": "true" }),
         statusLabel(job)]));
-      dl.appendChild(fact("Next run", next ? stamp(next) : (job.schedule === "manual" ? "When you run it" : DASH),
-        next ? rel(next) : null));
+      dl.appendChild(fact("Next run", nextRunText(job, next), next && !state.testInstall ? rel(next) : null));
       dl.appendChild(fact("Last success", lastGood ? stamp(lastGood) : "None on record", lastGood ? rel(lastGood) : null));
       dl.appendChild(fact("Typical duration", usual === null ? DASH : duration(usual),
         usual === null ? null : (logged
@@ -7103,7 +7147,7 @@ kbd {
         : (run.outcome === "skipped" ? " blocked" : "")), text: reason }));
     }
     if (run.outcome === "succeeded" && job.follow_up && run.run_id === latestRunId(job)) {
-      view.appendChild(el("div", { className: "note" }, [el("b", { text: "Next: " }), job.follow_up]));
+      view.appendChild(el("div", { className: "note follow" }, [el("b", { text: "Next: " }), job.follow_up]));
     }
 
     if ((run.steps || []).length) {
@@ -7442,6 +7486,16 @@ kbd {
 
   function savedKind(data) { return data.sync_error ? "error" : "ok"; }
 
+  // A test install registers no tasks: a saved schedule says so.
+  var NOT_SCHEDULED = "test install: not scheduled";
+  function scheduledText(text) { return state.testInstall ? text.replace(/\.$/, "") + " - " + NOT_SCHEDULED + "." : text; }
+
+  // The next run of a job as the board and the details show it.
+  function nextRunText(job, next) {
+    if (next) { return state.testInstall ? NOT_SCHEDULED : stamp(next); }
+    return job.schedule === "manual" ? "When you run it" : DASH;
+  }
+
   // ------------------------------------------------------------ schedule editor
 
   var schedJob = null;  // job_id the schedule dialog was opened for
@@ -7532,7 +7586,7 @@ kbd {
       return;
     }
     $("sched-dialog").close();
-    toast(savedText("Schedule saved: " + res.data.schedule + ".", res.data), savedKind(res.data));
+    toast(savedText(scheduledText("Schedule saved: " + res.data.schedule + "."), res.data), savedKind(res.data));
     refresh();
   }
 
@@ -7693,6 +7747,19 @@ kbd {
 
   function quoteArg(value) { return /\s/.test(value) && value[0] !== '"' ? '"' + value + '"' : value; }
 
+  // True when an argument line chains or redirects commands (&, |, < or >
+  // outside double quotes): the controls would move arguments between the
+  // commands, so such a line is only edited as text.
+  function chainsCommands(args) {
+    var quoted = false;
+    for (var i = 0; i < args.length; i++) {
+      var c = args[i];
+      if (c === '"') { quoted = !quoted; }
+      else if (!quoted && "&|<>".indexOf(c) >= 0) { return true; }
+    }
+    return false;
+  }
+
   // Sort the argument line of a script into its options (item.values) and
   // whatever is left over (item.other).
   function readArgs(item) {
@@ -7737,6 +7804,7 @@ kbd {
 
   // The argument line the controls of a script stand for.
   function writeArgs(item) {
+    if (!item.options) { return; }  // the options are still being read
     var first = [], rest = [];
     item.options.forEach(function (o) {
       var v = item.values[o.name];
@@ -7788,11 +7856,14 @@ kbd {
   // folds away, or a plain line when it defines none.
   function argsBox(item) {
     var box = el("div", { className: "script-args" });
-    if (!item.options || !item.options.length) {
+    var chained = chainsCommands(item.args);
+    if (!item.options || !item.options.length || chained) {
       var plain = el("input", { type: "text", autocomplete: "off", value: item.args, placeholder: "none",
         oninput: function () { item.args = plain.value.trim(); argsChanged(item); } });
       box.appendChild(el("label", { className: "args-plain" }, [
-        item.subcommands ? "Arguments (this script uses subcommands; type them here)" : "Arguments (optional)", plain]));
+        chained ? "Arguments (this line runs more than one command; edit it as text)"
+          : (item.subcommands ? "Arguments (this script uses subcommands; type them here)" : "Arguments (optional)"),
+        plain]));
       return box;
     }
     var count = item.options.length;
@@ -8114,7 +8185,9 @@ kbd {
     if (!data || !editor) { return; }
     showResult("j-result", "");
     $("j-cwd").value = data.written || data.path;
-    formSteps.forEach(function (item) { if (item.kind === "py" && !item.cwd.trim()) { item.options = null; loadOptions(item); } });
+    formSteps.forEach(function (item) {
+      if (item.kind === "py" && !item.cwd.trim()) { item.options = null; loadOptions(item); renderArgs(item); }
+    });
   }
 
   // ---- checks before and after a run
@@ -8417,7 +8490,7 @@ kbd {
     if (at >= 0) { jobs[at] = job; } else { jobs.push(job); }
     state.config.version = res.data.version;
     $("job-dialog").close();
-    toast(savedText("Saved job " + job.name + ".", res.data), savedKind(res.data));
+    toast(savedText(scheduledText("Saved job " + job.name + "."), res.data), savedKind(res.data));
     selectJob(id);  // refreshes the board
   }
 
@@ -8439,7 +8512,9 @@ kbd {
     var job = jobById(state.selected);
     if (!job) { return; }
     var yes = await ask({ title: "Delete " + job.name + "?",
-      text: "The job and its Task Scheduler task are removed. Its run history stays on disk.",
+      text: state.testInstall
+        ? "The job is removed. Its run history stays on disk. A test install has no Task Scheduler task to remove."
+        : "The job and its Task Scheduler task are removed. Its run history stays on disk.",
       confirm: "Delete job", danger: true });
     if (!yes) { return; }
     var res;
@@ -8619,7 +8694,9 @@ kbd {
   });
   $("j-id").addEventListener("input", function () { if (editor) { editor.idTouched = true; } });
   $("j-cwd").addEventListener("change", function () {
-    formSteps.forEach(function (item) { if (item.kind === "py" && !item.cwd.trim()) { item.options = null; loadOptions(item); } });
+    formSteps.forEach(function (item) {
+      if (item.kind === "py" && !item.cwd.trim()) { item.options = null; loadOptions(item); renderArgs(item); }
+    });
   });
   $("j-cwd-pick").addEventListener("click", pickFolder);
   $("j-sched-change").addEventListener("click", changeSchedule);

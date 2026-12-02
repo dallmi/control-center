@@ -864,6 +864,12 @@ def test_listing_carries_test_install_and_conversion(conv_env):
     assert data["config_error"]
     assert data["test_install"] is True
     assert data["conversion"]["state"] == "converted"
+    # one read back from state/conversion.log says when it was written
+    client.server.conversion = ConversionResult(
+        "converted", "", ["jobs-before-page-20261202-080000.toml"],
+        logged="2026-12-02T08:00:00")
+    _, data = client.json("GET", "/api/jobs")
+    assert data["conversion"]["logged"] == "2026-12-02T08:00:00"
 
 
 def test_get_config_of_a_broken_file_is_409(conv_env):

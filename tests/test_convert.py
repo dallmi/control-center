@@ -386,6 +386,20 @@ def test_missing_jobs_toml_fails(tmp_path):
     assert not (tmp_path / "jobs.toml").exists()
 
 
+def test_a_failed_lock_release_keeps_the_conversion(tmp_path, monkeypatch):
+    """The files are converted once _convert returns; a lock that cannot be
+    removed afterwards must not report that as a failed conversion."""
+    _pair(tmp_path)
+
+    def boom(self):
+        raise PermissionError("lock file in use")
+
+    monkeypatch.setattr(state.Lock, "release", boom)
+    r = convert_if_needed(tmp_path, _store(tmp_path), NOW, env=ENV)
+    assert r.state == "converted", r.message
+    assert is_page_owned((tmp_path / "jobs.toml").read_text(encoding="utf-8"))
+
+
 def test_busy_when_lock_is_held(tmp_path):
     _pair(tmp_path)
     store = _store(tmp_path)

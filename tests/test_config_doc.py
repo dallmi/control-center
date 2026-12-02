@@ -466,7 +466,6 @@ SINGLE_LINE = "must be a single line without control characters"
     (("steps", 0, "expect_output"), "O\x00K"),
     (("pre", 0, "glob"), "in\\*.xlsx\x1b"),
     (("vars", "KEY"), "x\x7f"),
-    (("follow_up",), "Tell\nsomeone."),
     (("group",), "g\n"),
 ])
 def test_page_edits_refuse_control_characters(path, bad):
@@ -495,6 +494,21 @@ def test_page_edits_allow_tabs_and_multi_line_notes():
     job = dict(doc["jobs"][1], name="A\tB",
                notes="line one\nline two\r\nline\tthree")
     assert replace_job(doc, "b", job)["jobs"][1]["notes"] == job["notes"]
+
+
+def test_page_edits_allow_a_multi_line_follow_up(tmp_path):
+    """A hand-written multi-line follow_up survives an unchanged save."""
+    doc = _doc()
+    job = dict(doc["jobs"][1], follow_up="Tell someone.\nThen\tfile it.\r\n")
+    new = replace_job(doc, "b", job)
+    assert new["jobs"][1]["follow_up"] == job["follow_up"]
+    path = tmp_path / "jobs.toml"
+    path.write_text(render(new), encoding="utf-8", newline="\n")
+    assert read_doc(path)[0]["jobs"][1]["follow_up"] == job["follow_up"]
+    with pytest.raises(ConfigError) as exc:
+        replace_job(doc, "b", dict(job, follow_up="bell\x07"))
+    assert str(exc.value) == ("job 'b': follow_up must not contain control "
+                              "characters other than line breaks and tabs")
     with pytest.raises(ConfigError) as exc:
         replace_job(doc, "b", dict(job, notes="bell\x07"))
     assert str(exc.value) == ("job 'b': notes must not contain control "

@@ -321,6 +321,9 @@ def save(path: Path, doc: Doc, expected_version: str,
 
 # ---------------------------------------------------------------- page input
 
+MULTILINE_KEYS = ("notes", "follow_up")  # job texts that may span lines
+
+
 def _control(c: str, multiline: bool) -> bool:
     """A control character the page may not write (a tab always may; line
     breaks only where the field spans lines)."""
@@ -352,11 +355,11 @@ def _check_text(value: object, where: str, multiline: bool = False) -> None:
 
 def _check_job_text(job: dict) -> None:
     """The control-character check for one job from the page; only `notes`
-    may span lines."""
+    and `follow_up` may span lines."""
     w = f"job '{job.get('id')}'"
     for k, v in job.items():
         _check_text(k, f"{w}: key")
-        _check_text(v, f"{w}: {k}", multiline=(k == "notes"))
+        _check_text(v, f"{w}: {k}", multiline=(k in MULTILINE_KEYS))
 
 
 # ---------------------------------------------------------------- edits

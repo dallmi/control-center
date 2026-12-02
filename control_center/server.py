@@ -274,6 +274,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "conversion": None if conv is None else {
                     "state": conv.state, "message": conv.message,
                     "backups": list(conv.backups)}}
+        if conv is not None and getattr(conv, "logged", ""):
+            mode["conversion"]["logged"] = conv.logged  # read from the log
         try:
             cfg = self._config()
         except ConfigError as e:

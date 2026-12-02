@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import sys
 import traceback
@@ -107,6 +108,29 @@ def _log_conversion(result: ConversionResult, state_root: Path) -> None:
         pass
 
 
+def _logged_conversion(state_root: Path) -> ConversionResult | None:
+    """The newest "converted" or "failed" entry of state/conversion.log,
+    or None. Each entry is a block written by _log_conversion:
+    "=== <time> <state>", the message lines, an optional "backups: " line
+    and a blank line. Never raises."""
+    try:
+        text = (state_root / "conversion.log").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    found = None
+    for block in re.split(r"(?m)^=== ", text)[1:]:
+        lines = block.rstrip("\n").split("\n")
+        head = lines[0].split(" ")
+        if len(head) != 2 or head[1] not in ("converted", "failed"):
+            continue
+        body, backups = lines[1:], []
+        if body and body[-1].startswith("backups: "):
+            backups = body.pop()[len("backups: "):].split(", ")
+        found = ConversionResult(head[1], "\n".join(body), backups,
+                                 logged=head[0])
+    return found
+
+
 def _convert(app_dir: Path, store: StateStore) -> ConversionResult | None:
     """Convert a hand-written jobs.toml once, before the config is loaded.
     Skipped when there is no jobs.toml yet (fresh install before init)."""
@@ -142,6 +166,10 @@ def _serve(args, platform: Platform, app_dir: Path, store: StateStore,
            test_install: bool = False) -> int:
     port = 8790
     conversion = _convert(app_dir, store)
+    if conversion is not None and conversion.state == "done":
+        # a scheduled run or the reminder may have converted first: the
+        # page shows that conversion until it is dismissed there
+        conversion = _logged_conversion(app_dir / "state") or conversion
     try:
         cfg = load_config(app_dir / "jobs.toml")
     except ConfigError as err:

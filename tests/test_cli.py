@@ -349,3 +349,76 @@ def test_conversion_log_writes_block_and_survives_failure(tmp_path):
     blocker = tmp_path / "blocked"
     blocker.write_text("a file, not a folder")
     cli._log_conversion(res, blocker)  # must not raise
+
+
+def _serve_conversion(tmp_path, monkeypatch):
+    """What serve hands make_server as `conversion`."""
+    from control_center import server as srv
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_make_server(app_dir, platform, port=None, **kw):
+        seen.update(kw)
+        raise Stop
+
+    monkeypatch.setattr(srv, "make_server", fake_make_server)
+    try:
+        cli.main(["serve", "--no-browser"], platform=FakePlatform(),
+                 app_dir=tmp_path)
+    except Stop:
+        pass
+    return seen["conversion"]
+
+
+def test_serve_shows_a_conversion_a_scheduled_run_made(tmp_path, monkeypatch):
+    """A run converted before serve started: serve finds the file done and
+    hands the page the logged conversion instead."""
+    (tmp_path / "jobs.toml").write_text(
+        "[settings]\n"
+        f"projects = '{tmp_path}'\n"
+        "conda_root = 'D:\\Tools\\Anaconda'\nconda_env = 'Analytics'\n\n"
+        + job_toml("a", "print(1)"), encoding="utf-8")
+    patch_run_job(monkeypatch)
+    assert cli.main(["run", "a"], platform=FakePlatform(),
+                    app_dir=tmp_path) == 0
+    backups = sorted(p.name for p in (tmp_path / "state" / "backup").iterdir()
+                     if "before-page" in p.name)
+    conv = _serve_conversion(tmp_path, monkeypatch)
+    assert conv.state == "converted"
+    assert conv.backups == backups and conv.logged
+
+
+def test_logged_conversion_takes_the_newest_converted_or_failed(tmp_path):
+    from control_center.convert import ConversionResult
+    state_root = tmp_path / "state"
+    assert cli._logged_conversion(state_root) is None
+    cli._log_conversion(ConversionResult(
+        "converted", backups=["jobs-before-page-1.toml"]), state_root)
+    cli._log_conversion(ConversionResult(
+        "failed", "jobs.toml was converted, but\nit could not be put back",
+        ["jobs-before-page-2.toml", "jobs.ui-before-page-2.toml"]),
+        state_root)
+    cli._log_conversion(ConversionResult("busy", "another process"),
+                        state_root)
+    got = cli._logged_conversion(state_root)
+    assert got.state == "failed"
+    assert got.message == "jobs.toml was converted, but\nit could not be put back"
+    assert got.backups == ["jobs-before-page-2.toml",
+                           "jobs.ui-before-page-2.toml"]
+    assert got.logged
+    cli._log_conversion(ConversionResult(
+        "converted", backups=["jobs-before-page-3.toml"]), state_root)
+    got = cli._logged_conversion(state_root)
+    assert (got.state, got.message, got.backups) == (
+        "converted", "", ["jobs-before-page-3.toml"])
+
+
+def test_serve_without_a_logged_conversion_passes_done(tmp_path, monkeypatch):
+    from control_center.config import PAGE_HEADER
+    path = write_config(tmp_path, job_toml("a", "print(1)"))
+    path.write_text(PAGE_HEADER + path.read_text(encoding="utf-8"),
+                    encoding="utf-8")
+    conv = _serve_conversion(tmp_path, monkeypatch)
+    assert conv.state == "done"

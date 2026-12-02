@@ -37,6 +37,7 @@ class ConversionResult:
     state: str  # done | converted | failed | busy
     message: str = ""
     backups: list[str] = field(default_factory=list)  # file names
+    logged: str = ""  # when read back from state/conversion.log: its time
 
 
 # ---------------------------------------------------------------- comments
@@ -298,7 +299,10 @@ def convert_if_needed(app_dir: Path, store: StateStore, now: datetime,
         try:
             return _convert(app_dir, now, env)
         finally:
-            lock.release()
+            try:
+                lock.release()
+            except Exception:  # noqa: BLE001 - the files are already done
+                pass  # a stale lock is taken over by the next process
     except RestoreFailed as e:
         return ConversionResult("failed", str(e), e.backups)
     except Exception as e:  # noqa: BLE001 - reported, never raised
