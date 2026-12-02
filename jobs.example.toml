@@ -1,41 +1,28 @@
-# Control Center job definitions. Copy to jobs.toml (not tracked) and adjust.
-#
-# - Paths may use {projects}, {conda_python}, {onedrive}; %NAME% expands from
-#   the environment. {onedrive} is OneDriveCommercial, else OneDrive.
-# - Keep `schedule` on ONE line per job: the UI rewrites exactly that line.
-# - Output paths in the checks below are taken from each project's README and
-#   MUST be confirmed against the project before the first real run.
-# - No recursive globs ('**'): only '*' and '?' within one folder.
-# - Steps run in order; a step starts only when the one before succeeded.
-#   Optional per job: pause_seconds = 10 waits that long before each step
-#   after the first (a network drive may need a moment to show new files).
-#   Optional per step: cwd = '...' runs that step in another folder.
+# jobs.toml - written by the Control Center page; edit jobs in the page.
 
 [settings]
-# `projects` must be a drive-letter path (X:\...), not a UNC path (\\server\...):
-# steps run through cmd.exe, which cannot use a UNC working directory.
 projects   = 'X:\path\to\Projects'
 conda_root = '%LOCALAPPDATA%\Anaconda'
-conda_env  = 'Analytics'          # {conda_python} = <conda_root>\envs\<conda_env>\python.exe
+conda_env  = 'Analytics'
 remind_at  = '08:30'
-port       = 8790                 # CPLAN itself uses 8780
-holidays   = []                   # optional, 'YYYY-MM-DD'; business days are Mon-Fri minus these
+port       = 8790
+holidays   = []
 
 [[job]]
 id       = 'cplan'
 name     = 'CPLAN daily'
-group    = 'cplan'                # jobs in one group never run at the same time
+group    = 'cplan'
 cwd      = '{projects}\cplan\postgres'
-period   = 'day'                  # day | month: one success per period is enough
+period   = 'day'
 schedule = { days = 'business', times = ['07:30', '09:00', '11:00'] }
 vars     = { CPLAN_PYTHON = '{conda_python}' }
 steps = [
   { name = 'Check files', cmd = 'check.ps1', expect_output = 'RESULT: all files current' },
-  { name = 'Refresh',     cmd = 'refresh.ps1 -NoStudio' },
-  { name = 'Agent pack',  cmd = 'agentpack.ps1 -NoOpen' },
+  { name = 'Refresh', cmd = 'refresh.ps1 -NoStudio' },
+  { name = 'Agent pack', cmd = 'agentpack.ps1 -NoOpen' },
 ]
 pre = [
-  { check = 'new_file',    glob = '{onedrive}\Projekte\CPLAN\Input\*CommunicationActivities*.csv', kind = 'input' },
+  { check = 'new_file', glob = '{onedrive}\Projekte\CPLAN\Input\*CommunicationActivities*.csv', kind = 'input' },
   { check = 'files_local', glob = '{onedrive}\Projekte\CPLAN\Input\*CommunicationActivities*.csv' },
 ]
 post = [
@@ -43,6 +30,7 @@ post = [
   { check = 'modified', glob = '{onedrive}\Projekte\CPLAN\Output\agent-builder\upload\*' },
 ]
 follow_up = 'Re-paste into Agent Builder only if instructions.md, description.txt or starter-prompts.md changed.'
+notes = 'Jobs in one group (here cplan and cplan_stop) never run at the same time.'
 
 [[job]]
 id       = 'geduld'
@@ -50,22 +38,24 @@ name     = 'GEDULD monthly'
 cwd      = '{projects}\SearchAnalytics'
 period   = 'month'
 schedule = { days = 'business', times = ['18:00'] }
-remind_from_day = 5               # reminder from the 5th if still not done
+remind_from_day = 5
 steps = [
   { name = 'Profile export', cmd = 'python scripts\profile_geduld_xlsx.py --rename --no-open' },
   { name = 'Process history', cmd = 'python scripts\process_hr_history.py' },
   { name = 'Build dashboard', cmd = 'python scripts\build_standalone_dashboard.py' },
 ]
 pre = [
-  # name_period: the month a file holds, read from its name after step 1
-  # renamed it (GEDULD_2026_11_30.xlsx -> 2026-11). The month counts as done
-  # only once a file of that month was processed.
   { check = 'new_file', glob = 'mappings\Geduld\*.xlsx', kind = 'input', name_period = 'GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})' },
 ]
 post = [
   { check = 'modified', path = 'output\hr_history.parquet' },
   { check = 'modified', path = 'output\hr_dashboard_standalone.html' },
 ]
+notes = """
+reminder from the 5th if still not done
+name_period: the month a file holds, read from its name after step 1
+renamed it (GEDULD_2026_11_30.xlsx -> 2026-11). The month counts as done
+only once a file of that month was processed."""
 
 [[job]]
 id       = 'brightcove'
@@ -74,22 +64,23 @@ cwd      = '{projects}\brightcove_ori'
 period   = 'month'
 schedule = { business_day = 1, times = ['18:00'] }
 steps = [
-  { name = 'CMS metadata',    cmd = 'python UnifiedPipeline\scripts\1_cms_metadata.py' },
-  { name = 'Last viewed',     cmd = 'python UnifiedPipeline\scripts\2_dt_last_viewed.py' },
+  { name = 'CMS metadata', cmd = 'python UnifiedPipeline\scripts\1_cms_metadata.py' },
+  { name = 'Last viewed', cmd = 'python UnifiedPipeline\scripts\2_dt_last_viewed.py' },
   { name = 'Daily analytics', cmd = 'python UnifiedPipeline\scripts\3_daily_analytics_bulk.py' },
-  { name = 'Combine output',  cmd = 'python UnifiedPipeline\scripts\4_combine_output.py' },
-  { name = 'To parquet',      cmd = 'python UnifiedPipeline\scripts\5_to_parquet.py' },
-  # If your pipeline has UnifiedPipeline\scripts\build_standalone.py, add:
-  # { name = 'Build dashboard', cmd = 'python UnifiedPipeline\scripts\build_standalone.py' },
-  # and check UnifiedPipeline\output\brightcove_dashboard_standalone.html in post.
+  { name = 'Combine output', cmd = 'python UnifiedPipeline\scripts\4_combine_output.py' },
+  { name = 'To parquet', cmd = 'python UnifiedPipeline\scripts\5_to_parquet.py' },
 ]
 pre = [
-  { check = 'exists',         path = 'secrets.json' },
+  { check = 'exists', path = 'secrets.json' },
   { check = 'http_reachable', url = 'https://cms.api.brightcove.com/v1/accounts' },
 ]
 post = [
   { check = 'modified', glob = 'UnifiedPipeline\output\parquet\facts\*.parquet' },
 ]
+notes = """
+If your pipeline has UnifiedPipeline\\scripts\\build_standalone.py, add:
+{ name = 'Build dashboard', cmd = 'python UnifiedPipeline\\scripts\\build_standalone.py' },
+and check UnifiedPipeline\\output\\brightcove_dashboard_standalone.html in post."""
 
 [[job]]
 id       = 'cplan_stop'

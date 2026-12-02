@@ -199,7 +199,8 @@ def test_converts_pair_into_one_file(tmp_path):
 
 
 def test_loaded_jobs_equal_before_and_after(tmp_path):
-    shutil.copyfile(ROOT / "jobs.example.toml", tmp_path / "jobs.toml")
+    shutil.copyfile(ROOT / "tests" / "fixtures" / "jobs.old-layout.toml",
+                    tmp_path / "jobs.toml")
     (tmp_path / "jobs.ui.toml").write_text(UI_JOBS, encoding="utf-8",
                                            newline="\n")
     env = {"OneDrive": "D:\\OneDrive"}  # the example uses {onedrive}

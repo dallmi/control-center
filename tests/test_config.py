@@ -1,3 +1,4 @@
+import dataclasses
 from datetime import date
 from pathlib import Path
 
@@ -172,6 +173,21 @@ def test_weekdays_schedule_parses_canonical_order():
 def test_weekdays_schedule_rejects(bad):
     with pytest.raises(ConfigError, match="weekdays"):
         parse_schedule({"weekdays": bad, "times": ["09:00"]}, "x")
+
+
+def test_example_is_page_owned_and_loads():
+    text = (ROOT / "jobs.example.toml").read_text(encoding="ascii")
+    assert is_page_owned(text)
+    assert "\r" not in text
+    env = {"OneDrive": "D:\\OneDrive"}
+    cfg = load_config(ROOT / "jobs.example.toml", env=env)
+    assert len(cfg.jobs) >= 3
+    # the page-owned example loads exactly what the hand-written one did
+    old = load_config(ROOT / "tests" / "fixtures" / "jobs.old-layout.toml",
+                      env=env)
+    assert cfg.settings == old.settings
+    assert [dataclasses.replace(j, source="") for j in cfg.jobs] == \
+        [dataclasses.replace(j, source="") for j in old.jobs]
 
 
 def test_example_file_parses():

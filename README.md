@@ -26,11 +26,9 @@ Python 3.11 or newer (standard library only).
    pins that interpreter.
 3. `control-center.cmd init` creates `jobs.toml` from the example and the
    Startup shortcut `Control Center sign-in`.
-4. Edit `jobs.toml` and save it as UTF-8 (Notepad: "Save as", encoding UTF-8).
-   Set `projects` under `[settings]` to a drive-letter path such as
-   `X:\path\to\Projects`, not a UNC path (`\\server\share\...`): steps run
-   through cmd.exe, which cannot use a UNC working directory. Check the paths
-   in the job checks as well.
+4. Configure in the page, not in a file: see [Configuration](#configuration).
+   Open **Settings** and set `projects` to a drive-letter path such as
+   `X:\path\to\Projects`, then check the paths of the jobs and their checks.
 5. `control-center.cmd serve` (or just `control-center.cmd`, for example by
    double-click) starts the UI at `http://127.0.0.1:8790/`, registers the
    schedules and opens the browser.
@@ -46,18 +44,102 @@ is rewritten to pin whichever interpreter ran the installer. It overwrites the
 program files and `control-center.cmd`, and never touches `jobs.toml` or
 `state/`. Restart `serve` afterwards.
 
-Upgrading to content hashes: `jobs.toml` is never touched, so add
-`name_period` to the GEDULD check in the live `jobs.toml` by hand:
+### Test install
 
-```toml
-  { check = 'new_file', glob = 'mappings\Geduld\*.xlsx', kind = 'input', name_period = 'GEDULD_(?P<y>[0-9]{4})_(?P<m>[0-9]{2})' },
+To try a new version next to the live one, install it into its own folder with
+`--test`:
+
+```bat
+conda activate Analytics
+cd /d X:\path\to\control-center-test
+python install_control_center.py --test
 ```
+
+Then copy `jobs.toml` and `jobs.ui.toml` (if there is one) from the live folder
+into the test folder and start it with `control-center.cmd serve`. The folder
+carries a `TEST_INSTALL` marker, and the page says so. It differs from the live
+install in four ways:
+
+- It listens on the configured `port` + 1 (8791 when the live one uses 8790),
+  so both can run at once.
+- It registers no Task Scheduler tasks and creates no sign-in shortcut.
+- **Run** asks first: "This runs the real commands against the real project
+  folders. Make sure the live install is not running this job."
+- It runs the real commands against the real folders, so use it with that in
+  mind; it only keeps its own `state/`.
+
+The copied `jobs.toml` is converted when `serve` starts (see below), in the
+test folder only; the live files are not touched.
+
+### Going live
+
+1. Merge the branch to `main`.
+2. Paste the new `install_control_center.py` over the live one and run it
+   without `--test`, as in Updating.
+3. Restart `serve`.
+
+If the live `jobs.toml` is still the hand-written one, `serve` converts it
+once: it reads `jobs.toml` and `jobs.ui.toml`, checks that every job loads
+exactly as before, writes one page-owned `jobs.toml` and moves `jobs.ui.toml`
+away. Comments inside a job become that job's notes. The originals are kept in
+`state/backup/` as `jobs-before-page-<stamp>.toml` and
+`jobs.ui-before-page-<stamp>.toml` and are never pruned. Tasks keep their
+`CC-` names, so nothing in Task Scheduler changes. If the conversion fails,
+nothing is changed and the page says why.
+
+### Going back to the previous version
+
+1. Stop `serve`.
+2. Copy `state/backup/jobs-before-page-<stamp>.toml` over `jobs.toml` and
+   `state/backup/jobs.ui-before-page-<stamp>.toml` to `jobs.ui.toml`.
+3. Paste the previous installer over `install_control_center.py` and run it.
+
+Jobs added or edited in the page since the conversion are not in those
+backups.
+
+## Configuration
+
+All configuration is done in the page. `jobs.toml` next to the app holds it,
+but the page owns that file and rewrites it on every change: **Settings**
+(the gear) edits `projects`, `conda_root`, `conda_env`, `remind_at`, `port` and
+`holidays`; every job is edited with **Edit job**, new ones are added with
+**Add job** or **Add Python job**. A new install starts from
+`jobs.example.toml`, which `init` copies.
+
+Paths in a job (`cwd`, a step's `cmd`, a check's `glob`, `path`, or `vars`)
+may use:
+
+- `{projects}`, the `projects` setting.
+- `{onedrive}`, the OneDrive folder (`OneDriveCommercial`, else `OneDrive`).
+- `{conda_python}`, the interpreter `<conda_root>\envs\<conda_env>\python.exe`.
+- `%NAME%`, any environment variable.
+
+Rules the page enforces on load:
+
+- `projects` must be a drive-letter path (`X:\...`), not a UNC path
+  (`\\server\share\...`): steps run through cmd.exe, which cannot use a UNC
+  working directory.
+- No recursive globs (`**`): only `*` and `?` within one folder.
+- Steps run in order; a step starts only when the one before succeeded.
+- `pause_seconds` on a job waits that long before each step after the first (a
+  network drive may need a moment to show new files).
+- `cwd` on a step runs that step in another folder than the job's.
+- Jobs with the same `group` never run at the same time.
+- Output paths in the checks come from each project's README and must be
+  confirmed against the project before the first real run.
+
+### Emergency: editing the file by hand
+
+If the page cannot start, `jobs.toml` can be edited in a text editor (save as
+UTF-8). The file is validated whenever it is loaded, and an error is reported
+instead of guessed. The next save from the page rewrites the whole layout, and
+comments are not kept: put remarks into a job's notes in the page instead.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `control-center.cmd init` | creates `jobs.toml` (kept if present) and the Startup shortcut |
+| `control-center.cmd init` | creates `jobs.toml` from the example (kept if present) and the Startup shortcut |
 | `control-center.cmd serve` | local web UI on `127.0.0.1`, syncs the schedules first (also what a bare `control-center.cmd` does) |
 | `control-center.cmd run <job>` | runs one job once (Task Scheduler calls it with `--trigger scheduled`) |
 | `control-center.cmd remind` | syncs the schedules, then shows the reminder toast |
@@ -65,8 +147,9 @@ Upgrading to content hashes: `jobs.toml` is never touched, so add
 
 ## Where things live
 
-- `jobs.toml` next to the app: the job definitions. Not tracked, never
-  overwritten by the installer.
+- `jobs.toml` next to the app: the settings and job definitions, owned by
+  the page. Not tracked, never overwritten by the installer. Earlier versions
+  are in `state/backup/`.
 - `state/` next to the app: `runs/` (one JSON record per run), `logs/`,
   `locks/`, `seen/` (content hashes of processed inputs), `hash-cache.json`
   (so large inputs are read once, not on every page refresh). Plain files,
@@ -101,7 +184,7 @@ Below it, the board shows one row per job with a lane of time beside it:
   actually run as things stand: attempts in a period that is already done
   are left out, the way the scheduler skips them.
 - **Day**, **Week** and **Month** set the stretch of time; the arrows move
-  to earlier or later ones. Weekends and the `holidays` from `jobs.toml` are
+  to earlier or later ones. Weekends and the `holidays` from the settings are
   shaded.
 - The left edge of a row is red when the job needs you (overdue, failed, or
   due but blocked) and bronze when it is due. The buttons above the board
@@ -161,12 +244,11 @@ and saved with the job, so it applies to every run, scheduled ones too.
 written out in `add_argument(...)` can be read; choices or defaults computed
 at run time, and scripts without `argparse`, get the plain text field.
 
-These jobs live in `jobs.ui.toml` next to `jobs.toml`. The file is owned by
-the page: it is regenerated on every change, so hand edits and comments are
-not kept. Before each change the previous version is copied to
-`state\backup\`. If `jobs.ui.toml` cannot be read, the page shows the error
-above the list, keeps the `jobs.toml` jobs usable and refuses page-job
-changes until the file is fixed or removed.
+Every job lives in `jobs.toml`, which the page owns: it is regenerated on
+every change, so comments are not kept (use a job's notes). Before each change
+the previous version is copied to `state\backup\` (the newest 20 are kept).
+If `jobs.toml` cannot be read, the page shows the error and refuses changes
+until the file is fixed.
 
 **Edit schedule** in the detail panel works for every job. While you pick,
 the dialog shows what the schedule will do: its wording and the next five
@@ -184,19 +266,20 @@ next business day. A month without day N (31 in November) uses its last day.
 Should the move leave the month, the job runs on the last business day before
 instead, so every month has exactly one attempt day.
 
-Which days count as holidays is only what `holidays` in `jobs.toml` lists;
+Which days count as holidays is only what `holidays` in the settings lists;
 business days are Mon-Fri minus those dates.
 
-A page job runs in the script's folder, in the Analytics conda environment;
-it counts as succeeded when the script exits with code 0.
+A job added with **Add Python job** runs in the script's folder, in the
+Analytics conda environment; it counts as succeeded when the script exits with
+code 0.
 
-### In jobs.toml
+### Every job in the page
 
-Copy a `[[job]]` block from `jobs.example.toml` into `jobs.toml` and adjust
-id, name, `cwd`, `period`, `schedule`, `steps`, and the `pre`/`post` checks.
-Keep `schedule` on one line (the UI rewrites exactly that line). Output paths in
-the checks must be confirmed against the project before the first real run.
-The next `serve`, `remind` or `sync-schedules` registers the new task.
+**Edit job** in the detail panel works for every job: name, group, folder,
+period, schedule, steps, the checks before and after, the `follow_up` text and
+notes. **Add job** creates a new one; **Delete job** removes it and its task
+after a confirmation (the run history in `state/` stays). The next `serve`,
+`remind` or `sync-schedules` registers a new task.
 
 A `new_file` check finds inputs by content (SHA-256), not by name or date: an
 identical copy does nothing, a changed file runs the job. A job with a
@@ -250,11 +333,11 @@ the reminder says so, so start it with Run.
 ## Troubleshooting paths
 
 A step failing with "The system cannot find the path specified" means a path in
-`jobs.toml` is wrong (the conda location, a job's `cwd`, or a step's script).
+the jobs is wrong (the conda location, a job's `cwd`, or a step's script).
 Copy `tools/check_paths.py` next to `control-center.cmd` and run it with the
 same interpreter (`python check_paths.py`). It prints OK / MISSING for the conda
 activation script, every job folder, every step's script and every folder the
-checks look in. Fix each MISSING line in `jobs.toml`.
+checks look in. Fix each MISSING line in the page.
 
 To see when Task Scheduler last started each job and with what result, copy
 `tools/task_status.cmd` anywhere on the work machine and double-click it. It
@@ -326,7 +409,9 @@ outcome, in a temp folder (macOS/Linux; needs `python` on PATH). Nothing real
 is touched. The page is read from this checkout on every request, so an edit
 to `control_center/static/index.html` shows on reload, and **Run** starts
 real, short demo runs. Screenshots for documents are taken from this demo,
-never from the work machine.
+never from the work machine. `python scripts/demo.py --old-layout` writes the
+former hand-written `jobs.toml` and `jobs.ui.toml` instead, so the one-time
+conversion at start-up can be watched.
 
 ## Repository safety
 
