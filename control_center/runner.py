@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+from dataclasses import replace
 from datetime import datetime
 from typing import BinaryIO, Callable
 
@@ -17,8 +18,13 @@ from control_center.checks import (
 )
 from control_center.commands import build_command, step_env
 from control_center.config import Config, Job, Settings, Step
+from control_center.delivery import (
+    Delivery, SettingPlan, Written, deliver, plan_settings, record_written,
+    watched_folders,
+)
 from control_center.periods import is_attempt_day
 from control_center.platform import Platform
+from control_center.script_scan import ScanResult, scan_job
 from control_center.state import HEARTBEAT_EVERY, Lock, RunRecord, StateStore
 from control_center.status import input_driven, month_from_names, period_done
 
@@ -82,6 +88,7 @@ class _Run:
         self.poll_seconds = poll_seconds
         self.monotonic = monotonic
         self.proc: subprocess.Popen | None = None
+        self.plan = SettingPlan()
         self.last_beat = monotonic()
         self._cache = store.hash_cache()
         self._hash = cached_hasher(self._cache)
@@ -89,9 +96,14 @@ class _Run:
     def hasher(self, p) -> str:
         """Content hash of an input. Reading many large files on a share
         can take minutes, so the heartbeat goes on between files."""
+        self.beat_if_due()
+        return self._hash(p)
+
+    def beat_if_due(self) -> None:
+        """Beat when the last heartbeat is HEARTBEAT_EVERY old; cheap enough
+        to call between the chunks of a long copy."""
         if self.monotonic() - self.last_beat >= HEARTBEAT_EVERY.total_seconds():
             self.beat()
-        return self._hash(p)
 
     # -- bookkeeping --------------------------------------------------
 
@@ -160,22 +172,29 @@ class _Run:
         if blocked:
             self.finish("skipped", _details(blocked))
             return
+        self.plan = plan_settings(job, rec.started)
+        if self.plan.missing:
+            self.finish("skipped", "delivery folder missing: "
+                        + ", ".join(self.plan.missing))
+            return
         self.beat()
 
         log_path = self.store.log_path(job.id, rec.run_id)
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        failure: tuple[str, str] | None = None
         with open(log_path, "ab") as log:
             for i, step in enumerate(job.steps):
-                if self.cancel_requested():
-                    self.finish("cancelled", "cancelled by user")
-                    return
-                if i and job.pause_seconds and self.pause(i, step, log):
-                    self.finish("cancelled", "cancelled by user")
-                    return
+                if self.cancel_requested() or (
+                        i and job.pause_seconds and self.pause(i, step, log)):
+                    failure = ("cancelled", "cancelled by user")
+                    break
                 failure = self.run_step(i, step, log)
                 if failure is not None:
-                    self.finish(*failure)
-                    return
+                    break
+        written = self.record()
+        if failure is not None:
+            self.finish(*failure)
+            return
 
         # Truncated to whole seconds: file systems may store coarse mtimes.
         started = rec.started.replace(microsecond=0)
@@ -185,6 +204,12 @@ class _Run:
         if not_written:
             self.finish("failed", "exited 0 but did not write: "
                         + "; ".join(r.target for r in not_written))
+            return
+
+        delivery = self.deliver_outputs(written)
+        if delivery.missing_required:
+            self.finish("failed", "exited 0 but did not write: "
+                        + "; ".join(delivery.missing_required))
             return
 
         ids = {i for r in pre if r.check == "new_file" for i in r.fingerprints}
@@ -210,6 +235,41 @@ class _Run:
                                       cloud)
             self.store.write_seen(job.id, ids)
         self.finish("succeeded")
+
+    def record(self) -> Written:
+        """Record the files the run wrote in its watched folders and keep
+        the list with the run. Any error is reported and never changes the
+        run's outcome; the list is then empty."""
+        job = self.job
+        try:
+            scan = scan_job(job)
+        except Exception as exc:
+            print(f"{job.id}: could not scan the job's scripts: {exc}")
+            scan = ScanResult(settings=(), paths=())
+        try:
+            folders = [f for f, _ in watched_folders(job, scan)]
+            written = record_written(folders, self.rec.started,
+                                     self.store.root)
+        except Exception as exc:
+            print(f"{job.id}: could not record the written files: {exc}")
+            return Written([])
+        try:
+            self.store.write_written(job.id, self.rec.run_id, written)
+        except Exception as exc:
+            print(f"{job.id}: could not keep the written files: {exc}")
+        return written
+
+    def deliver_outputs(self, written: Written) -> Delivery:
+        """Deliver the outputs; a problem is a `failed` item on the record,
+        never a change of the run's outcome."""
+        try:
+            delivery = deliver(self.job, written, self.rec.started,
+                               self.plan, self.beat_if_due)
+        except Exception as exc:  # deliver() turns problems into items
+            print(f"{self.job.id}: delivery failed: {exc}")
+            delivery = Delivery([], [])
+        self.rec.deliveries = delivery.items
+        return delivery
 
     def pause(self, i: int, step: Step, log: BinaryIO) -> bool:
         """Wait job.pause_seconds before step i: a network drive may need a
@@ -245,10 +305,13 @@ class _Run:
         res.started = _iso(self.now())
         self.beat()
 
+        if i in self.plan.cmds:  # an output rule's option for this run
+            step = replace(step, cmd=self.plan.cmds[i])
         cmd = self.build(step, self.cfg.settings)
         self.proc = subprocess.Popen(
             cmd, cwd=step.cwd or self.job.cwd,
-            env=step_env(self.job, os.environ, self.cfg.settings),
+            env=step_env(self.job, os.environ, self.cfg.settings,
+                         overrides=self.plan.env),
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             **_popen_options())
         cancelled = False
@@ -376,6 +439,14 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
             body = f"{len(job.steps)} steps in {minutes} min"
         try:
             platform.notify(f"{job.name}: {rec.outcome}", body)
+        except Exception as exc:
+            print(f"{job.id}: notification failed: {exc}")
+    undelivered = [d["reason"] for d in rec.deliveries
+                   if d.get("status") == "failed"]
+    if undelivered:
+        try:
+            platform.notify(f"{job.name}: output not delivered",
+                            "; ".join(undelivered))
         except Exception as exc:
             print(f"{job.id}: notification failed: {exc}")
     return rec

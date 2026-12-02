@@ -3,8 +3,13 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+import pytest
+
 from control_center.config import Check, Job, OutputRule, Schedule, Step
-from control_center.delivery import record_written, watched_folders
+from control_center.delivery import (
+    Written, copy_into, deliver, plan_settings, record_written,
+    watched_folders,
+)
 from control_center.script_scan import PathLiteral, ScanResult, Setting
 
 START = datetime(2026, 3, 2, 9, 0, 0)
@@ -98,3 +103,261 @@ def test_relative_post_check_is_watched_in_the_job_folder(tmp_path):
               vars={}, group=None, follow_up="", remind_from_day=None)
     got = watched_folders(job, ScanResult(settings=(), paths=()))
     assert (tmp_path / "out", "post-check") in got
+
+
+# ------------------------------------------------------------ delivery
+
+RUN = datetime(2027, 1, 15, 9, 30, 0)
+
+
+def job_with(tmp_path, *rules, steps=()):
+    return Job(id="j", name="Job", cwd=tmp_path, period="day", schedule=DAILY,
+               steps=tuple(steps), pre=(), post=(), vars={}, group=None,
+               follow_up="", remind_from_day=None, outputs=tuple(rules))
+
+
+def wrote(*paths):
+    return Written([{"path": str(p), "size": p.stat().st_size,
+                     "mtime": "2027-01-15T09:31:00"} for p in paths])
+
+
+def no_beat():
+    pass
+
+
+def test_copy_rule_delivers_newest_only(tmp_path):
+    target = tmp_path / "T"
+    put(target / "other.csv", "keep")
+    rule = OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                      deliver_to=target)
+    job = job_with(tmp_path, rule)
+    src = tmp_path / "out" / "a.csv"
+    put(src, "first")
+    d = deliver(job, wrote(src), RUN, plan_settings(job, RUN), no_beat)
+    assert d.items == [{"rule": 0, "status": "delivered",
+                        "target": str(target), "files": 1, "reason": ""}]
+    put(src, "second")
+    deliver(job, wrote(src), RUN, plan_settings(job, RUN), no_beat)
+    assert (target / "a.csv").read_text() == "second"
+    assert (target / "other.csv").read_text() == "keep"
+    assert sorted(p.name for p in target.iterdir()) == ["a.csv", "other.csv"]
+
+
+def test_copy_rule_only_delivers_files_this_run_wrote(tmp_path):
+    rule = OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                      deliver_to=tmp_path / "T")
+    (tmp_path / "T").mkdir()
+    put(tmp_path / "out" / "a.csv")
+    other = tmp_path / "out" / "b.csv"
+    put(other)
+    job = job_with(tmp_path, rule)
+    d = deliver(job, wrote(other), RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "not_produced"
+    assert d.items[0]["files"] == 0
+    assert d.missing_required == []
+    assert list((tmp_path / "T").iterdir()) == []
+
+
+def test_history_goes_to_dated_subfolder(tmp_path):
+    (tmp_path / "T").mkdir()
+    rule = OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                      deliver_to=tmp_path / "T", versions="history",
+                      subfolder="{YYYY}_{MM}", shift=1, shift_unit="month")
+    src = tmp_path / "out" / "a.csv"
+    put(src, "data")
+    job = job_with(tmp_path, rule)
+    d = deliver(job, wrote(src), RUN, plan_settings(job, RUN), no_beat)
+    assert (tmp_path / "T" / "2027_02" / "a.csv").read_text() == "data"
+    assert d.items[0]["target"] == str(tmp_path / "T" / "2027_02")
+
+
+def test_folder_rule_keeps_relative_paths_and_source_date(tmp_path):
+    (tmp_path / "T").mkdir()
+    rule = OutputRule(source=str(tmp_path / "rep" / "<date>"), kind="folder",
+                      deliver_to=tmp_path / "T", versions="history",
+                      subfolder="{YYYY}", date="source")
+    a = tmp_path / "rep" / "2026_12" / "sub" / "x.csv"
+    put(a, "x")
+    job = job_with(tmp_path, rule)
+    d = deliver(job, wrote(a), RUN, plan_settings(job, RUN), no_beat)
+    assert (tmp_path / "T" / "2026" / "sub" / "x.csv").read_text() == "x"
+    assert d.items[0]["status"] == "delivered"
+
+
+def raise_permission_error(src, dst):
+    raise PermissionError(13, "The process cannot access the file", str(dst))
+
+
+def test_copy_into_locked_target_keeps_old_file(tmp_path, monkeypatch):
+    target = tmp_path / "T"
+    put(target / "a.csv", "old")
+    src = tmp_path / "out" / "a.csv"
+    put(src, "new")
+    rule = OutputRule(source=str(src), kind="file", deliver_to=target)
+    job = job_with(tmp_path, rule)
+    monkeypatch.setattr(os, "replace", raise_permission_error)
+    d = deliver(job, wrote(src), RUN, plan_settings(job, RUN), no_beat)
+    item = d.items[0]
+    assert item["status"] == "failed"
+    assert str(target / "a.csv") in item["reason"]
+    assert "cannot access" in item["reason"]
+    assert (target / "a.csv").read_text() == "old"
+    assert list(tmp_path.rglob("*.cc-tmp")) == []
+
+
+def test_copy_into_removes_temp_file_on_error_and_reraises(tmp_path):
+    src = tmp_path / "a.csv"
+    put(src, "abc")
+
+    def broken_beat():
+        raise OSError("network gone")
+
+    with pytest.raises(OSError, match="network gone"):
+        copy_into(src, tmp_path / "T", Path("a.csv"), broken_beat)
+    assert list((tmp_path / "T").iterdir()) == []
+
+
+def test_one_failed_copy_fails_the_item_and_keeps_the_others(tmp_path,
+                                                            monkeypatch):
+    target = tmp_path / "T"
+    target.mkdir()
+    a, b = tmp_path / "out" / "a.csv", tmp_path / "out" / "b.csv"
+    put(a, "a")
+    put(b, "b")
+    rule = OutputRule(source=str(tmp_path / "out"), kind="folder",
+                      deliver_to=target)
+    job = job_with(tmp_path, rule)
+    real = os.replace
+
+    def lock_b(src, dst):
+        if Path(dst).name == "b.csv":
+            raise PermissionError(13, "locked", str(dst))
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", lock_b)
+    d = deliver(job, wrote(a, b), RUN, plan_settings(job, RUN), no_beat)
+    item = d.items[0]
+    assert item["status"] == "failed" and item["files"] == 1
+    assert str(target / "b.csv") in item["reason"]
+    assert (target / "a.csv").read_text() == "a"
+    assert not (target / "b.csv").exists()
+
+
+def test_missing_deliver_to_is_failed_not_created(tmp_path):
+    src = tmp_path / "out" / "a.csv"
+    put(src)
+    target = tmp_path / "gone" / "T"
+    rule = OutputRule(source=str(src), kind="file", deliver_to=target,
+                      versions="history", subfolder="{YYYY}")
+    job = job_with(tmp_path, rule)
+    d = deliver(job, wrote(src), RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "failed"
+    assert d.items[0]["reason"] == f"delivery folder missing: {target}"
+    assert not (tmp_path / "gone").exists()
+
+
+def test_long_copy_beats(tmp_path):
+    src = tmp_path / "big.bin"
+    src.write_bytes(b"x" * (3 * 1024 * 1024))
+    beats = []
+    (tmp_path / "T").mkdir()
+    copy_into(src, tmp_path / "T", Path("sub") / "big.bin",
+              lambda: beats.append(1))
+    assert len(beats) >= 3
+    assert (tmp_path / "T" / "sub" / "big.bin").stat().st_size == 3 * 1024 * 1024
+    assert list(tmp_path.rglob("*.cc-tmp")) == []
+
+
+def test_plan_settings_env_option_and_dated_folder(tmp_path):
+    (tmp_path / "T").mkdir()
+    rules = (
+        OutputRule(source=str(tmp_path / "old"), kind="folder",
+                   deliver_to=tmp_path / "T", versions="history",
+                   subfolder="{YYYY}_{MM}", how="env:OUT_DIR",
+                   setting_folder=tmp_path / "old"),
+        OutputRule(source=str(tmp_path / "o2"), kind="folder",
+                   deliver_to=tmp_path / "T2", how="option:Write:--out",
+                   setting_folder=tmp_path / "o2"),
+        OutputRule(source=str(tmp_path / "a.csv"), kind="file",
+                   deliver_to=tmp_path / "T3"),
+    )
+    job = job_with(tmp_path, *rules,
+                   steps=[Step("Load", "load.py"),
+                          Step("Write", 'write.py --out "x" -v')])
+    plan = plan_settings(job, RUN)
+    assert plan.env == {"OUT_DIR": str(tmp_path / "T" / "2027_01")}
+    assert plan.cmds == {1: f'write.py --out "{tmp_path / "T2"}" -v'}
+    assert plan.targets == {0: tmp_path / "T" / "2027_01", 1: tmp_path / "T2"}
+    assert plan.missing == [str(tmp_path / "T2")]
+    assert (tmp_path / "T" / "2027_01").is_dir()
+    assert not (tmp_path / "T2").exists() and not (tmp_path / "T3").exists()
+
+
+def test_setting_rule_written_under_target_is_delivered(tmp_path):
+    target = tmp_path / "T"
+    target.mkdir()
+    rule = OutputRule(source=str(tmp_path / "old"), kind="folder",
+                      deliver_to=target, how="env:OUT_DIR",
+                      setting_folder=tmp_path / "old", required=True)
+    job = job_with(tmp_path, rule)
+    f = target / "R" / "x.csv"
+    put(f)
+    d = deliver(job, wrote(f), RUN, plan_settings(job, RUN), no_beat)
+    assert d.items == [{"rule": 0, "status": "delivered",
+                        "target": str(target), "files": 1, "reason": ""}]
+    assert d.missing_required == []
+
+
+def test_setting_rule_compares_paths_case_insensitively(tmp_path):
+    target = tmp_path / "T"
+    target.mkdir()
+    rule = OutputRule(source=str(tmp_path / "OLD"), kind="folder",
+                      deliver_to=target, how="env:OUT_DIR",
+                      setting_folder=tmp_path / "OLD")
+    job = job_with(tmp_path, rule)
+    f = tmp_path / "old" / "R" / "x.csv"
+    put(f, "x")
+    d = deliver(job, wrote(f), RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "copied_instead"
+    assert d.items[0]["reason"] == "setting had no effect - copied instead"
+    assert (target / "R" / "x.csv").read_text() == "x"
+
+
+def test_required_rule_with_nothing_is_reported(tmp_path):
+    (tmp_path / "T").mkdir()
+    rule = OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                      deliver_to=tmp_path / "T", required=True)
+    job = job_with(tmp_path, rule)
+    d = deliver(job, Written([]), RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "not_produced"
+    assert d.missing_required == [str(tmp_path / "out" / "a.csv")]
+
+
+def test_copied_instead_never_creates_a_missing_deliver_to(tmp_path):
+    target = tmp_path / "gone"
+    rule = OutputRule(source=str(tmp_path / "old"), kind="folder",
+                      deliver_to=target, how="env:OUT_DIR",
+                      setting_folder=tmp_path / "old")
+    job = job_with(tmp_path, rule)
+    f = tmp_path / "old" / "R" / "x.csv"
+    put(f)
+    d = deliver(job, wrote(f), RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "failed"
+    assert d.items[0]["reason"] == f"delivery folder missing: {target}"
+    assert not target.exists()
+
+
+def test_unreadable_deliver_to_counts_as_missing(tmp_path, monkeypatch):
+    rule = OutputRule(source=str(tmp_path / "old"), kind="folder",
+                      deliver_to=tmp_path / "T", how="env:OUT_DIR",
+                      setting_folder=tmp_path / "old")
+    real = Path.is_dir
+
+    def denied(self):
+        if self == tmp_path / "T":
+            raise PermissionError(13, "denied", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "is_dir", denied)
+    plan = plan_settings(job_with(tmp_path, rule), RUN)
+    assert plan.missing == [str(tmp_path / "T")]

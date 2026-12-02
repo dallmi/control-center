@@ -73,6 +73,15 @@ def test_step_env():
     assert env["PYTHONIOENCODING"] == "utf-8"
 
 
+def test_step_env_overrides_win_over_vars():
+    job = Job(id="j", name="J", cwd=Path("."), period="day",
+              schedule=Schedule(kind="manual"), steps=(), pre=(), post=(),
+              vars={"OUT": "vars", "B": "2"}, group=None, follow_up="",
+              remind_from_day=None)
+    env = step_env(job, {"OUT": "base"}, overrides={"OUT": "target"})
+    assert env["OUT"] == "target" and env["B"] == "2"
+
+
 def _settings_with(tmp_path, *rel):
     root = tmp_path / "Anaconda"
     for r in rel:

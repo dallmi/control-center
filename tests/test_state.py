@@ -293,6 +293,20 @@ def test_record_periods_roundtrip_and_legacy_none(tmp_path):
     assert RunRecord.from_dict(rec.to_dict()).periods == []
 
 
+def test_record_deliveries_roundtrip_and_legacy_empty(tmp_path):
+    store, _ = make_store(tmp_path)
+    rec = store.new_run("job", "manual", ["a"], 1, T0)
+    assert rec.deliveries == []
+    item = {"rule": 0, "status": "failed", "target": "T", "files": 0,
+            "reason": "delivery folder missing: T"}
+    rec.deliveries = [item]
+    store.save(rec)
+    assert store.get("job", rec.run_id, T0).deliveries == [item]
+    old = rec.to_dict()
+    del old["deliveries"]  # a record written before the field existed
+    assert RunRecord.from_dict(old).deliveries == []
+
+
 def test_hash_cache_persists_after_flush(tmp_path):
     store, _ = make_store(tmp_path)
     cache = store.hash_cache()

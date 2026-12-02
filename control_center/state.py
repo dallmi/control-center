@@ -163,6 +163,9 @@ class RunRecord:
     # processed (new_file checks with name_period). None: not recorded (a
     # record from before this field, or a job without name_period).
     periods: list[str] | None = None
+    # One item per output rule of the job: {"rule", "status", "target",
+    # "files", "reason"} (delivery.Delivery). Empty when nothing delivered.
+    deliveries: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -188,6 +191,7 @@ class RunRecord:
             checks=list(d.get("checks", [])),
             periods=(list(d["periods"]) if isinstance(d.get("periods"), list)
                      else None),
+            deliveries=list(d.get("deliveries", [])),
         )
 
 

@@ -1,8 +1,13 @@
-"""Watched folders, and a record of what a run wrote into them.
+"""Watched folders, a record of what a run wrote into them, and delivery.
 
 A run's outputs are found by looking, after the run, at which files in the
 watched folders changed since it started. The walk is bounded (depth, time,
 number of entries) and never lists the app's own state folder.
+
+Delivery puts those files where the team reads them: by a setting the
+script honours (planned before the steps run) or by copy (after the run).
+Nothing in a target is ever deleted; a copy goes to a temporary name in the
+target folder and replaces only the file of the same name.
 """
 from __future__ import annotations
 
@@ -10,12 +15,13 @@ import os
 import re
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from control_center.config import Job
+from control_center.config import HOW_RE, Job, OutputRule
+from control_center.outputs import match, target_folder, with_option
 from control_center.script_scan import ScanResult
 
 _ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
@@ -147,3 +153,193 @@ def record_written(folders: list[Path], since: datetime, skip: Path, *,
     if stop is None and unreachable:
         stop = "unreachable: " + ", ".join(unreachable)
     return Written(out, stop)
+
+
+# -- delivery ---------------------------------------------------------
+
+CHUNK = 1024 * 1024
+COPIED_INSTEAD = "setting had no effect - copied instead"
+
+
+@dataclass
+class SettingPlan:
+    """What the setting rules change for one run, fixed before its steps."""
+    env: dict[str, str] = field(default_factory=dict)
+    cmds: dict[int, str] = field(default_factory=dict)  # step index -> cmd
+    targets: dict[int, Path] = field(default_factory=dict)  # rule index
+    missing: list[str] = field(default_factory=list)  # deliver_to not there
+
+
+def _is_dir(path: Path) -> bool:
+    """A folder that cannot be looked at (share denied) counts as missing."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def plan_settings(job: Job, run_start: datetime) -> SettingPlan:
+    """Point each setting rule's setting at its target for this run, and
+    create the dated subfolder; `deliver_to` itself is never created."""
+    plan = SettingPlan()
+    for r, rule in enumerate(job.outputs):
+        if rule.how == "copy":
+            continue
+        target = target_folder(rule, run_start, None)
+        plan.targets[r] = target
+        if rule.how.startswith("env:"):
+            plan.env[rule.how[len("env:"):]] = str(target)
+        else:
+            m = HOW_RE.fullmatch(rule.how)
+            step_name, flag = m.group(1), m.group(2)
+            for i, step in enumerate(job.steps):
+                if step.name == step_name:
+                    plan.cmds[i] = with_option(plan.cmds.get(i, step.cmd),
+                                               flag, str(target))
+        if not _is_dir(rule.deliver_to):
+            if str(rule.deliver_to) not in plan.missing:
+                plan.missing.append(str(rule.deliver_to))
+            continue
+        if target != rule.deliver_to:
+            try:
+                target.mkdir(exist_ok=True)
+            except OSError as exc:
+                plan.missing.append(f"{target} (could not create: {exc})")
+    return plan
+
+
+def copy_into(src: Path, folder: Path, relative: Path,
+              beat: Callable[[], None]) -> None:
+    """Copy `src` to `folder / relative` through a temporary file next to
+    the target, so a reader never sees half a file; `beat` is called after
+    each chunk. On any error the temporary file is removed and the error
+    raised; the old target file is then unchanged."""
+    dest = folder / relative
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.cc-tmp"
+    created = False
+    try:
+        with open(src, "rb") as fin:
+            with open(tmp, "wb") as fout:
+                created = True
+                while True:
+                    chunk = fin.read(CHUNK)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                    beat()
+        os.replace(tmp, dest)
+    except BaseException:
+        if created:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+@dataclass
+class Delivery:
+    items: list[dict]  # {"rule", "status", "target", "files", "reason"}
+    missing_required: list[str]  # sources of required rules with nothing
+
+
+def _parts(path) -> list[str]:
+    return [p for p in str(path).replace("\\", "/").split("/") if p]
+
+
+def _below(path, folder: Path) -> list[str] | None:
+    """The parts of `path` below `folder` (case-insensitive, / equals \\),
+    or None when it is not below it."""
+    p, f = _parts(path), _parts(folder)
+    if len(p) <= len(f):
+        return None
+    if [x.casefold() for x in p[:len(f)]] != [x.casefold() for x in f]:
+        return None
+    return p[len(f):]
+
+
+def _item(r: int, status: str, target: Path, files: int = 0,
+          reason: str = "") -> dict:
+    return {"rule": r, "status": status, "target": str(target),
+            "files": files, "reason": reason}
+
+
+def _folder_missing(r: int, rule: OutputRule) -> dict:
+    return _item(r, "failed", rule.deliver_to,
+                 reason=f"delivery folder missing: {rule.deliver_to}")
+
+
+def _copy_all(r: int, files: list[tuple[Path, Path, Path]],
+              beat: Callable[[], None], status: str, reason: str = "") -> dict:
+    """Copy (source, folder, relative) triples. One failed copy fails the
+    item, which names the first failure; the other files are still copied
+    and the ones copied stay."""
+    copied = 0
+    failure = ""
+    for src, folder, rel in files:
+        try:
+            copy_into(src, folder, rel, beat)
+            copied += 1
+        except Exception as exc:
+            failure = failure or f"could not write {folder / rel}: {exc}"
+    if failure:
+        return _item(r, "failed", files[0][1], copied, failure)
+    return _item(r, status, files[0][1], copied, reason)
+
+
+def _deliver_copy(r: int, rule: OutputRule, written: Written,
+                  run_start: datetime, beat: Callable[[], None]) -> dict:
+    files = []
+    for e in written.entries:
+        m = match(rule, e["path"])
+        if m is not None:
+            files.append((Path(e["path"]),
+                          target_folder(rule, run_start, m.when),
+                          Path(*m.relative.split("/"))))
+    if not files:
+        return _item(r, "not_produced", rule.deliver_to)
+    if not _is_dir(rule.deliver_to):
+        return _folder_missing(r, rule)
+    return _copy_all(r, files, beat, "delivered")
+
+
+def _deliver_setting(r: int, rule: OutputRule, written: Written,
+                     target: Path, beat: Callable[[], None]) -> dict:
+    there = [e for e in written.entries if _below(e["path"], target)]
+    if there:
+        return _item(r, "delivered", target, len(there))
+    files = []
+    if rule.setting_folder is not None:
+        for e in written.entries:
+            rest = _below(e["path"], rule.setting_folder)
+            if rest:
+                files.append((Path(e["path"]), target, Path(*rest)))
+    if not files:
+        return _item(r, "not_produced", target)
+    if not _is_dir(rule.deliver_to):
+        return _folder_missing(r, rule)
+    return _copy_all(r, files, beat, "copied_instead", COPIED_INSTEAD)
+
+
+def deliver(job: Job, written: Written, run_start: datetime,
+            plan: SettingPlan, beat: Callable[[], None]) -> Delivery:
+    """Deliver the files this run wrote, one item per output rule. A problem
+    becomes a `failed` item, never an exception."""
+    items: list[dict] = []
+    missing: list[str] = []
+    for r, rule in enumerate(job.outputs):
+        try:
+            if rule.how == "copy":
+                item = _deliver_copy(r, rule, written, run_start, beat)
+            else:
+                target = plan.targets.get(r) or target_folder(
+                    rule, run_start, None)
+                item = _deliver_setting(r, rule, written, target, beat)
+        except Exception as exc:
+            item = _item(r, "failed", rule.deliver_to,
+                         reason=f"{type(exc).__name__}: {exc}")
+        items.append(item)
+        if item["status"] == "not_produced" and rule.required:
+            missing.append(rule.source)
+    return Delivery(items, missing)

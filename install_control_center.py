@@ -752,8 +752,10 @@ def path_activation(settings: Settings) -> list[str]:
 
 
 def step_env(job: Job, base: Mapping[str, str],
-             settings: Settings | None = None) -> dict[str, str]:
-    """Environment for a step process.
+             settings: Settings | None = None,
+             overrides: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for a step process; `overrides` (an output rule's
+    setting for this run) win over the job's vars.
 
     When the conda installation has no activation script but the
     environment's python exists (environments stored apart from the conda
@@ -768,6 +770,7 @@ def step_env(job: Job, base: Mapping[str, str],
         env["CONDA_PREFIX"] = str(settings.conda_python.parent)
         env["CONDA_DEFAULT_ENV"] = settings.conda_env
     env.update(job.vars)
+    env.update(overrides or {})
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     return env
@@ -2126,11 +2129,16 @@ def convert_if_needed(app_dir: Path, store: StateStore, now: datetime,
             f"jobs.toml was not converted, nothing changed: {_why(e)}")
 '''
 
-FILES['control_center/delivery.py'] = r'''"""Watched folders, and a record of what a run wrote into them.
+FILES['control_center/delivery.py'] = r'''"""Watched folders, a record of what a run wrote into them, and delivery.
 
 A run's outputs are found by looking, after the run, at which files in the
 watched folders changed since it started. The walk is bounded (depth, time,
 number of entries) and never lists the app's own state folder.
+
+Delivery puts those files where the team reads them: by a setting the
+script honours (planned before the steps run) or by copy (after the run).
+Nothing in a target is ever deleted; a copy goes to a temporary name in the
+target folder and replaces only the file of the same name.
 """
 from __future__ import annotations
 
@@ -2138,12 +2146,13 @@ import os
 import re
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from control_center.config import Job
+from control_center.config import HOW_RE, Job, OutputRule
+from control_center.outputs import match, target_folder, with_option
 from control_center.script_scan import ScanResult
 
 _ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
@@ -2275,6 +2284,196 @@ def record_written(folders: list[Path], since: datetime, skip: Path, *,
     if stop is None and unreachable:
         stop = "unreachable: " + ", ".join(unreachable)
     return Written(out, stop)
+
+
+# -- delivery ---------------------------------------------------------
+
+CHUNK = 1024 * 1024
+COPIED_INSTEAD = "setting had no effect - copied instead"
+
+
+@dataclass
+class SettingPlan:
+    """What the setting rules change for one run, fixed before its steps."""
+    env: dict[str, str] = field(default_factory=dict)
+    cmds: dict[int, str] = field(default_factory=dict)  # step index -> cmd
+    targets: dict[int, Path] = field(default_factory=dict)  # rule index
+    missing: list[str] = field(default_factory=list)  # deliver_to not there
+
+
+def _is_dir(path: Path) -> bool:
+    """A folder that cannot be looked at (share denied) counts as missing."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def plan_settings(job: Job, run_start: datetime) -> SettingPlan:
+    """Point each setting rule's setting at its target for this run, and
+    create the dated subfolder; `deliver_to` itself is never created."""
+    plan = SettingPlan()
+    for r, rule in enumerate(job.outputs):
+        if rule.how == "copy":
+            continue
+        target = target_folder(rule, run_start, None)
+        plan.targets[r] = target
+        if rule.how.startswith("env:"):
+            plan.env[rule.how[len("env:"):]] = str(target)
+        else:
+            m = HOW_RE.fullmatch(rule.how)
+            step_name, flag = m.group(1), m.group(2)
+            for i, step in enumerate(job.steps):
+                if step.name == step_name:
+                    plan.cmds[i] = with_option(plan.cmds.get(i, step.cmd),
+                                               flag, str(target))
+        if not _is_dir(rule.deliver_to):
+            if str(rule.deliver_to) not in plan.missing:
+                plan.missing.append(str(rule.deliver_to))
+            continue
+        if target != rule.deliver_to:
+            try:
+                target.mkdir(exist_ok=True)
+            except OSError as exc:
+                plan.missing.append(f"{target} (could not create: {exc})")
+    return plan
+
+
+def copy_into(src: Path, folder: Path, relative: Path,
+              beat: Callable[[], None]) -> None:
+    """Copy `src` to `folder / relative` through a temporary file next to
+    the target, so a reader never sees half a file; `beat` is called after
+    each chunk. On any error the temporary file is removed and the error
+    raised; the old target file is then unchanged."""
+    dest = folder / relative
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.cc-tmp"
+    created = False
+    try:
+        with open(src, "rb") as fin:
+            with open(tmp, "wb") as fout:
+                created = True
+                while True:
+                    chunk = fin.read(CHUNK)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                    beat()
+        os.replace(tmp, dest)
+    except BaseException:
+        if created:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+@dataclass
+class Delivery:
+    items: list[dict]  # {"rule", "status", "target", "files", "reason"}
+    missing_required: list[str]  # sources of required rules with nothing
+
+
+def _parts(path) -> list[str]:
+    return [p for p in str(path).replace("\\", "/").split("/") if p]
+
+
+def _below(path, folder: Path) -> list[str] | None:
+    """The parts of `path` below `folder` (case-insensitive, / equals \\),
+    or None when it is not below it."""
+    p, f = _parts(path), _parts(folder)
+    if len(p) <= len(f):
+        return None
+    if [x.casefold() for x in p[:len(f)]] != [x.casefold() for x in f]:
+        return None
+    return p[len(f):]
+
+
+def _item(r: int, status: str, target: Path, files: int = 0,
+          reason: str = "") -> dict:
+    return {"rule": r, "status": status, "target": str(target),
+            "files": files, "reason": reason}
+
+
+def _folder_missing(r: int, rule: OutputRule) -> dict:
+    return _item(r, "failed", rule.deliver_to,
+                 reason=f"delivery folder missing: {rule.deliver_to}")
+
+
+def _copy_all(r: int, files: list[tuple[Path, Path, Path]],
+              beat: Callable[[], None], status: str, reason: str = "") -> dict:
+    """Copy (source, folder, relative) triples. One failed copy fails the
+    item, which names the first failure; the other files are still copied
+    and the ones copied stay."""
+    copied = 0
+    failure = ""
+    for src, folder, rel in files:
+        try:
+            copy_into(src, folder, rel, beat)
+            copied += 1
+        except Exception as exc:
+            failure = failure or f"could not write {folder / rel}: {exc}"
+    if failure:
+        return _item(r, "failed", files[0][1], copied, failure)
+    return _item(r, status, files[0][1], copied, reason)
+
+
+def _deliver_copy(r: int, rule: OutputRule, written: Written,
+                  run_start: datetime, beat: Callable[[], None]) -> dict:
+    files = []
+    for e in written.entries:
+        m = match(rule, e["path"])
+        if m is not None:
+            files.append((Path(e["path"]),
+                          target_folder(rule, run_start, m.when),
+                          Path(*m.relative.split("/"))))
+    if not files:
+        return _item(r, "not_produced", rule.deliver_to)
+    if not _is_dir(rule.deliver_to):
+        return _folder_missing(r, rule)
+    return _copy_all(r, files, beat, "delivered")
+
+
+def _deliver_setting(r: int, rule: OutputRule, written: Written,
+                     target: Path, beat: Callable[[], None]) -> dict:
+    there = [e for e in written.entries if _below(e["path"], target)]
+    if there:
+        return _item(r, "delivered", target, len(there))
+    files = []
+    if rule.setting_folder is not None:
+        for e in written.entries:
+            rest = _below(e["path"], rule.setting_folder)
+            if rest:
+                files.append((Path(e["path"]), target, Path(*rest)))
+    if not files:
+        return _item(r, "not_produced", target)
+    if not _is_dir(rule.deliver_to):
+        return _folder_missing(r, rule)
+    return _copy_all(r, files, beat, "copied_instead", COPIED_INSTEAD)
+
+
+def deliver(job: Job, written: Written, run_start: datetime,
+            plan: SettingPlan, beat: Callable[[], None]) -> Delivery:
+    """Deliver the files this run wrote, one item per output rule. A problem
+    becomes a `failed` item, never an exception."""
+    items: list[dict] = []
+    missing: list[str] = []
+    for r, rule in enumerate(job.outputs):
+        try:
+            if rule.how == "copy":
+                item = _deliver_copy(r, rule, written, run_start, beat)
+            else:
+                target = plan.targets.get(r) or target_folder(
+                    rule, run_start, None)
+                item = _deliver_setting(r, rule, written, target, beat)
+        except Exception as exc:
+            item = _item(r, "failed", rule.deliver_to,
+                         reason=f"{type(exc).__name__}: {exc}")
+        items.append(item)
+        if item["status"] == "not_produced" and rule.required:
+            missing.append(rule.source)
+    return Delivery(items, missing)
 '''
 
 FILES['control_center/outputs.py'] = r'''"""Pure logic for output rules: date parts, matching, targets, option splicing."""
@@ -3277,6 +3476,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+from dataclasses import replace
 from datetime import datetime
 from typing import BinaryIO, Callable
 
@@ -3286,8 +3486,13 @@ from control_center.checks import (
 )
 from control_center.commands import build_command, step_env
 from control_center.config import Config, Job, Settings, Step
+from control_center.delivery import (
+    Delivery, SettingPlan, Written, deliver, plan_settings, record_written,
+    watched_folders,
+)
 from control_center.periods import is_attempt_day
 from control_center.platform import Platform
+from control_center.script_scan import ScanResult, scan_job
 from control_center.state import HEARTBEAT_EVERY, Lock, RunRecord, StateStore
 from control_center.status import input_driven, month_from_names, period_done
 
@@ -3351,6 +3556,7 @@ class _Run:
         self.poll_seconds = poll_seconds
         self.monotonic = monotonic
         self.proc: subprocess.Popen | None = None
+        self.plan = SettingPlan()
         self.last_beat = monotonic()
         self._cache = store.hash_cache()
         self._hash = cached_hasher(self._cache)
@@ -3358,9 +3564,14 @@ class _Run:
     def hasher(self, p) -> str:
         """Content hash of an input. Reading many large files on a share
         can take minutes, so the heartbeat goes on between files."""
+        self.beat_if_due()
+        return self._hash(p)
+
+    def beat_if_due(self) -> None:
+        """Beat when the last heartbeat is HEARTBEAT_EVERY old; cheap enough
+        to call between the chunks of a long copy."""
         if self.monotonic() - self.last_beat >= HEARTBEAT_EVERY.total_seconds():
             self.beat()
-        return self._hash(p)
 
     # -- bookkeeping --------------------------------------------------
 
@@ -3429,22 +3640,29 @@ class _Run:
         if blocked:
             self.finish("skipped", _details(blocked))
             return
+        self.plan = plan_settings(job, rec.started)
+        if self.plan.missing:
+            self.finish("skipped", "delivery folder missing: "
+                        + ", ".join(self.plan.missing))
+            return
         self.beat()
 
         log_path = self.store.log_path(job.id, rec.run_id)
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        failure: tuple[str, str] | None = None
         with open(log_path, "ab") as log:
             for i, step in enumerate(job.steps):
-                if self.cancel_requested():
-                    self.finish("cancelled", "cancelled by user")
-                    return
-                if i and job.pause_seconds and self.pause(i, step, log):
-                    self.finish("cancelled", "cancelled by user")
-                    return
+                if self.cancel_requested() or (
+                        i and job.pause_seconds and self.pause(i, step, log)):
+                    failure = ("cancelled", "cancelled by user")
+                    break
                 failure = self.run_step(i, step, log)
                 if failure is not None:
-                    self.finish(*failure)
-                    return
+                    break
+        written = self.record()
+        if failure is not None:
+            self.finish(*failure)
+            return
 
         # Truncated to whole seconds: file systems may store coarse mtimes.
         started = rec.started.replace(microsecond=0)
@@ -3454,6 +3672,12 @@ class _Run:
         if not_written:
             self.finish("failed", "exited 0 but did not write: "
                         + "; ".join(r.target for r in not_written))
+            return
+
+        delivery = self.deliver_outputs(written)
+        if delivery.missing_required:
+            self.finish("failed", "exited 0 but did not write: "
+                        + "; ".join(delivery.missing_required))
             return
 
         ids = {i for r in pre if r.check == "new_file" for i in r.fingerprints}
@@ -3479,6 +3703,41 @@ class _Run:
                                       cloud)
             self.store.write_seen(job.id, ids)
         self.finish("succeeded")
+
+    def record(self) -> Written:
+        """Record the files the run wrote in its watched folders and keep
+        the list with the run. Any error is reported and never changes the
+        run's outcome; the list is then empty."""
+        job = self.job
+        try:
+            scan = scan_job(job)
+        except Exception as exc:
+            print(f"{job.id}: could not scan the job's scripts: {exc}")
+            scan = ScanResult(settings=(), paths=())
+        try:
+            folders = [f for f, _ in watched_folders(job, scan)]
+            written = record_written(folders, self.rec.started,
+                                     self.store.root)
+        except Exception as exc:
+            print(f"{job.id}: could not record the written files: {exc}")
+            return Written([])
+        try:
+            self.store.write_written(job.id, self.rec.run_id, written)
+        except Exception as exc:
+            print(f"{job.id}: could not keep the written files: {exc}")
+        return written
+
+    def deliver_outputs(self, written: Written) -> Delivery:
+        """Deliver the outputs; a problem is a `failed` item on the record,
+        never a change of the run's outcome."""
+        try:
+            delivery = deliver(self.job, written, self.rec.started,
+                               self.plan, self.beat_if_due)
+        except Exception as exc:  # deliver() turns problems into items
+            print(f"{self.job.id}: delivery failed: {exc}")
+            delivery = Delivery([], [])
+        self.rec.deliveries = delivery.items
+        return delivery
 
     def pause(self, i: int, step: Step, log: BinaryIO) -> bool:
         """Wait job.pause_seconds before step i: a network drive may need a
@@ -3514,10 +3773,13 @@ class _Run:
         res.started = _iso(self.now())
         self.beat()
 
+        if i in self.plan.cmds:  # an output rule's option for this run
+            step = replace(step, cmd=self.plan.cmds[i])
         cmd = self.build(step, self.cfg.settings)
         self.proc = subprocess.Popen(
             cmd, cwd=step.cwd or self.job.cwd,
-            env=step_env(self.job, os.environ, self.cfg.settings),
+            env=step_env(self.job, os.environ, self.cfg.settings,
+                         overrides=self.plan.env),
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             **_popen_options())
         cancelled = False
@@ -3645,6 +3907,14 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
             body = f"{len(job.steps)} steps in {minutes} min"
         try:
             platform.notify(f"{job.name}: {rec.outcome}", body)
+        except Exception as exc:
+            print(f"{job.id}: notification failed: {exc}")
+    undelivered = [d["reason"] for d in rec.deliveries
+                   if d.get("status") == "failed"]
+    if undelivered:
+        try:
+            platform.notify(f"{job.name}: output not delivered",
+                            "; ".join(undelivered))
         except Exception as exc:
             print(f"{job.id}: notification failed: {exc}")
     return rec
@@ -5112,6 +5382,9 @@ class RunRecord:
     # processed (new_file checks with name_period). None: not recorded (a
     # record from before this field, or a job without name_period).
     periods: list[str] | None = None
+    # One item per output rule of the job: {"rule", "status", "target",
+    # "files", "reason"} (delivery.Delivery). Empty when nothing delivered.
+    deliveries: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -5137,6 +5410,7 @@ class RunRecord:
             checks=list(d.get("checks", [])),
             periods=(list(d["periods"]) if isinstance(d.get("periods"), list)
                      else None),
+            deliveries=list(d.get("deliveries", [])),
         )
 
 
