@@ -5826,12 +5826,13 @@ python install_control_center.py</pre>
       <div class="cap">The settings of the example: projects under <code>D:\Projects</code>, the environment
       <code>Analytics</code>, the reminder at 08:30.</div>
 
-      <h3>Replace the example jobs</h3>
-      <p>Your new <code>jobs.toml</code> starts with a few example jobs. Their folders do not exist on
-      your machine, and <code>serve</code> has already registered their schedules.</p>
+      <h3>Look at the example jobs, then make them yours</h3>
+      <p>Your new <code>jobs.toml</code> starts with a few example jobs. They are all
+      <b>manual</b>: they never run on their own, and <code>serve</code> registers no task for them.
+      Their folders do not exist on your machine, so do not click <b>Run</b> on them.</p>
       <ol>
-        <li>Open each example job and click <b>Delete job</b>, or click <b>Edit job</b> and make it one
-        of yours.</li>
+        <li>Open an example job to see how a job is set up: its steps, its checks and its schedule.</li>
+        <li>Then click <b>Edit job</b> and make it one of yours, or click <b>Delete job</b>.</li>
         <li>Add your own jobs (chapter 3).</li>
         <li>Start each new job once with <b>Run</b> and check that it succeeds.</li>
       </ol>
@@ -5922,7 +5923,7 @@ python install_control_center.py --test</pre>
 </div>
 </main>
 
-<footer>
+<footer class="no-print">
   Control Center - User guide &middot; <a href="/">Open the Control Center</a>
 </footer>
 
@@ -10058,7 +10059,7 @@ name     = 'CPLAN daily'
 group    = 'cplan'
 cwd      = '{projects}\cplan\postgres'
 period   = 'day'
-schedule = { days = 'business', times = ['07:30', '09:00', '11:00'] }
+schedule = 'manual'
 vars     = { CPLAN_PYTHON = '{conda_python}' }
 steps = [
   { name = 'Check files', cmd = 'check.ps1', expect_output = 'RESULT: all files current' },
@@ -10081,7 +10082,7 @@ id       = 'geduld'
 name     = 'GEDULD monthly'
 cwd      = '{projects}\SearchAnalytics'
 period   = 'month'
-schedule = { days = 'business', times = ['18:00'] }
+schedule = 'manual'
 remind_from_day = 5
 steps = [
   { name = 'Profile export', cmd = 'python scripts\profile_geduld_xlsx.py --rename --no-open' },
@@ -10106,7 +10107,7 @@ id       = 'brightcove'
 name     = 'Brightcove monthly'
 cwd      = '{projects}\brightcove_ori'
 period   = 'month'
-schedule = { business_day = 1, times = ['18:00'] }
+schedule = 'manual'
 steps = [
   { name = 'CMS metadata', cmd = 'python UnifiedPipeline\scripts\1_cms_metadata.py' },
   { name = 'Last viewed', cmd = 'python UnifiedPipeline\scripts\2_dt_last_viewed.py' },
@@ -10115,7 +10116,7 @@ steps = [
   { name = 'To parquet', cmd = 'python UnifiedPipeline\scripts\5_to_parquet.py' },
 ]
 pre = [
-  { check = 'exists', path = 'secrets.json' },
+  { check = 'exists', path = 'UnifiedPipeline\scripts' },
   { check = 'http_reachable', url = 'https://cms.api.brightcove.com/v1/accounts' },
 ]
 post = [
