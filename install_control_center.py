@@ -5309,7 +5309,8 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
         <li>Set the parent folder once, as <b>Projects folder</b> in <b>Settings</b>, for example
         <code>D:\Projects</code>. In a job you then write it as <code>{projects}</code>.</li>
         <li>Make the project folder the job's <b>Folder</b>, for example
-        <code>{projects}\web-analytics</code>. Every step runs in that folder.</li>
+        <code>{projects}\web-analytics</code>. Every step runs in that folder. Start such a job with
+        <b>Add job</b> and <b>Pick folder</b>, not with <b>Add Python job</b> (chapter 3 says why).</li>
         <li>Call the scripts with paths relative to the project folder, for example
         <code>python scripts\1_extract.py</code>.</li>
         <li>Point the checks at the project's folders. A check before a run usually looks in
@@ -5351,24 +5352,30 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
       <h2>Add a job</h2>
       <p>There are two ways to start:</p>
       <ul>
-        <li><b>Add Python job</b> is the quick way for a job that runs one Python script or several in
-        a row. A file dialog opens on your machine, starting in your projects folder. Choose one
-        script, or several with Ctrl or Shift. The editor then opens with the job filled in: a name,
-        the script's folder and one step per script.</li>
-        <li><b>Add job</b> opens an empty editor. Use it for PowerShell scripts, other commands or a
-        mix.</li>
+        <li><b>Add job</b> opens an empty editor. Use it for a project in the layout of chapter 2,
+        and for PowerShell scripts, other commands or a mix.</li>
+        <li><b>Add Python job</b> is a shortcut for a script that does not live in such a layout. A
+        file dialog opens on your machine, starting in your projects folder. Choose one script, or
+        several with Ctrl or Shift. The editor then opens with the job filled in: a name, one step per
+        script, and the script's own folder as the job's <b>Folder</b>.</li>
       </ul>
+      <p>That last point matters. If you pick <code>D:\Projects\web-analytics\scripts\1_extract.py</code>
+      with <b>Add Python job</b>, the job's folder becomes <code>{projects}\web-analytics\scripts</code>
+      and the step reads <code>python "1_extract.py"</code>. A check on <code>input\*.csv</code> would
+      then look in <code>scripts\input</code> and never be met.</p>
 
       <h3>Fill in the editor</h3>
       <ol>
         <li>Click <b>Add job</b>.</li>
         <li>Type a <b>Name</b>. The page proposes an <b>id</b> from it. The id names the job's task in
         Task Scheduler (<code>CC-&lt;id&gt;</code>) and stays fixed once the job is saved.</li>
-        <li>Fill in the <b>Folder</b>: type it, or click <b>Pick folder</b> to choose it in a folder
-        dialog on your machine.</li>
+        <li>Set the <b>Folder</b> to the project folder first: click <b>Pick folder</b> and choose,
+        for example, <code>D:\Projects\web-analytics</code>. The page writes it as
+        <code>{projects}\web-analytics</code>. You can also type it.</li>
         <li>Next to <b>Schedule</b>, click <b>Change</b> to set when the job runs, and choose the
         <b>Period</b>. Chapter 5 explains both.</li>
-        <li>Add the steps (see below).</li>
+        <li>Add the steps (see below). Because the folder is set, scripts you pick in
+        <code>scripts</code> are written relative to it.</li>
         <li>Click <b>Save job</b>.</li>
       </ol>
       <div class="shot"><img src="/guide/img/shot-12-add-job.png" alt="The empty Add job editor with Name, id, Folder, Schedule, Period, Steps and the folded sections"></div>
@@ -5380,7 +5387,10 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
       <p>Under <b>Steps</b>, three buttons add a step:</p>
       <ul>
         <li><b>Python script</b> opens a file dialog. You can choose several scripts at once; each
-        becomes a step. The command reads like <code>python "scripts\1_extract.py"</code>.</li>
+        becomes a step. A script inside the job's folder is written relative to it: with the folder
+        <code>{projects}\web-analytics</code>, the command reads
+        <code>python "scripts\1_extract.py"</code>. Without a folder, the first script's folder
+        becomes the job's folder, as with <b>Add Python job</b>.</li>
         <li><b>PowerShell script</b> does the same for <code>.ps1</code> files. They run with
         PowerShell.</li>
         <li><b>Command</b> adds an empty step. Type any command, as you would in the command
@@ -5479,9 +5489,9 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
 
       <h3>Choose blocking or input</h3>
       <ul>
-        <li><b>blocking</b> (the usual choice): while the check is not met, the job cannot run. The
-        status says <b>Blocked</b>, <b>Run</b> is disabled, and a scheduled attempt ends as skipped
-        (a bronze square).</li>
+        <li><b>blocking</b> (the usual choice): while the check is not met, the job cannot run.
+        <b>Run</b> is disabled, and a scheduled attempt ends as skipped (a bronze square). While the
+        job is due, its status says <b>Blocked</b>.</li>
         <li><b>input</b>: the job waits for this input. The page says <b>Waiting for input</b>, and an
         attempt without the input ends as "no new data" (a hollow square). That is not an error: the
         input has simply not arrived yet.</li>
@@ -5550,7 +5560,7 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
       N never runs on a weekend or holiday: it moves to the next business day. A month without day N
       (31 in November) uses its last day. If the move would leave the month, the job runs on the last
       business day before. So every month has exactly one attempt day. Holidays do not apply to
-      <b>Selected weekdays</b>: they run on every ticked day.</p>
+      <b>Every day</b> and <b>Selected weekdays</b>: they run on every day, or every ticked day.</p>
 
       <h3 id="period">Choose the period</h3>
       <p>The <b>Period</b> is day or month. It says how often one successful run is enough.</p>
@@ -5645,8 +5655,11 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
         earlier or later one; <b>Back to today</b> returns.</li>
         <li>Weekends and holidays are shaded.</li>
         <li>Point at a square for the details; click it to open that run.</li>
-        <li>The buttons above the board filter the jobs: <b>Needs attention</b>, <b>Running</b>,
-        <b>Due</b>, <b>Done</b>, <b>Not due</b>. Type in <b>Find a job</b> to find one by name.</li>
+        <li>With two or more jobs, buttons above the board filter them: <b>Needs attention</b>,
+        <b>Running</b>, <b>Due</b>, <b>Done</b>, <b>Not due</b>. A button appears only while some job
+        is in that state.</li>
+        <li><b>Find a job</b> finds a job by name. With fewer than six jobs the box is hidden; press /
+        to show it.</li>
         <li><b>Recent activity</b> under the board lists the latest runs of all jobs.</li>
       </ul>
 
@@ -5655,7 +5668,7 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
         <li><b>History</b> shows the runs as bars and as a table with start, duration, trigger and
         outcome. <b>Show all</b> lists every run kept.</li>
         <li><b>Typical duration</b> shows the average, longest and last duration of the successful
-        runs, for the job and for each step. This history is kept for good, also after the run records
+        runs of the job, and the average and longest of each step. This history is kept for good, also after the run records
         themselves are cleared.</li>
         <li><b>Steps</b> shows what the next run does, as saved now. After you change the steps, the
         latest run still shows the old ones; this list already shows the new ones.</li>
@@ -5687,10 +5700,11 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
       <div class="shot"><img src="/guide/img/shot-11-failed.png" alt="Search trends daily: status Overdue, latest run failed at step 2 Transform with exit code 1, a Python traceback in the output"></div>
       <div class="cap">Search trends daily failed at 07:00 in step 2. The traceback names the cause: a column
       missing from the export.</div>
-      <p>Why does the status say <b>Overdue</b>, not Failed? The job has period day and runs on
-      business days at 07:00 and 09:00. The 07:00 run failed. At 10:30, the last scheduled time of
-      the day has passed and no run succeeded today. That makes the job overdue; the failed run is the
-      reason. Once a run succeeds, it is <b>Done today</b>.</p>
+      <p>Why does the status say <b>Overdue</b>, not Failed? The job has period day, and its run at
+      07:00 failed. At 10:30, the last scheduled time of the day has passed and no run succeeded
+      today. That makes the job overdue; the failed run is the reason. Once a run succeeds, it is
+      <b>Done today</b>. (The screenshot comes from an invented example, so not every scheduled time
+      in it has a run.)</p>
 
       <h3>Read the reason</h3>
       <table class="facts">
@@ -5804,8 +5818,9 @@ python install_control_center.py</pre>
         <li><b>Reminder time</b>: when the daily reminder appears, for example 08:30.</li>
         <li><b>Port</b>: leave 8790 unless another program uses it. A change takes effect after you
         restart <code>serve</code>.</li>
-        <li><b>Holidays</b>: one date per line, as YYYY-MM-DD. Schedules skip them, and the board
-        shades them.</li>
+        <li><b>Holidays</b>: one date per line, as YYYY-MM-DD. Business-day and monthly schedules
+        skip them (<b>Every day</b> and <b>Selected weekdays</b> do not), and the board shades
+        them.</li>
       </ol>
       <div class="shot"><img src="/guide/img/shot-09-settings.png" alt="The Settings dialog with Projects folder D:\Projects, Conda root, Conda environment Analytics, Reminder time 08:30, Port 8790 and one holiday"></div>
       <div class="cap">The settings of the example: projects under <code>D:\Projects</code>, the environment
@@ -5866,13 +5881,16 @@ python install_control_center.py --test</pre>
         <li>Stop <code>serve</code>.</li>
         <li>Paste the previous installer over <code>install_control_center.py</code> and run it, as in
         an update.</li>
+        <li>Only if the update converted an older, hand-written <code>jobs.toml</code>: copy
+        <code>state\backup\jobs-before-page-&lt;stamp&gt;.toml</code> over <code>jobs.toml</code>,
+        and <code>state\backup\jobs.ui-before-page-&lt;stamp&gt;.toml</code> to
+        <code>jobs.ui.toml</code>. Do this only now, after the previous version is installed; until
+        then the scheduled tasks and the sign-in reminder still start the new version, which would
+        convert the files again.</li>
         <li>Start <code>serve</code> again.</li>
       </ol>
-      <p>Your <code>jobs.toml</code> stays as it is. If an update converted an older, hand-written
-      <code>jobs.toml</code>, the originals are in <code>state\backup</code> as
-      <code>jobs-before-page-&lt;stamp&gt;.toml</code> and <code>jobs.ui-before-page-&lt;stamp&gt;.toml</code>.
-      Copy them back over <code>jobs.toml</code> and <code>jobs.ui.toml</code> only after the previous
-      version is installed. Jobs added since the conversion are not in them.</p>
+      <p>Without step 3, your <code>jobs.toml</code> stays as it is. Jobs added or changed in the page
+      since the conversion are not in those backups.</p>
 
       <h3>Use the commands</h3>
       <table class="facts">
