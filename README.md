@@ -231,6 +231,71 @@ step-by-step manual with screenshots that the server hands out like the page
 from the browser (Print, Save as PDF, A4): the cover is its own page and
 images are not split across pages.
 
+## Outputs
+
+A job can deliver the files it writes to a folder of your choice, for example
+a team share. All of it is set on the job's page, in the **Outputs** section;
+`jobs.toml` keeps it as the job's `outputs` list (and `watch` for folders added
+by hand).
+
+**Watching and recording.** After a run's steps and checks, the Control Center
+lists the files written during the run in the job's watched folders: the job
+and step folders, folders of post-checks, folders written out in the scripts,
+the folder of an output delivered by a setting and the run's target for it
+(never a copy's target, which only grows with each delivery), and any folder
+added with **Add folder to watch**. The job's own folders are scanned first.
+The **Outputs** section shows the list and where each folder comes from.
+Limits: 4 levels below a watched folder, 30 seconds for the whole scan, 1000
+entries; an unreachable folder is skipped and named, and `state/` is never
+listed.
+
+**Choosing an output.** Unfold **Written by the latest run** and tick a file or
+a folder. The dialog asks for the folder (**Deliver to**, an absolute folder
+with a drive letter or a `\\server\share` path, which must exist; the Control
+Center never creates it) and how:
+
+- **Copy**: the script keeps writing where it always has. After a successful
+  run the file is copied to a temporary name in the target folder and
+  renamed, so a half-written file never shows. Only a file of the same name is
+  replaced; nothing else in the target is touched or deleted.
+- A script setting (an environment variable or folder option the scan found,
+  listed as `setting: NAME`; settings that do not look like a folder only
+  after **Show all settings**): the Control Center sets it, so the script
+  writes straight to the target. With a setting the old place is no longer written;
+  a consumer that reads it there needs **Copy**. The dialog says so, and
+  chooses **Copy** itself when a later step of the job reads the old place.
+  One setting serves one output. With a setting the script itself writes into
+  the chosen folder, so the promise that nothing in the target is deleted or
+  touched covers copies only. The dialog proposes the folder the setting
+  points to today (a relative value is read in the step's folder) and lets you
+  choose any folder from the output's own folder up.
+
+**Newest only or Keep history.** **Newest only** replaces the file of the same
+name. **Keep history** puts each delivery into its own subfolder: a preset
+(`Year_Month` = `{YYYY}_{MM}`, `Date`, `Date and time`, `Year`) or your own
+pattern from `{YYYY}` `{MM}` `{DD}` `{hhmm}`. The date comes from the run
+(**Run date**, optionally shifted by days, months or years, for example -1
+month for a report about the month before) or from the file's path
+(**Date from source folder**; the path then holds `<date>`, which matches
+`2026-11`, `2026_11-30` and similar, but not numbers like `report_2027_13.csv`).
+
+**When delivery fails.** A target folder that is missing, a file held open in
+Excel or an unreachable drive makes that output `failed`; the run stays
+`succeeded`, the board adds "Succeeded - N output(s) not delivered" and the
+output's row shows the reason. Fix the cause and click **Deliver again**: it
+repeats the copy of that run's files without running the job. A delivery
+result is one of `delivered`, `not_produced`, `failed`, `copied_instead`
+(a setting that had no effect, so the file was copied).
+
+**Jobs writing into one folder.** Give jobs that write into the same folder
+the same `group`: the recorded list of a run is "files written since it
+started", so runs in parallel would claim each other's files. Jobs of one
+`group` never run at the same time.
+
+**Going back to `main`.** An older version rejects `outputs` and `watch` as
+unknown keys. Remove both from every job in `jobs.toml`, or restore a backup
+from `state/backup/`, before installing the previous version.
+
 ## Adding a job
 
 ### From the page

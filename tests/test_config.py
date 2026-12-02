@@ -6,7 +6,8 @@ import pytest
 
 from control_center.config import (
     Check, ConfigError, Schedule, format_schedule, load_config,
-    PAGE_HEADER, is_page_owned, parse_schedule,
+    PAGE_HEADER, is_absolute_text, is_page_owned, load_output_rule,
+    parse_schedule,
 )
 from tests.fakes import write_config
 
@@ -490,3 +491,138 @@ def test_no_old_write_path_is_kept():
     for name in ("save_schedule", "_valid_toml", "_SCHED_RE", "_ID_RE",
                  "_HEADER_RE"):
         assert not hasattr(config, name), name
+
+
+# ---------------------------------------------------------------- outputs
+
+RULE = "source = 'out\\<date>\\a.csv', deliver_to = 'D:\\Team'"
+
+
+def _outputs(tmp_path, *rules):
+    write_config(tmp_path, JOB + "outputs = [" + ", ".join(
+        "{ " + r + " }" for r in rules) + "]\n")
+    return load_config(tmp_path / "jobs.toml").jobs[0].outputs
+
+
+def test_output_rule_loads_with_defaults(tmp_path):
+    r = _outputs(tmp_path, RULE)[0]
+    assert (r.kind, r.versions, r.date, r.shift, r.shift_unit, r.how,
+            r.required, r.subfolder, r.setting_folder) == (
+        "file", "newest", "run", 0, "month", "copy", False, "", None)
+    assert r.source.endswith("out\\<date>\\a.csv")  # <date> kept as is
+    assert r.deliver_to == Path("D:\\Team")
+
+
+def test_subfolder_tokens_are_not_expanded(tmp_path):
+    r = _outputs(tmp_path, RULE + ", versions = 'history', "
+                 "subfolder = '{YYYY}_{MM}'")[0]
+    assert r.subfolder == "{YYYY}_{MM}" and r.versions == "history"
+
+
+def test_rule_paths_are_expanded(tmp_path):
+    r = _outputs(tmp_path, "source = '{projects}\\o.csv', "
+                 "deliver_to = '{projects}\\t', how = 'env:OUT_DIR', "
+                 "setting_folder = '{projects}\\s'")[0]
+    assert r.source.startswith(str(tmp_path))
+    assert str(r.deliver_to).startswith(str(tmp_path))
+    assert str(r.setting_folder).startswith(str(tmp_path))
+    assert r.how == "env:OUT_DIR"
+
+
+def test_option_how_names_an_existing_step(tmp_path):
+    r = _outputs(tmp_path, RULE + ", how = 'option:Go:--out-dir', "
+                 "setting_folder = 'D:\\x'")[0]
+    assert r.how == "option:Go:--out-dir"
+
+
+@pytest.mark.parametrize("bad", [
+    "versions = 'history'", "subfolder = '{YYYY}\\x'",
+    "subfolder = '{projects}'", "subfolder = '..'", "subfolder = 'a?b'",
+    "how = 'env:1X'", "how = 'option:Nope:--out', setting_folder = 'D:\\x'",
+    "how = 'option:go:--out', setting_folder = 'D:\\x'",
+    "how = 'env:OUT_DIR'", "setting_folder = 'D:\\x'",
+    "date = 'source', how = 'env:A', setting_folder = 'D:\\x'",
+    "shift = 5000", "shift = 'x'", "shift = true", "shift_unit = 'week'",
+    "kind = 'dir'", "date = 'later'", "versions = 'all'", "bogus = 1"])
+def test_bad_output_rules_are_refused(tmp_path, bad):
+    with pytest.raises(ConfigError, match=r"job 'alpha': outputs\[0\]"):
+        _outputs(tmp_path, RULE + ", " + bad)
+
+
+def test_date_from_source_needs_a_date_marker(tmp_path):
+    with pytest.raises(ConfigError, match=r"outputs\[0\]"):
+        _outputs(tmp_path, "source = 'out\\a.csv', deliver_to = 'D:\\T', "
+                 "date = 'source'")
+    assert _outputs(tmp_path, RULE + ", date = 'source'")[0].date == "source"
+
+
+def test_history_with_subfolder_loads(tmp_path):
+    assert _outputs(tmp_path, RULE + ", versions = 'history', "
+                    "subfolder = '{YYYY}-{MM}-{DD}_{hhmm}'")
+
+
+def test_two_rules_cannot_share_a_setting(tmp_path):
+    a = RULE + ", how = 'env:OUT_DIR', setting_folder = 'D:\\x'"
+    with pytest.raises(ConfigError, match=r"outputs\[1\]"):
+        _outputs(tmp_path, a, a.replace("a.csv", "b.csv"))
+    b = RULE.replace("a.csv", "b.csv") + ", how = 'env:OTHER', " \
+        "setting_folder = 'D:\\y'"
+    assert len(_outputs(tmp_path, a, b)) == 2
+    # copy rules may repeat
+    assert len(_outputs(tmp_path, RULE, RULE)) == 2
+
+
+def test_outputs_must_be_a_list_of_tables(tmp_path):
+    write_config(tmp_path, JOB + "outputs = 'x'\n")
+    with pytest.raises(ConfigError, match="outputs"):
+        load_config(tmp_path / "jobs.toml")
+
+
+def test_watch_folders_load_expanded(tmp_path):
+    write_config(tmp_path, JOB + "watch = ['{projects}\\x', 'D:\\Tools\\out']\n")
+    w = load_config(tmp_path / "jobs.toml").jobs[0].watch
+    assert w == (Path(str(tmp_path) + "\\x"), Path("D:\\Tools\\out"))
+
+
+def test_job_without_outputs_has_empty_defaults(tmp_path):
+    write_config(tmp_path, JOB)
+    j = load_config(tmp_path / "jobs.toml").jobs[0]
+    assert j.outputs == () and j.watch == ()
+
+
+@pytest.mark.parametrize("text, ok", [
+    ("D:\\Team", True), ("d:/team", True), ("\\\\server\\share\\x", True),
+    ("/srv/team", True), ("output", False), (".", False), ("", False),
+    ("D:team", False), ("\\Team", False), ("%OUT%\\x", False),
+    ("{projects}\\x", False)])
+def test_is_absolute_text_reads_windows_text_anywhere(text, ok):
+    assert is_absolute_text(text) is ok
+
+
+ABS_MSG = ("must be an absolute folder "
+           "(a drive letter or \\\\server\\share path)")
+
+
+@pytest.mark.parametrize("field, rule", [
+    ("deliver_to", "source = 'out\\a.csv', deliver_to = 'output'"),
+    ("deliver_to", "source = 'out\\a.csv', deliver_to = '%NOT_SET%\\x'"),
+    ("setting_folder", RULE + ", how = 'env:OUT_DIR', "
+     "setting_folder = 'output'")])
+def test_relative_rule_folders_are_refused(tmp_path, field, rule):
+    with pytest.raises(ConfigError) as e:
+        _outputs(tmp_path, rule)
+    assert str(e.value) == f"job 'alpha': outputs[0]: {field} {ABS_MSG}"
+
+
+@pytest.mark.parametrize("entry", ["out", "", "."])
+def test_relative_watch_folders_are_refused(tmp_path, entry):
+    write_config(tmp_path, JOB + f"watch = ['D:\\Tools', '{entry}']\n")
+    with pytest.raises(ConfigError) as e:
+        load_config(tmp_path / "jobs.toml")
+    assert str(e.value) == f"job 'alpha': watch[1] {ABS_MSG}"
+
+
+def test_preview_rule_refuses_a_relative_folder_too():
+    with pytest.raises(ConfigError, match="deliver_to must be an absolute"):
+        load_output_rule({"source": "D:\\a.csv", "deliver_to": "."},
+                         frozenset(), {"projects": "D:\\P"}, {})

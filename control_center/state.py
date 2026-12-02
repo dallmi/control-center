@@ -163,6 +163,10 @@ class RunRecord:
     # processed (new_file checks with name_period). None: not recorded (a
     # record from before this field, or a job without name_period).
     periods: list[str] | None = None
+    # One item per output rule of the job: {"rule", "status", "target",
+    # "files", "reason", "key"} (delivery.Delivery); "key" ties the item to
+    # its rule. Empty when nothing delivered.
+    deliveries: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -188,6 +192,7 @@ class RunRecord:
             checks=list(d.get("checks", [])),
             periods=(list(d["periods"]) if isinstance(d.get("periods"), list)
                      else None),
+            deliveries=list(d.get("deliveries", [])),
         )
 
 
@@ -349,7 +354,8 @@ class StateStore:
         return self._view(RunRecord.from_dict(data), now)
 
     def _delete_run(self, job_id: str, run_id: str) -> None:
-        for p in (self._record_path(job_id, run_id), self.log_path(job_id, run_id)):
+        for p in (self._record_path(job_id, run_id), self.log_path(job_id, run_id),
+                  self._written_path(job_id, run_id)):
             try:
                 p.unlink()
             except FileNotFoundError:
@@ -358,6 +364,31 @@ class StateStore:
     def prune(self, job_id: str) -> None:
         for rec in self._load_all(job_id)[KEEP_RUNS:]:
             self._delete_run(job_id, rec.run_id)
+
+    # -- written files ------------------------------------------------
+
+    def _written_path(self, job_id: str, run_id: str) -> Path:
+        return self.root / "written" / job_id / f"{run_id}.json"
+
+    def write_written(self, job_id: str, run_id: str, w) -> None:
+        """Keep what a run wrote (a `delivery.Written`) next to its record."""
+        _write_atomic(self._written_path(job_id, run_id),
+                      json.dumps({"entries": w.entries,
+                                  "incomplete": w.incomplete,
+                                  "unreachable": w.unreachable}, indent=2))
+
+    def read_written(self, job_id: str, run_id: str):
+        """The `Written` kept for a run, or None when missing or unreadable."""
+        from control_center.delivery import Written
+        data = _read_json(self._written_path(job_id, run_id))
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            return None
+        inc = data.get("incomplete")
+        unreachable = data.get("unreachable", [])
+        return Written(list(data["entries"]),
+                       inc if isinstance(inc, str) else None,
+                       [u for u in unreachable if isinstance(u, str)]
+                       if isinstance(unreachable, list) else [])
 
     # -- history ------------------------------------------------------
 

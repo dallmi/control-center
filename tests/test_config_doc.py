@@ -561,3 +561,38 @@ def test_add_job_never_makes_the_reserved_id():
     job = {k: v for k, v in doc["jobs"][0].items() if k != "id"}
     assert add_job(doc, dict(job, name="Remind"))["jobs"][-1]["id"] == \
         "remind_2"
+
+
+def test_outputs_and_watch_round_trip(tmp_path):
+    doc = _doc()
+    doc["jobs"][0]["outputs"] = [
+        {"source": "out\\<date>\\a.csv", "deliver_to": "D:\\Team"},
+        {"source": "out\\b", "kind": "folder", "deliver_to": "D:\\Team",
+         "how": "env:OUT_DIR", "setting_folder": "D:\\Tools\\out",
+         "versions": "history", "subfolder": "{YYYY}_{MM}", "shift": -1,
+         "required": True},
+    ]
+    doc["jobs"][0]["watch"] = ["D:\\Tools\\out"]
+    text = render(doc)
+    assert "outputs = [\n" in text
+    assert "kind = 'file'" not in text and "how = 'copy'" not in text
+    assert "versions = 'newest'" not in text and "date = 'run'" not in text
+    assert "required = false" not in text and "shift = 0" not in text
+    assert re.search(r"^watch\s+= \['D:\\Tools\\out'\]$", text, re.M)
+    path = _write(tmp_path, doc)
+    back, _ = read_doc(path)
+    first = back["jobs"][0]["outputs"][0]
+    assert first == {"source": "out\\<date>\\a.csv", "deliver_to": "D:\\Team"}
+    assert back["jobs"][0]["outputs"][1] == doc["jobs"][0]["outputs"][1]
+    assert back["jobs"][0]["watch"] == ["D:\\Tools\\out"]
+    assert render(back) == text
+    job = load_config(path, env=ENV).jobs[0]
+    assert len(job.outputs) == 2 and len(job.watch) == 1
+
+
+def test_empty_outputs_and_watch_are_left_out():
+    doc = _doc()
+    doc["jobs"][0]["outputs"] = []
+    doc["jobs"][0]["watch"] = []
+    text = render(doc)
+    assert "outputs" not in text and "watch" not in text

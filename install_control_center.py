@@ -37,6 +37,7 @@ from pathlib import Path
 from control_center.commands import build_command, inner_command
 from control_center.convert import ConversionResult, convert_if_needed
 from control_center.config import Config, ConfigError, load_config
+from control_center.delivery import failed_rules, item_rules, redeliver
 from control_center.platform import Platform, current_platform, log_error
 from control_center.remind import remind
 from control_center.runner import run_job
@@ -57,6 +58,9 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("job")
     r.add_argument("--trigger", choices=("manual", "scheduled"),
                    default="manual")
+    d = sub.add_parser("deliver", help="deliver a run's failed outputs again")
+    d.add_argument("job")
+    d.add_argument("run_id")
     sub.add_parser("remind", help="sync schedules, then show the reminder")
     sub.add_parser("sync-schedules", help="register jobs with Task Scheduler")
     sub.add_parser("init", help="create jobs.toml and the sign-in shortcut")
@@ -219,6 +223,26 @@ def _serve(args, platform: Platform, app_dir: Path, store: StateStore,
     return 0
 
 
+def _deliver(cfg: Config, args, store: StateStore, platform: Platform) -> int:
+    """Deliver a run's failed outputs again; 0 when none is left failed."""
+    job = cfg.job(args.job)
+    try:
+        before = store.get(args.job, args.run_id, datetime.now())
+    except FileNotFoundError:
+        print(f"{args.job}: unknown run {args.run_id}")
+        return 1
+    again = set(failed_rules(job, before.deliveries))
+    rec = redeliver(cfg, args.job, args.run_id, store, platform)
+    if rec is None:
+        return 1
+    current = item_rules(job, rec.deliveries)  # items of removed rules: none
+    for r, d in current:
+        if r in again:
+            line = f"{job.outputs[r].source}: {d['status']} -> {d['target']}"
+            print(line + (f" ({d['reason']})" if d["reason"] else ""))
+    return 1 if any(d.get("status") == "failed" for _, d in current) else 0
+
+
 def main(argv: list[str] | None = None, *, platform: Platform | None = None,
          app_dir: Path | None = None) -> int:
     argv = sys.argv[1:] if argv is None else list(argv)
@@ -247,6 +271,8 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
             if rec is None or rec.outcome in OK_OUTCOMES:
                 return 0
             return 1
+        if args.command == "deliver":
+            return _deliver(cfg, args, store, platform)
         if args.command == "remind":
             if test_install:
                 print("test install: not scheduled")
@@ -276,9 +302,9 @@ def main(argv: list[str] | None = None, *, platform: Platform | None = None,
         platform.notify("Control Center: configuration error", str(err))
         return 2
     except Exception as err:
-        if args.command not in ("run", "remind"):
+        if args.command not in ("run", "remind", "deliver"):
             raise  # interactive commands show the traceback in the console
-        what = args.job if args.command == "run" else "remind"
+        what = args.job if args.command in ("run", "deliver") else "remind"
         return _crashed(platform, state_root, what, err)
 
 
@@ -752,8 +778,10 @@ def path_activation(settings: Settings) -> list[str]:
 
 
 def step_env(job: Job, base: Mapping[str, str],
-             settings: Settings | None = None) -> dict[str, str]:
-    """Environment for a step process.
+             settings: Settings | None = None,
+             overrides: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for a step process; `overrides` (an output rule's
+    setting for this run) win over the job's vars.
 
     When the conda installation has no activation script but the
     environment's python exists (environments stored apart from the conda
@@ -768,6 +796,7 @@ def step_env(job: Job, base: Mapping[str, str],
         env["CONDA_PREFIX"] = str(settings.conda_python.parent)
         env["CONDA_DEFAULT_ENV"] = settings.conda_env
     env.update(job.vars)
+    env.update(overrides or {})
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     return env
@@ -796,7 +825,7 @@ SETTINGS_KEYS = frozenset({"projects", "conda_root", "conda_env", "remind_at",
                            "port", "holidays"})
 JOB_KEYS = frozenset({"id", "name", "cwd", "period", "schedule", "steps", "pre",
                       "post", "vars", "group", "follow_up", "remind_from_day",
-                      "pause_seconds", "notes"})
+                      "pause_seconds", "notes", "outputs", "watch"})
 PAGE_HEADER = ("# jobs.toml - written by the Control Center page; "
                "edit jobs in the page.\n")
 STEP_KEYS = frozenset({"name", "cmd", "expect_output", "cwd"})
@@ -804,7 +833,25 @@ MAX_PAUSE_SECONDS = 3600
 CHECK_KEYS = frozenset({"check", "glob", "path", "url", "kind",
                         "name_period"})
 PERIOD_GROUPS = ("y", "m")  # named groups a name_period regex must have
+OUTPUT_KEYS = frozenset({"source", "kind", "deliver_to", "versions",
+                         "subfolder", "date", "shift", "shift_unit", "how",
+                         "setting_folder", "required"})
+OUTPUT_KINDS = ("file", "folder")
+OUTPUT_VERSIONS = ("newest", "history")
+OUTPUT_DATES = ("run", "source")
+SHIFT_UNITS = ("day", "month", "year")
+MAX_SHIFT = 1200
+SUBFOLDER_TOKENS = ("{YYYY}", "{MM}", "{DD}", "{hhmm}")
+SUBFOLDER_BAD_RE = re.compile(r'[\\/:*?"<>|]')
+HOW_RE = re.compile(r"copy|env:[A-Za-z_][A-Za-z0-9_]*"
+                    r"|option:(.+):(-{1,2}[A-Za-z][A-Za-z0-9_-]*)")
+DATE_MARK = "<date>"
 BRACE_RE = re.compile(r"\{(\w+)\}")
+# A drive letter (D:\ or D:/), a \\server\share path or a POSIX root; read
+# as text, so Windows paths are judged the same on every system.
+ABSOLUTE_RE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|/)")
+ABSOLUTE_HINT = ("must be an absolute folder "
+                 "(a drive letter or \\\\server\\share path)")
 PCT_RE = re.compile(r"%([^%\s]+)%")
 
 
@@ -837,6 +884,22 @@ WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
 @dataclass(frozen=True)
+class OutputRule:
+    """One file or folder a job produces and where to deliver it."""
+    source: str  # expanded; the <date> marker is kept
+    kind: str  # "file" | "folder"
+    deliver_to: Path
+    versions: str = "newest"  # "newest" | "history"
+    subfolder: str = ""  # tokens {YYYY} {MM} {DD} {hhmm}; not expanded
+    date: str = "run"  # "run" | "source"
+    shift: int = 0
+    shift_unit: str = "month"  # "day" | "month" | "year"
+    how: str = "copy"  # "copy" | "env:NAME" | "option:STEP:--flag"
+    setting_folder: Path | None = None
+    required: bool = False
+
+
+@dataclass(frozen=True)
 class Schedule:
     kind: str
     days: str | None = None
@@ -863,6 +926,8 @@ class Job:
     # Wait this long before each step after the first, so a network drive
     # can show what the step before wrote.
     pause_seconds: int = 0
+    outputs: tuple[OutputRule, ...] = ()
+    watch: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -974,6 +1039,21 @@ def expand(text: str, ctx: Mapping[str, str], env: Mapping[str, str],
     return PCT_RE.sub(pct, BRACE_RE.sub(brace, text))
 
 
+def is_absolute_text(text: str) -> bool:
+    """`text` names an absolute folder: D:\\..., \\\\server\\..., or /...
+    (also for Windows text read on another system)."""
+    return bool(ABSOLUTE_RE.match(text))
+
+
+def _folder(text: str, where: str) -> Path:
+    """An expanded folder of a rule or a watch entry, which must be
+    absolute: a relative one would be read against whatever folder the
+    runner happens to run in."""
+    if not is_absolute_text(text):
+        raise ConfigError(f"{where} {ABSOLUTE_HINT}")
+    return Path(text)
+
+
 def _str(table: dict, key: str, where: str, default: str | None = None) -> str:
     if key not in table:
         if default is None:
@@ -989,6 +1069,113 @@ def _no_unknown_keys(table: dict, allowed: frozenset, where: str) -> None:
     unknown = sorted(set(table) - allowed)
     if unknown:
         raise ConfigError(f"{where}: unknown key '{unknown[0]}'")
+
+
+def _load_outputs(raw: object, jid: str, step_names: frozenset, ctx,
+                  env) -> tuple[OutputRule, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError(f"job '{jid}': outputs must be a list")
+    out, settings = [], {}
+    for i, r in enumerate(raw):
+        w = f"job '{jid}': outputs[{i}]"
+        if not isinstance(r, dict):
+            raise ConfigError(f"{w}: must be a table")
+        out.append(_output_rule(r, w, step_names, ctx, env, settings, i))
+    return tuple(out)
+
+
+def load_output_rule(raw: dict, step_names: frozenset, ctx, env) -> OutputRule:
+    """One raw rule as the page would save it, validated and expanded like
+    the loader does. A setting rule may leave `setting_folder` out (the
+    preview proposes one); a repeated `how` is not checked here."""
+    if not isinstance(raw, dict):
+        raise ConfigError("output rule: must be a table")
+    return _output_rule(raw, "output rule", step_names, ctx, env, {}, 0,
+                        partial=True)
+
+
+def _output_rule(r: dict, w: str, step_names: frozenset, ctx, env,
+                 settings: dict, i: int, partial: bool = False) -> OutputRule:
+    _no_unknown_keys(r, OUTPUT_KEYS, w)
+
+    def choice(key, allowed, default):
+        v = r.get(key, default)
+        if v not in allowed:
+            raise ConfigError(
+                f"{w}: {key} '{v}' must be one of {', '.join(allowed)}")
+        return v
+
+    kind = choice("kind", OUTPUT_KINDS, "file")
+    versions = choice("versions", OUTPUT_VERSIONS, "newest")
+    date_from = choice("date", OUTPUT_DATES, "run")
+    unit = choice("shift_unit", SHIFT_UNITS, "month")
+    shift = r.get("shift", 0)
+    if (isinstance(shift, bool) or not isinstance(shift, int)
+            or not -MAX_SHIFT <= shift <= MAX_SHIFT):
+        raise ConfigError(
+            f"{w}: shift must be an integer {-MAX_SHIFT}..{MAX_SHIFT}")
+    required = r.get("required", False)
+    if not isinstance(required, bool):
+        raise ConfigError(f"{w}: required must be true or false")
+    subfolder = _str(r, "subfolder", w, "")
+    if versions == "history" and not subfolder:
+        raise ConfigError(f"{w}: versions = 'history' needs a subfolder")
+    rest = subfolder
+    for t in SUBFOLDER_TOKENS:
+        rest = rest.replace(t, "")
+    if (".." in subfolder or SUBFOLDER_BAD_RE.search(rest)
+            or "{" in rest or "}" in rest):
+        raise ConfigError(
+            f"{w}: subfolder '{subfolder}' may only use a plain name "
+            f"and the tokens {', '.join(SUBFOLDER_TOKENS)}")
+    how = _str(r, "how", w, "copy")
+    m = HOW_RE.fullmatch(how)
+    if not m:
+        raise ConfigError(
+            f"{w}: how '{how}' must be copy, env:NAME or "
+            "option:STEP:--flag")
+    if how.startswith("option:") and m.group(1) not in step_names:
+        raise ConfigError(
+            f"{w}: how names step '{m.group(1)}', which the job "
+            "does not have")
+    source = _expand(_str(r, "source", w), ctx, env, f"{w}.source")
+    deliver_to = _folder(_expand(_str(r, "deliver_to", w), ctx, env,
+                                 f"{w}.deliver_to"), f"{w}: deliver_to")
+    setting = None
+    if how == "copy":
+        if "setting_folder" in r:
+            raise ConfigError(
+                f"{w}: setting_folder only goes with env: or option:")
+    else:
+        if "setting_folder" in r:
+            setting = _folder(_expand(_str(r, "setting_folder", w), ctx,
+                                      env, f"{w}.setting_folder"),
+                              f"{w}: setting_folder")
+        elif not partial:
+            raise ConfigError(f"{w}: how '{how}' needs a setting_folder")
+        if how in settings:
+            raise ConfigError(
+                f"{w}: how '{how}' is already used by outputs"
+                f"[{settings[how]}]")
+        settings[how] = i
+    if date_from == "source" and (how != "copy" or DATE_MARK not in source):
+        raise ConfigError(
+            f"{w}: date = 'source' needs a {DATE_MARK} in source and "
+            "how = 'copy'")
+    return OutputRule(source, kind, deliver_to, versions, subfolder,
+                      date_from, shift, unit, how, setting, required)
+
+
+def _load_watch(raw: object, jid: str, ctx, env) -> tuple[Path, ...]:
+    if raw is None:
+        return ()
+    w = f"job '{jid}': watch"
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ConfigError(f"{w} must be a list of folders")
+    return tuple(_folder(_expand(x, ctx, env, f"{w}[{i}]"), f"{w}[{i}]")
+                 for i, x in enumerate(raw))
 
 
 # ---------------------------------------------------------------- loading
@@ -1165,6 +1352,9 @@ def _load_job(raw: dict, ctx, env) -> Job:
         follow_up=_str(raw, "follow_up", w, ""),
         remind_from_day=remind,
         pause_seconds=pause,
+        outputs=_load_outputs(raw.get("outputs"), jid,
+                              frozenset(s.name for s in steps), ctx, env),
+        watch=_load_watch(raw.get("watch"), jid, ctx, env),
     )
 
 
@@ -1278,11 +1468,17 @@ SETTINGS_ORDER = ("projects", "conda_root", "conda_env", "remind_at", "port",
                   "holidays")
 JOB_ORDER = ("id", "name", "group", "cwd", "period", "schedule",
              "remind_from_day", "pause_seconds", "vars", "steps", "pre",
-             "post", "follow_up", "notes")
+             "post", "outputs", "watch", "follow_up", "notes")
 STEP_ORDER = ("name", "cmd", "cwd", "expect_output")
 CHECK_ORDER = ("check", "glob", "path", "url", "kind", "name_period")
 CHECK_DEFAULTS = {"kind": "blocking"}
-LIST_KEYS = ("steps", "pre", "post")  # one inline table per line
+OUTPUT_ORDER = ("source", "kind", "deliver_to", "how", "setting_folder",
+                "versions", "subfolder", "date", "shift", "shift_unit",
+                "required")
+OUTPUT_DEFAULTS = {"kind": "file", "versions": "newest", "date": "run",
+                   "shift": 0, "shift_unit": "month", "how": "copy",
+                   "required": False}
+LIST_KEYS = ("steps", "pre", "post", "outputs")  # one inline table per line
 BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 MISSING_UI = "jobs.ui.toml.none"  # never exists: validation reads no page jobs
 RESERVED_IDS = ("remind",)  # CC-remind is the reminder task
@@ -1458,7 +1654,8 @@ def _omitted(key: str, v: object) -> bool:
     """Absent, empty or default: left out of the file."""
     if v is None:
         return True
-    if key in ("group", "follow_up", "notes", "vars", "pre", "post"):
+    if key in ("group", "follow_up", "notes", "vars", "pre", "post",
+               "outputs", "watch"):
         return v in ("", {}, [])
     if key == "pause_seconds":
         return v == 0 and not isinstance(v, bool)
@@ -1471,6 +1668,8 @@ def _item(key: str, x: object) -> str:
         return _value(x)
     if key == "steps":
         return _inline(x, STEP_ORDER)
+    if key == "outputs":
+        return _inline(x, OUTPUT_ORDER, OUTPUT_DEFAULTS)
     return _inline(x, CHECK_ORDER, CHECK_DEFAULTS)
 
 
@@ -1989,6 +2188,747 @@ def convert_if_needed(app_dir: Path, store: StateStore, now: datetime,
         return ConversionResult(
             "failed",
             f"jobs.toml was not converted, nothing changed: {_why(e)}")
+'''
+
+FILES['control_center/delivery.py'] = r'''"""Watched folders, a record of what a run wrote into them, and delivery.
+
+A run's outputs are found by looking, after the run, at which files in the
+watched folders changed since it started. The walk is bounded (depth, time,
+number of entries) and never lists the app's own state folder.
+
+Delivery puts those files where the team reads them: by a setting the
+script honours (planned before the steps run) or by copy (after the run).
+Nothing in a target is ever deleted; a copy goes to a temporary name in the
+target folder and replaces only the file of the same name.
+"""
+from __future__ import annotations
+
+import os
+import re
+import time
+from collections import deque
+from dataclasses import dataclass, field, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Mapping
+
+from control_center.config import (
+    HOW_RE, Config, Job, OutputRule, is_absolute_text,
+)
+from control_center.outputs import (
+    DATE_MARK, generalize, match, rule_key, target_folder, with_option,
+)
+from control_center.platform import Platform
+from control_center.script_scan import ScanResult, Setting
+from control_center.state import HEARTBEAT_EVERY, RunRecord, StateStore
+
+_SEP = re.compile(r"[\\/]")
+
+
+def _key(path: Path) -> str:
+    return str(path).replace("\\", "/").lower()
+
+
+def _check_folder(target: str) -> Path | None:
+    """The folder a post-check target lives in: the part before the first
+    wildcard; when that part does not end in a separator, its parent."""
+    cut = [i for i in (target.find("*"), target.find("?")) if i >= 0]
+    head = target[:min(cut)] if cut else target
+    if not head:
+        return None
+    if not _SEP.match(head[-1]):
+        parts = re.split(r"[\\/]", head)
+        head = head[:len(head) - len(parts[-1])]
+    head = head.rstrip("\\/") or head[:1]
+    return Path(head) if head else None
+
+
+def watched_folders(job: Job, scan: ScanResult,
+                    targets: Mapping[int, Path] | None = None,
+                    ) -> list[tuple[Path, str]]:
+    """Folders to look in after a run, with why each is watched; the first
+    origin of a folder wins (compared case-insensitively). A setting rule's
+    folder is watched, and the target `targets` names for it (this run's,
+    from the plan); a copy rule's target never: it only grows with each
+    delivery and holds nothing the run wrote."""
+    found: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+
+    def add(path: Path | None, origin: str) -> None:
+        if path is None or not str(path):
+            return
+        k = _key(path)
+        if k not in seen:
+            seen.add(k)
+            found.append((path, origin))
+
+    add(job.cwd, "job folder")
+    for step in job.steps:
+        if step.cwd is not None:
+            add(step.cwd, "step folder")
+    for check in job.post:
+        folder = _check_folder(check.target)
+        if folder is not None and not folder.is_absolute():
+            folder = Path(job.cwd) / folder  # as checks.py resolves targets
+        add(folder, "post-check")
+    for s in scan.settings:
+        if s.folder_like and s.default and is_absolute_text(s.default):
+            add(Path(s.default), "setting default")
+    for p in scan.paths:
+        add(Path(p.folder), f"written in {p.file}")
+    for r, rule in enumerate(job.outputs):
+        if rule.how == "copy":
+            continue
+        add(rule.setting_folder, "setting folder")
+        if targets is not None:
+            add(targets.get(r), "delivery target")
+    for folder in job.watch:
+        add(folder, "added")
+    return found
+
+
+@dataclass
+class Written:
+    entries: list[dict]  # {"path": str, "size": int, "mtime": str}
+    # "time" | "cap" | "unreachable: <folder>, ..."; the error text when the
+    # recording failed outright
+    incomplete: str | None = None
+    unreachable: list[str] = field(default_factory=list)  # folders, as text
+
+
+def _is_dir(path: Path) -> bool:
+    """A folder that cannot be looked at (share denied) counts as missing."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _norm(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _at_or_below(path: Path, root: Path) -> bool:
+    p, r = _norm(path), _norm(root)
+    return p == r or p.startswith(r.rstrip("\\/") + os.sep)
+
+
+def record_written(folders: list[Path], since: datetime, skip: Path, *,
+                   depth: int = 4, budget: float = 30.0, cap: int = 1000,
+                   monotonic: Callable[[], float] = time.monotonic) -> Written:
+    """Files in `folders` (and up to `depth` levels below) whose mtime is at
+    or after `since`, compared in whole seconds. `skip` and everything below
+    it is never listed. Stops early on `budget` seconds or `cap` entries;
+    folders that cannot be read are named in `incomplete` and `unreachable`.
+    A watched folder that does not exist while its parent does holds nothing
+    the run wrote, so it is skipped silently."""
+    start = monotonic()
+    floor = since.replace(microsecond=0).timestamp()
+    entries: dict[str, dict] = {}
+    unreachable: list[str] = []
+    stop: str | None = None
+
+    # One root after the other, each breadth-first: the job's own folders
+    # (listed first) are seen in full before the budget or cap runs out.
+    roots = [f for f in folders if not _at_or_below(f, skip)]
+    queue: deque[tuple[Path, int]] = deque()
+    while (queue or roots) and stop is None:
+        if not queue:
+            queue.append((roots.pop(0), 0))
+        folder, level = queue.popleft()
+        if monotonic() - start > budget:
+            stop = "time"
+            break
+        try:
+            with os.scandir(folder) as it:
+                children = list(it)
+        except OSError as exc:
+            if (level == 0 and isinstance(exc, FileNotFoundError)
+                    and _is_dir(folder.parent) and folder.parent != folder):
+                continue  # not there (yet): nothing written in it
+            unreachable.append(str(folder))
+            continue
+        for child in children:
+            if monotonic() - start > budget:
+                stop = "time"
+                break
+            try:
+                if child.is_dir(follow_symlinks=False):
+                    sub = Path(child.path)
+                    if level < depth and not _at_or_below(sub, skip):
+                        queue.append((sub, level + 1))
+                    continue
+                if not child.is_file(follow_symlinks=False):
+                    continue
+                st = child.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if st.st_mtime < floor:
+                continue
+            k = _norm(Path(child.path))
+            if k in entries:
+                continue
+            if len(entries) >= cap:
+                stop = "cap"
+                break
+            entries[k] = {
+                "path": child.path, "size": st.st_size,
+                "mtime": datetime.fromtimestamp(st.st_mtime).isoformat(
+                    timespec="seconds")}
+    out = sorted(entries.values(), key=lambda e: e["path"])
+    if stop is None and unreachable:
+        stop = "unreachable: " + ", ".join(unreachable)
+    return Written(out, stop, unreachable)
+
+
+# -- delivery ---------------------------------------------------------
+
+CHUNK = 1024 * 1024
+COPIED_INSTEAD = "setting had no effect - copied instead"
+
+
+@dataclass
+class SettingPlan:
+    """What the setting rules change for one run, fixed before its steps."""
+    env: dict[str, str] = field(default_factory=dict)
+    cmds: dict[int, str] = field(default_factory=dict)  # step index -> cmd
+    targets: dict[int, Path] = field(default_factory=dict)  # rule index
+    missing: list[str] = field(default_factory=list)  # deliver_to not there
+
+
+def plan_settings(job: Job, run_start: datetime) -> SettingPlan:
+    """Point each setting rule's setting at its target for this run, and
+    create the dated subfolder; `deliver_to` itself is never created."""
+    plan = SettingPlan()
+    for r, rule in enumerate(job.outputs):
+        if rule.how == "copy":
+            continue
+        target = target_folder(rule, run_start, None)
+        plan.targets[r] = target
+        if rule.how.startswith("env:"):
+            plan.env[rule.how[len("env:"):]] = str(target)
+        else:
+            m = HOW_RE.fullmatch(rule.how)
+            step_name, flag = m.group(1), m.group(2)
+            for i, step in enumerate(job.steps):
+                if step.name == step_name:
+                    plan.cmds[i] = with_option(plan.cmds.get(i, step.cmd),
+                                               flag, str(target))
+        if not _is_dir(rule.deliver_to):
+            if str(rule.deliver_to) not in plan.missing:
+                plan.missing.append(str(rule.deliver_to))
+            continue
+        if target != rule.deliver_to:
+            try:
+                target.mkdir(exist_ok=True)
+            except OSError as exc:
+                plan.missing.append(f"{target} (could not create: {exc})")
+    return plan
+
+
+def copy_into(src: Path, folder: Path, relative: Path,
+              beat: Callable[[], None]) -> None:
+    """Copy `src` to `folder / relative` through a temporary file next to
+    the target, so a reader never sees half a file; `beat` is called after
+    each chunk. On any error the temporary file is removed and the error
+    raised; the old target file is then unchanged."""
+    dest = folder / relative
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.name}.cc-tmp"
+    created = False
+    try:
+        with open(src, "rb") as fin:
+            with open(tmp, "wb") as fout:
+                created = True
+                while True:
+                    chunk = fin.read(CHUNK)
+                    if not chunk:
+                        break
+                    fout.write(chunk)
+                    beat()
+        os.replace(tmp, dest)
+    except BaseException:
+        if created:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+@dataclass
+class Delivery:
+    # {"rule", "status", "target", "files", "reason", "key"}: "rule" is the
+    # rule's number at the time (for display), "key" its rule_key()
+    items: list[dict]
+    missing_required: list[str]  # sources of required rules with nothing
+
+
+def _parts(path) -> list[str]:
+    return [p for p in str(path).replace("\\", "/").split("/") if p]
+
+
+def _below(path, folder: Path) -> list[str] | None:
+    """The parts of `path` below `folder` (case-insensitive, / equals \\),
+    or None when it is not below it."""
+    p, f = _parts(path), _parts(folder)
+    if len(p) <= len(f):
+        return None
+    if [x.casefold() for x in p[:len(f)]] != [x.casefold() for x in f]:
+        return None
+    return p[len(f):]
+
+
+def _item(r: int, status: str, target: Path, files: int = 0,
+          reason: str = "") -> dict:
+    return {"rule": r, "status": status, "target": str(target),
+            "files": files, "reason": reason}
+
+
+def _folder_missing(r: int, rule: OutputRule) -> dict:
+    return _item(r, "failed", rule.deliver_to,
+                 reason=f"delivery folder missing: {rule.deliver_to}")
+
+
+def _copy_all(r: int, files: list[tuple[Path, Path, Path]],
+              beat: Callable[[], None], status: str, reason: str = "") -> dict:
+    """Copy (source, folder, relative) triples. One failed copy fails the
+    item, which names the first failure; the other files are still copied
+    and the ones copied stay."""
+    copied = 0
+    failure = ""
+    for src, folder, rel in files:
+        try:
+            copy_into(src, folder, rel, beat)
+            copied += 1
+        except Exception as exc:
+            failure = failure or f"could not write {folder / rel}: {exc}"
+    if failure:
+        return _item(r, "failed", files[0][1], copied, failure)
+    return _item(r, status, files[0][1], copied, reason)
+
+
+def _deliver_copy(r: int, rule: OutputRule, written: Written,
+                  run_start: datetime, beat: Callable[[], None]) -> dict:
+    files = []
+    for e in written.entries:
+        m = match(rule, e["path"])
+        if m is not None:
+            files.append((Path(e["path"]),
+                          target_folder(rule, run_start, m.when),
+                          Path(*m.relative.split("/"))))
+    if not files:
+        return _item(r, "not_produced", rule.deliver_to)
+    if not _is_dir(rule.deliver_to):
+        return _folder_missing(r, rule)
+    return _copy_all(r, files, beat, "delivered")
+
+
+def _deliver_setting(r: int, rule: OutputRule, written: Written,
+                     target: Path, beat: Callable[[], None]) -> dict:
+    """When one folder holds the other, a file belongs to the deeper one:
+    a file in a setting folder below the target was not redirected."""
+    setting = rule.setting_folder
+    setting_deeper = (setting is not None
+                      and len(_parts(setting)) > len(_parts(target)))
+    there, files = [], []
+    for e in written.entries:
+        in_target = _below(e["path"], target) is not None
+        rest = _below(e["path"], setting) if setting is not None else None
+        if rest and (setting_deeper or not in_target):
+            files.append((Path(e["path"]), target, Path(*rest)))
+        elif in_target:
+            there.append(e)
+    if there:
+        return _item(r, "delivered", target, len(there))
+    if not files:
+        return _item(r, "not_produced", target)
+    if not _is_dir(rule.deliver_to):
+        return _folder_missing(r, rule)
+    return _copy_all(r, files, beat, "copied_instead", COPIED_INSTEAD)
+
+
+def _overlaps(a, b) -> bool:
+    """One folder at or below the other (case-insensitive, / equals \\)."""
+    pa = [x.casefold() for x in _parts(a)]
+    pb = [x.casefold() for x in _parts(b)]
+    n = min(len(pa), len(pb))
+    return pa[:n] == pb[:n]
+
+
+def _rule_folders(rule: OutputRule, target: Path | None) -> list[str]:
+    """The folders a rule's files are written in: for a copy rule the part
+    of the source before its first date marker (a file rule's own folder);
+    for a setting rule the setting folder and the target."""
+    if rule.how != "copy":
+        return [str(f) for f in (rule.setting_folder, target) if f is not None]
+    text = rule.source.replace("\\", "/")
+    if DATE_MARK in text:
+        return [text[:text.index(DATE_MARK)].rsplit("/", 1)[0]]
+    if rule.kind == "file":
+        return [text.rsplit("/", 1)[0]]
+    return [text]
+
+
+def _blind_spot(rule: OutputRule, target: Path | None,
+                written: Written) -> str | None:
+    """Why the run's list cannot tell whether the rule's files were written,
+    or None when it can."""
+    inc = written.incomplete
+    if inc is None:
+        return None
+    if not inc.startswith("unreachable: "):
+        return inc  # time, cap, or the recording failed
+    own = _rule_folders(rule, target)
+    hit = [u for u in written.unreachable
+           if any(_overlaps(u, f) for f in own)]
+    return "unreachable: " + ", ".join(hit) if hit else None
+
+
+def deliver(job: Job, written: Written, run_start: datetime,
+            plan: SettingPlan, beat: Callable[[], None]) -> Delivery:
+    """Deliver the files this run wrote, one item per output rule. A problem
+    becomes a `failed` item, never an exception."""
+    items: list[dict] = []
+    missing: list[str] = []
+    for r, rule in enumerate(job.outputs):
+        target = None
+        try:
+            if rule.how == "copy":
+                item = _deliver_copy(r, rule, written, run_start, beat)
+            else:
+                target = plan.targets.get(r) or target_folder(
+                    rule, run_start, None)
+                item = _deliver_setting(r, rule, written, target, beat)
+        except Exception as exc:
+            item = _item(r, "failed", rule.deliver_to,
+                         reason=f"{type(exc).__name__}: {exc}")
+        blind = (_blind_spot(rule, target, written)
+                 if item["status"] == "not_produced" else None)
+        if blind:
+            # Not seen is not proof of not written: never fail the run.
+            item = _item(r, "failed", rule.deliver_to, reason=(
+                f"could not record what the run wrote ({blind})"))
+        item["key"] = rule_key(rule)
+        items.append(item)
+        if item["status"] == "not_produced" and rule.required:
+            missing.append(rule.source)
+    return Delivery(items, missing)
+
+
+def item_rules(job: Job, items: list[dict]) -> list[tuple[int, dict]]:
+    """(index of the job's current rule, item) for each delivery item whose
+    key names a current rule. Items of removed or changed rules, and items
+    written before items had a key, belong to no rule."""
+    index: dict[str, int] = {}
+    for r, rule in enumerate(job.outputs):
+        index.setdefault(rule_key(rule), r)
+    return [(index[d["key"]], d) for d in items
+            if isinstance(d.get("key"), str) and d["key"] in index]
+
+
+def failed_rules(job: Job, items: list[dict]) -> list[int]:
+    """The current rules whose item failed, each once, in rule order."""
+    return sorted({r for r, d in item_rules(job, items)
+                   if d.get("status") == "failed"})
+
+
+def _contains(folder, path) -> bool:
+    """`path` is `folder` itself or below it (case-insensitive)."""
+    return _below(path, folder) is not None or (
+        [x.casefold() for x in _parts(path)]
+        == [x.casefold() for x in _parts(folder)])
+
+
+_SEGMENT = re.compile(r"[^\\/]+")
+
+
+def _folder_text(text: str, upto: int, segs: list[re.Match]) -> str:
+    """`text` up to and including segment `upto` (the root kept)."""
+    out = text[:segs[upto].end()]
+    return out + "\\" if re.fullmatch(r"[A-Za-z]:", out) else out
+
+
+def propose_setting_folder(written: Written, source: str, kind: str,
+                           found_in: Path | None) -> Path:
+    """Where a setting most likely points, from the output's own folder:
+    start at the folder of the file (a folder output: the folder itself),
+    go up while the folder is a date (2027_02, 2027), then one level more
+    only when a date folder was climbed and the run also wrote an entry of
+    the same shape in a sibling (same number of segments below the parent,
+    a different first segment, a date wherever the source has one): one
+    setting, a subfolder per report. Never above the watched folder
+    `found_in`."""
+    segs = list(_SEGMENT.finditer(source))
+    at = len(segs) - (2 if kind == "file" else 1)
+    start = at
+    while at > 0 and generalize(segs[at].group(0)) == DATE_MARK:
+        at -= 1
+    if at > 0 and at < start:
+        name = segs[at].group(0).casefold()
+        parent = Path(_folder_text(source, at - 1, segs))
+        mine = _below(source, parent) or []
+        dates = [generalize(x) == DATE_MARK for x in mine]
+        for e in written.entries:
+            rest = _below(e["path"], parent)
+            if (rest and len(rest) == len(mine)
+                    and rest[0].casefold() != name
+                    and all(not d or generalize(x) == DATE_MARK
+                            for d, x in zip(dates, rest))):
+                at -= 1
+                break
+    if at < 0:
+        return Path(source)
+    folder = Path(_folder_text(source, at, segs))
+    if (found_in is not None and _contains(folder, found_in)
+            and len(_parts(folder)) < len(_parts(found_in))):
+        return found_in
+    return folder
+
+
+def setting_value(job: Job, s: Setting) -> str | None:
+    """Where a scanned setting points today: the job's var for an env
+    setting, else the script's default. A relative value is read where the
+    script runs: the setting's step folder, else the job folder."""
+    value = s.default
+    if s.how.startswith("env:") and job.vars.get(s.name):
+        value = job.vars[s.name]
+    if not value:
+        return None
+    if is_absolute_text(value):
+        return value
+    step = job.steps[s.step] if 0 <= s.step < len(job.steps) else None
+    base = step.cwd if step is not None and step.cwd is not None else job.cwd
+    return os.path.normpath(os.path.join(str(base), value))
+
+
+def later_step_reads(job: Job, scan: ScanResult, setting_step: int,
+                     folder: Path) -> bool:
+    """Does a step after `setting_step` name a path at or below `folder`?"""
+    return any(p.step > setting_step and _contains(folder, p.folder)
+               for p in scan.paths)
+
+
+def redeliver(cfg: Config, job_id: str, run_id: str, store: StateStore,
+              platform: Platform,
+              now: Callable[[], datetime] = datetime.now) -> RunRecord | None:
+    """Deliver again the outputs of a finished run whose item `failed`, from
+    the files the run recorded; the run's outcome and the other items stay.
+    Takes the job lock (and the group lock) like a run; None when busy."""
+    job = cfg.job(job_id)
+    pid = os.getpid()
+    job_lock = store.acquire(job.id, pid, now())
+    if job_lock is None:
+        print(f"{job.id}: another run holds the job lock; not delivered")
+        return None
+    locks = [job_lock]
+    try:
+        if job.group:
+            group_lock = store.acquire(f"group-{job.group}", pid, now())
+            if group_lock is None:
+                print(f"{job.id}: another run holds the group lock "
+                      f"'{job.group}'; not delivered")
+                return None
+            locks.append(group_lock)
+        rec = store.get(job_id, run_id, now())
+        written = store.read_written(job_id, run_id)
+        failed = failed_rules(job, rec.deliveries)
+        if written is None or not failed:
+            return rec
+        sub = replace(job, outputs=tuple(job.outputs[r] for r in failed))
+        last = time.monotonic()
+
+        def beat() -> None:
+            nonlocal last
+            if time.monotonic() - last < HEARTBEAT_EVERY.total_seconds():
+                return
+            last = time.monotonic()
+            try:
+                for lock in locks:
+                    lock.refresh(now())
+            except OSError as exc:
+                print(f"{job.id}: could not refresh lock, retrying: {exc}")
+
+        new = deliver(sub, written, rec.started, plan_settings(sub, rec.started),
+                      beat).items
+        for item in new:
+            item["rule"] = failed[item["rule"]]
+        by_key = {item["key"]: item for item in new}
+        rec.deliveries = [by_key.get(d.get("key"), d)
+                          for d in rec.deliveries]
+        store.save(rec)
+    finally:
+        for lock in reversed(locks):
+            try:
+                lock.release()
+            except Exception as exc:
+                print(f"{job.id}: could not release lock: {exc}")
+    undelivered = [d["reason"] for d in new if d["status"] == "failed"]
+    if undelivered:
+        try:
+            platform.notify(f"{job.name}: output not delivered",
+                            "; ".join(undelivered))
+        except Exception as exc:
+            print(f"{job.id}: notification failed: {exc}")
+    return rec
+'''
+
+FILES['control_center/outputs.py'] = r'''"""Pure logic for output rules: date parts, matching, targets, option splicing."""
+from __future__ import annotations
+
+import calendar
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from control_center.config import OutputRule
+
+DATE_MARK = "<date>"
+
+PRESETS: dict[str, str] = {
+    "Year_Month": "{YYYY}_{MM}",
+    "Date": "{YYYY}-{MM}-{DD}",
+    "Date and time": "{YYYY}-{MM}-{DD}_{hhmm}",
+    "Year": "{YYYY}",
+}
+
+# One date part, bounded by non-digits; a bare year only as a whole segment.
+_DATE_PART = (
+    r"(?<!\d)(?:(?P<ymd>\d{4}[_-]\d{2}[_-]\d{2})|(?P<ymd8>\d{8})"
+    r"|(?P<ym>\d{4}[_-]\d{2})|(?P<ym6>\d{6}))(?!\d)"
+    r"|(?<![^\\/])(?P<y>\d{4})(?![^\\/])"
+)
+_DATE_RE = re.compile(_DATE_PART)
+
+
+def _parse_parts(digits: str) -> date | None:
+    """Digits of a date part (4, 6 or 8) -> date, or None when out of range."""
+    year = int(digits[:4])
+    month = int(digits[4:6]) if len(digits) >= 6 else 1
+    day = int(digits[6:8]) if len(digits) == 8 else 1
+    if not 1990 <= year <= 2099 or not 1 <= month <= 12 or not 1 <= day <= 31:
+        return None
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _digits(text: str) -> str:
+    return re.sub(r"\D", "", text)
+
+
+def generalize(path: str) -> str:
+    """Replace each date part in a path with the <date> marker."""
+    def repl(m: re.Match) -> str:
+        return DATE_MARK if _parse_parts(_digits(m.group(0))) else m.group(0)
+    return _DATE_RE.sub(repl, path)
+
+
+def date_width(source: str) -> str | None:
+    """The widest date part in a source: "day", "month" or "year"; None
+    when it holds none. Parts already written as the marker count as month."""
+    found = []
+    for m in _DATE_RE.finditer(source):
+        if _parse_parts(_digits(m.group(0))) is None:
+            continue
+        found.append("day" if m.group("ymd") or m.group("ymd8")
+                     else "year" if m.group("y") else "month")
+    if not found and DATE_MARK in source:
+        return "month"
+    for w in ("day", "month", "year"):
+        if w in found:
+            return w
+    return None
+
+
+@dataclass(frozen=True)
+class Match:
+    relative: str  # "/"-separated: a file rule's name, or the path below the folder
+    when: date | None
+
+
+def _norm(text: str) -> str:
+    return text.replace("\\", "/").rstrip("/")
+
+
+def _source_regex(source: str) -> str:
+    parts = [re.escape(p) for p in _norm(source).split(DATE_MARK)]
+    out = parts[0]
+    for i, part in enumerate(parts[1:]):
+        out += (rf"(?<!\d)(?P<d{i}>\d{{4}}(?:[_-]?\d{{2}}(?:[_-]?\d{{2}})?)?)(?!\d)"
+                + part)
+    return out
+
+
+def match(rule: OutputRule, path: Path | str) -> Match | None:
+    """Does a written path belong to the rule? Case-insensitive, / equals \\."""
+    text = _norm(str(path))
+    pattern = _source_regex(rule.source)
+    if rule.kind == "folder":
+        pattern += r"/(?P<rest>.+)"
+    m = re.fullmatch(pattern, text, re.IGNORECASE)
+    if not m:
+        return None
+    when = None
+    for i in range(len(m.re.groupindex) - (1 if rule.kind == "folder" else 0)):
+        found = _parse_parts(_digits(m.group(f"d{i}")))
+        if found is None:
+            return None  # every date part must be a real date
+        when = when or found
+    if rule.kind == "folder":
+        return Match(m.group("rest"), when)
+    return Match(text.rsplit("/", 1)[-1], when)
+
+
+def rule_key(rule: OutputRule) -> str:
+    """A rule's identity across edits of the job: a delivery item names the
+    rule it belongs to by this key, so a removed or moved rule never takes
+    over another rule's status. The source is the one loaded (placeholders
+    expanded, the date marker kept)."""
+    return f"{rule.kind}|{rule.source}|{rule.how}|{rule.deliver_to}"
+
+
+def shift_date(d: datetime, n: int, unit: str) -> datetime:
+    """Shift by n days, months or years; month and year shifts clamp to month end."""
+    if unit == "day":
+        return d + timedelta(days=n)
+    months = d.year * 12 + (d.month - 1) + (n * 12 if unit == "year" else n)
+    year, month = divmod(months, 12)
+    month += 1
+    day = min(d.day, calendar.monthrange(year, month)[1])
+    return d.replace(year=year, month=month, day=day)
+
+
+def subfolder_name(pattern: str, when: datetime) -> str:
+    return (pattern.replace("{YYYY}", f"{when.year:04d}")
+            .replace("{MM}", f"{when.month:02d}")
+            .replace("{DD}", f"{when.day:02d}")
+            .replace("{hhmm}", f"{when.hour:02d}{when.minute:02d}"))
+
+
+def target_folder(rule: OutputRule, run_start: datetime, source_date: date | None) -> Path:
+    """Folder a delivered file goes into."""
+    if rule.versions == "newest":
+        return rule.deliver_to
+    if rule.date == "source" and source_date is not None:
+        when = datetime(source_date.year, source_date.month, source_date.day)
+    else:
+        when = shift_date(run_start, rule.shift, rule.shift_unit)
+    return rule.deliver_to / subfolder_name(rule.subfolder, when)
+
+
+def with_option(cmd: str, flag: str, value: str) -> str:
+    """Set `flag "value"` in a command line: replace it when present, else
+    append. Backslashes at the end of the value are doubled, so a drive root
+    (X:\\) does not escape the closing quote on the Windows command line."""
+    tail = value[len(value.rstrip("\\")):]
+    new = f'{flag} "{value}{tail}"'
+    pattern = re.compile(r'(?<!\S)' + re.escape(flag) + r'\s+(?:"[^"]*"|\S+)')
+    if pattern.search(cmd):
+        return pattern.sub(lambda _m: new, cmd, count=1)
+    return f"{cmd} {new}"
 '''
 
 FILES['control_center/periods.py'] = r'''"""Business-day and attempt-time rules (pure date logic)."""
@@ -2861,6 +3801,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+from dataclasses import replace
 from datetime import datetime
 from typing import BinaryIO, Callable
 
@@ -2870,8 +3811,13 @@ from control_center.checks import (
 )
 from control_center.commands import build_command, step_env
 from control_center.config import Config, Job, Settings, Step
+from control_center.delivery import (
+    Delivery, SettingPlan, Written, deliver, plan_settings, record_written,
+    watched_folders,
+)
 from control_center.periods import is_attempt_day
 from control_center.platform import Platform
+from control_center.script_scan import ScanResult, scan_job
 from control_center.state import HEARTBEAT_EVERY, Lock, RunRecord, StateStore
 from control_center.status import input_driven, month_from_names, period_done
 
@@ -2935,6 +3881,7 @@ class _Run:
         self.poll_seconds = poll_seconds
         self.monotonic = monotonic
         self.proc: subprocess.Popen | None = None
+        self.plan = SettingPlan()
         self.last_beat = monotonic()
         self._cache = store.hash_cache()
         self._hash = cached_hasher(self._cache)
@@ -2942,9 +3889,14 @@ class _Run:
     def hasher(self, p) -> str:
         """Content hash of an input. Reading many large files on a share
         can take minutes, so the heartbeat goes on between files."""
+        self.beat_if_due()
+        return self._hash(p)
+
+    def beat_if_due(self) -> None:
+        """Beat when the last heartbeat is HEARTBEAT_EVERY old; cheap enough
+        to call between the chunks of a long copy."""
         if self.monotonic() - self.last_beat >= HEARTBEAT_EVERY.total_seconds():
             self.beat()
-        return self._hash(p)
 
     # -- bookkeeping --------------------------------------------------
 
@@ -3013,22 +3965,29 @@ class _Run:
         if blocked:
             self.finish("skipped", _details(blocked))
             return
+        self.plan = plan_settings(job, rec.started)
+        if self.plan.missing:
+            self.finish("skipped", "delivery folder missing: "
+                        + ", ".join(self.plan.missing))
+            return
         self.beat()
 
         log_path = self.store.log_path(job.id, rec.run_id)
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        failure: tuple[str, str] | None = None
         with open(log_path, "ab") as log:
             for i, step in enumerate(job.steps):
-                if self.cancel_requested():
-                    self.finish("cancelled", "cancelled by user")
-                    return
-                if i and job.pause_seconds and self.pause(i, step, log):
-                    self.finish("cancelled", "cancelled by user")
-                    return
+                if self.cancel_requested() or (
+                        i and job.pause_seconds and self.pause(i, step, log)):
+                    failure = ("cancelled", "cancelled by user")
+                    break
                 failure = self.run_step(i, step, log)
                 if failure is not None:
-                    self.finish(*failure)
-                    return
+                    break
+        written = self.record()
+        if failure is not None:
+            self.finish(*failure)
+            return
 
         # Truncated to whole seconds: file systems may store coarse mtimes.
         started = rec.started.replace(microsecond=0)
@@ -3041,18 +4000,27 @@ class _Run:
             return
 
         ids = {i for r in pre if r.check == "new_file" for i in r.fingerprints}
+        cloud = self.platform.is_cloud_only
         if ids:
-            cloud = self.platform.is_cloud_only
             months = month_files(job.pre, pre, job.cwd, self.hasher, cloud)
             if months.missing:
                 # Step 1 left a new export under its own name (for GEDULD:
                 # a file for that month already exists). Later steps only
                 # read month-named files, so this run did not process it:
                 # fail loudly and keep it new, so the next attempt retries.
+                # Nothing of this run is delivered.
                 self.finish("failed",
                             "new input not renamed to a month file name "
                             "(target exists?): " + ", ".join(months.missing))
                 return
+
+        delivery = self.deliver_outputs(written)
+        if delivery.missing_required:
+            self.finish("failed", "exited 0 but did not write: "
+                        + "; ".join(delivery.missing_required))
+            return
+
+        if ids:
             if month_from_names(job):
                 rec.periods = months.periods
             # Content hashes: an input a step renamed keeps its hash and so
@@ -3063,6 +4031,42 @@ class _Run:
                                       cloud)
             self.store.write_seen(job.id, ids)
         self.finish("succeeded")
+
+    def record(self) -> Written:
+        """Record the files the run wrote in its watched folders and keep
+        the list with the run. Any error is reported and never changes the
+        run's outcome; the list is then empty and marked incomplete."""
+        job = self.job
+        try:
+            scan = scan_job(job)
+        except Exception as exc:
+            print(f"{job.id}: could not scan the job's scripts: {exc}")
+            scan = ScanResult(settings=(), paths=())
+        try:
+            folders = [f for f, _ in watched_folders(job, scan,
+                                                     self.plan.targets)]
+            written = record_written(folders, self.rec.started,
+                                     self.store.root)
+        except Exception as exc:
+            print(f"{job.id}: could not record the written files: {exc}")
+            return Written([], str(exc) or type(exc).__name__)
+        try:
+            self.store.write_written(job.id, self.rec.run_id, written)
+        except Exception as exc:
+            print(f"{job.id}: could not keep the written files: {exc}")
+        return written
+
+    def deliver_outputs(self, written: Written) -> Delivery:
+        """Deliver the outputs; a problem is a `failed` item on the record,
+        never a change of the run's outcome."""
+        try:
+            delivery = deliver(self.job, written, self.rec.started,
+                               self.plan, self.beat_if_due)
+        except Exception as exc:  # deliver() turns problems into items
+            print(f"{self.job.id}: delivery failed: {exc}")
+            delivery = Delivery([], [])
+        self.rec.deliveries = delivery.items
+        return delivery
 
     def pause(self, i: int, step: Step, log: BinaryIO) -> bool:
         """Wait job.pause_seconds before step i: a network drive may need a
@@ -3098,10 +4102,13 @@ class _Run:
         res.started = _iso(self.now())
         self.beat()
 
+        if i in self.plan.cmds:  # an output rule's option for this run
+            step = replace(step, cmd=self.plan.cmds[i])
         cmd = self.build(step, self.cfg.settings)
         self.proc = subprocess.Popen(
             cmd, cwd=step.cwd or self.job.cwd,
-            env=step_env(self.job, os.environ, self.cfg.settings),
+            env=step_env(self.job, os.environ, self.cfg.settings,
+                         overrides=self.plan.env),
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
             **_popen_options())
         cancelled = False
@@ -3229,6 +4236,14 @@ def run_job(cfg: Config, job_id: str, trigger: str, store: StateStore,
             body = f"{len(job.steps)} steps in {minutes} min"
         try:
             platform.notify(f"{job.name}: {rec.outcome}", body)
+        except Exception as exc:
+            print(f"{job.id}: notification failed: {exc}")
+    undelivered = [d["reason"] for d in rec.deliveries
+                   if d.get("status") == "failed"]
+    if undelivered:
+        try:
+            platform.notify(f"{job.name}: output not delivered",
+                            "; ".join(undelivered))
         except Exception as exc:
             print(f"{job.id}: notification failed: {exc}")
     return rec
@@ -3536,6 +4551,291 @@ def script_options(path: Path) -> dict:
     return options_from_source(data.decode("utf-8", errors="replace"))
 '''
 
+FILES['control_center/script_scan.py'] = r'''"""Find the settings a job's scripts offer, and the folders they write to.
+
+Scripts are read as text, never imported or run. What is reported:
+environment variables a Python script reads, command-line options that look
+like folders (argparse, or a PowerShell `param(...)` block), and absolute
+paths written out in the code. Anything computed at run time is left out.
+"""
+from __future__ import annotations
+
+import ast
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+from control_center.commands import _split_first
+from control_center.config import Job, Step
+from control_center.script_args import (MAX_BYTES, _MISSING, _literal,
+                                        _module_names, options_from_source)
+
+FOLDER_WORDS = ("DIR", "PATH", "OUT", "FOLDER", "ROOT", "DEST")
+
+_ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
+_SEP = re.compile(r"[\\/]")
+_PS_MODULE = re.compile(r"(?<![\w-])-m\s+([A-Za-z_][\w.]*)")
+_PS_PY = re.compile(r"\"([^\"\r\n]+\.py)\"|'([^'\r\n]+\.py)'|([^\s\"'`()]+\.py)",
+                    re.IGNORECASE)
+_PS_STRING = re.compile(r"'([^'\r\n]*)'|\"([^\"\r\n]*)\"")
+_PS_PARAM = re.compile(
+    r"\[string\]\s*\$(\w+)(?:\s*=\s*(?:'([^']*)'|\"([^\"$]*)\"))?",
+    re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Setting:
+    how: str  # "env:NAME" or "option:<step name>:<flag>"
+    name: str
+    default: str | None
+    file: str
+    line: int
+    folder_like: bool
+    step: int
+
+
+@dataclass(frozen=True)
+class PathLiteral:
+    folder: str
+    file: str
+    line: int
+    step: int
+
+
+@dataclass(frozen=True)
+class ScanResult:
+    settings: tuple[Setting, ...]
+    paths: tuple[PathLiteral, ...]
+
+
+def _has_folder_word(text: str) -> bool:
+    up = text.upper()
+    return any(w in up for w in FOLDER_WORDS)
+
+
+def _path_like(text: str | None) -> bool:
+    if not text:
+        return False
+    return bool(_ABS.match(text) or text.startswith(("/", "~", "./", "../"))
+                or "\\" in text or "/" in text)
+
+
+def _read(path: Path) -> str | None:
+    try:
+        data = path.read_bytes()[:MAX_BYTES + 1]
+    except OSError:
+        return None
+    if len(data) > MAX_BYTES:
+        return None
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    if b"\0" in data:
+        return None
+    return data.decode("utf-8-sig", errors="replace")
+
+
+def step_files(step: Step, job_cwd: Path) -> list[Path]:
+    """The script a step runs, plus (for a .ps1) the Python files it starts."""
+    base = step.cwd or job_cwd
+    first, _ = _split_first(step.cmd)
+    suffix = first.lower()[-4:]
+    if not (suffix == ".ps1" or first.lower().endswith(".py")):
+        return []
+    main = Path(first)
+    if not main.is_absolute():
+        main = base / first
+    if not main.is_file():
+        return []
+    files = [main]
+    if suffix != ".ps1":
+        return files
+    text = _read(main) or ""
+    candidates: list[Path] = []
+    for m in _PS_MODULE.finditer(text):
+        candidates.append(base.joinpath(*m.group(1).split(".")).with_suffix(".py"))
+    for m in _PS_PY.finditer(text):
+        token = m.group(1) or m.group(2) or m.group(3)
+        if _DRIVE.match(token) or token.startswith("\\\\"):
+            candidates.append(Path(token))
+            continue
+        root = base
+        if token.lower().startswith("$psscriptroot"):
+            token, root = token[len("$psscriptroot"):], main.parent
+        elif "$" in token:
+            continue
+        parts = [p for p in _SEP.split(token) if p and p != "."]
+        if parts:
+            candidates.append(root.joinpath(*parts))
+    for cand in candidates:
+        if cand not in files and cand.is_file():
+            files.append(cand)
+    return files
+
+
+def _rel(path: Path, job_cwd: Path) -> str:
+    try:
+        return path.relative_to(job_cwd).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _folder_of(text: str, cut: bool) -> str:
+    """The folder a written-out path belongs to, with `\\` separators."""
+    text = text.replace("/", "\\")
+    last = text.rstrip("\\").rsplit("\\", 1)[-1] if not cut else ""
+    if cut or "." in last:
+        text = text.rsplit("\\", 1)[0] if "\\" in text else text
+    text = text.rstrip("\\")
+    if re.fullmatch(r"[A-Za-z]:", text):
+        text += "\\"
+    return text
+
+
+def _py_scan(source: str):
+    """(env settings, path literals) of a Python source as raw tuples."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return [], []
+    names = _module_names(tree)
+    envs: list[tuple[str, str | None, int]] = []
+    paths: list[tuple[str, int]] = []
+
+    def env_name(node):
+        value = _literal(node, names)
+        return value if isinstance(value, str) and value else None
+
+    def is_environ(node):
+        return ((isinstance(node, ast.Attribute) and node.attr == "environ")
+                or (isinstance(node, ast.Name) and node.id == "environ"))
+
+    inside_fstring: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            for v in node.values:
+                inside_fstring.add(id(v))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and node.args:
+            f = node.func
+            getter = (isinstance(f, ast.Attribute) and (
+                (f.attr == "get" and is_environ(f.value)) or f.attr == "getenv")
+                or (isinstance(f, ast.Name) and f.id == "getenv"))
+            name = env_name(node.args[0]) if getter else None
+            if name:
+                default = None
+                if len(node.args) > 1:
+                    value = _literal(node.args[1], names)
+                    if isinstance(value, str):
+                        default = value
+                    elif value is not _MISSING and isinstance(value, (int, float)) \
+                            and not isinstance(value, bool):
+                        default = str(value)
+                envs.append((name, default, node.lineno))
+        elif (isinstance(node, ast.Subscript) and is_environ(node.value)
+              and isinstance(node.ctx, ast.Load)):
+            name = env_name(node.slice)
+            if name:
+                envs.append((name, None, node.lineno))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) \
+                and id(node) not in inside_fstring:
+            if "\n" not in node.value and _ABS.match(node.value):
+                paths.append((_folder_of(node.value, False), node.lineno))
+        elif isinstance(node, ast.JoinedStr) and node.values:
+            head = node.values[0]
+            if (isinstance(head, ast.Constant) and isinstance(head.value, str)
+                    and "\n" not in head.value and _ABS.match(head.value)):
+                cut = len(node.values) > 1
+                paths.append((_folder_of(head.value, cut), node.lineno))
+    envs.sort(key=lambda e: e[2])
+    paths.sort(key=lambda p: p[1])
+    return envs, paths
+
+
+def _argparse_settings(source: str, step_name: str):
+    """(how, flag, default, line, folder_like) for folder-like options."""
+    found = []
+    lines = source.splitlines()
+    for opt in options_from_source(source)["options"]:
+        if opt["kind"] in ("flag", "positional") or not opt["name"].startswith("-"):
+            continue
+        default = opt["default"]
+        text = " ".join([opt["name"], *opt["flags"], opt["help"]])
+        if not (_has_folder_word(text) or _path_like(default)):
+            continue
+        line = next((i for i, ln in enumerate(lines, 1)
+                     if f'"{opt["name"]}"' in ln or f"'{opt['name']}'" in ln), 1)
+        found.append((f"option:{step_name}:{opt['name']}", opt["name"],
+                      default, line, True))
+    return found
+
+
+def _ps1_scan(text: str, step_name: str, with_params: bool):
+    params = []
+    paths: list[tuple[str, int]] = []
+    lines = text.splitlines()
+    if with_params:
+        start = next((i for i, ln in enumerate(lines)
+                      if re.match(r"\s*param\s*\(", ln, re.IGNORECASE)), None)
+        if start is not None:
+            depth = 0
+            for i in range(start, len(lines)):
+                for m in _PS_PARAM.finditer(lines[i]):
+                    default = m.group(2) if m.group(2) is not None else m.group(3)
+                    params.append((m.group(1), default, i + 1))
+                depth += lines[i].count("(") - lines[i].count(")")
+                if depth <= 0:
+                    break
+    for no, ln in enumerate(lines, 1):
+        for m in _PS_STRING.finditer(ln):
+            single = m.group(1) is not None
+            text_ = m.group(1) if single else m.group(2)
+            if not _ABS.match(text_):
+                continue
+            cut = False
+            if not single and "$" in text_:
+                text_, cut = text_[:text_.index("$")], True
+            paths.append((_folder_of(text_, cut), no))
+    return params, paths
+
+
+def scan_job(job: Job) -> ScanResult:
+    settings: dict[str, Setting] = {}
+    paths: list[PathLiteral] = []
+
+    def add(how, name, default, file, line, folder_like, idx):
+        if how not in settings:
+            settings[how] = Setting(how, name, default, file, line,
+                                    folder_like, idx)
+
+    for idx, step in enumerate(job.steps):
+        for n, path in enumerate(step_files(step, job.cwd)):
+            text = _read(path)
+            if text is None:
+                continue
+            rel = _rel(path, job.cwd)
+            if path.suffix.lower() == ".ps1":
+                params, found = _ps1_scan(text, step.name, n == 0)
+                for name, default, line in params:
+                    add(f"option:{step.name}:-{name}", f"-{name}", default,
+                        rel, line, _has_folder_word(name) or _path_like(default),
+                        idx)
+                for folder, line in found:
+                    paths.append(PathLiteral(folder, rel, line, idx))
+                continue
+            envs, found = _py_scan(text)
+            for name, default, line in envs:
+                add(f"env:{name}", name, default, rel, line,
+                    _has_folder_word(name) or _path_like(default), idx)
+            if n == 0:
+                for how, name, default, line, fl in _argparse_settings(
+                        text, step.name):
+                    add(how, name, default, rel, line, fl, idx)
+            for folder, line in found:
+                paths.append(PathLiteral(folder, rel, line, idx))
+    return ScanResult(tuple(settings.values()), tuple(paths))
+'''
+
 FILES['control_center/server.py'] = r'''"""Local HTTP server: one page plus a small JSON API. Standard library only."""
 from __future__ import annotations
 
@@ -3552,13 +4852,22 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from control_center import config_doc, script_args
 from control_center.config import (
-    Config, ConfigError, Schedule, _decode, _schedule_table, expand,
-    is_page_owned, load_config, parse_schedule, placeholder_context,
+    BRACE_RE, HOW_RE, Config, ConfigError, Schedule, _decode, _schedule_table,
+    expand,
+    is_page_owned, load_config, load_output_rule, parse_schedule,
+    placeholder_context,
 )
 from control_center.config_doc import Doc, VersionConflict
+from control_center.checks import _resolve
+from control_center.delivery import (
+    _below, _contains, _parts, failed_rules, item_rules, later_step_reads,
+    propose_setting_folder, setting_value, watched_folders,
+)
+from control_center.outputs import date_width, generalize, match, target_folder
 from control_center.periods import next_attempt
 from control_center.platform import PICK_FILTERS, Platform
 from control_center.scheduler import sync_job, sync_remind
+from control_center.script_scan import ScanResult, scan_job
 from control_center.state import StateStore, machine_id
 from control_center.status import (
     UPCOMING_DAYS, duration_stats, job_statuses, schedule_text,
@@ -3582,6 +4891,7 @@ NOT_CONVERTED = ("jobs.toml has not been converted yet - restart serve to "
                  "convert it")
 STALE_VERSION = ("jobs.toml changed on disk since the page read it - reload "
                  "and apply your change again.")
+BRACES = "This path contains { or } and cannot be used for an output."
 
 
 class _Reply(Exception):
@@ -3785,6 +5095,9 @@ class _Handler(BaseHTTPRequestHandler):
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "runs":
                 return self._job_runs(segs[2])
+            if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
+                    and segs[3] == "outputs":
+                return self._outputs(segs[2])
             if len(segs) == 4 and segs[:2] == ["api", "runs"]:
                 return self._run_detail(segs[2], segs[3], query)
             if len(segs) == 5 and segs[:2] == ["api", "runs"] \
@@ -3794,9 +5107,15 @@ class _Handler(BaseHTTPRequestHandler):
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "run":
                 return self._start(segs[2])
+            if len(segs) == 5 and segs[:2] == ["api", "jobs"] \
+                    and segs[3:] == ["outputs", "preview"]:
+                return self._outputs_preview(segs[2])
             if len(segs) == 5 and segs[:2] == ["api", "runs"] \
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
+            if len(segs) == 5 and segs[:2] == ["api", "runs"] \
+                    and segs[4] == "deliver":
+                return self._deliver_again(segs[2], segs[3])
             if segs == ["api", "pick-file"]:
                 return self._pick_file(query.get("multiple") == ["1"],
                                        query.get("kind", ["py"])[0])
@@ -3871,6 +5190,166 @@ class _Handler(BaseHTTPRequestHandler):
         return {"runs": [r.to_dict() for r in runs],
                 "durations": duration_stats(store.history(job_id))}
 
+    def _scan(self, job) -> ScanResult:
+        """What the job's scripts offer; an unreadable scan offers nothing."""
+        try:
+            return scan_job(job)
+        except Exception:
+            return ScanResult((), ())
+
+    def _latest_written(self, job_id: str):
+        """(run, written) of the newest run that kept a written list."""
+        store = self.server.store
+        for rec in store.runs(job_id, self.server.now()):
+            written = store.read_written(job_id, rec.run_id)
+            if written is not None:
+                return rec, written
+        return None, None
+
+    def _outputs(self, job_id: str) -> dict:
+        """What the job's scripts offer and what its latest run wrote, for
+        the delivery dialog."""
+        job = self._require_job(job_id).job(job_id)
+        scan = self._scan(job)
+        rec, written = self._latest_written(job_id)
+        items: dict[int, dict] = {}
+        for r, d in item_rules(job, rec.deliveries if rec else []):
+            items.setdefault(r, d)
+        rules = []
+        for i, rule in enumerate(job.outputs):
+            d = items.get(i)
+            rules.append({"index": i,
+                          "status": d.get("status") if d else None,
+                          "target": d.get("target") if d else None,
+                          "reason": d.get("reason") if d else None,
+                          # expanded, for the page to match written paths
+                          "source": rule.source,
+                          "setting_folder": (str(rule.setting_folder)
+                                             if rule.setting_folder else None)})
+        settings = sorted(scan.settings, key=lambda s: not s.folder_like)
+        return {
+            "run_id": rec.run_id if rec else None,
+            "written": written.entries if written else [],
+            "incomplete": written.incomplete if written else None,
+            "watched": [{"folder": str(f), "origin": o}
+                        for f, o in watched_folders(job, scan)],
+            "settings": [{"how": s.how, "name": s.name, "default": s.default,
+                          "file": s.file, "line": s.line,
+                          "folder_like": s.folder_like} for s in settings],
+            "paths": [{"folder": p.folder, "file": p.file, "line": p.line}
+                      for p in scan.paths],
+            "rules": rules,
+        }
+
+    def _outputs_preview(self, job_id: str) -> dict:
+        """What a rule, as the page would save it, would do: its target,
+        what a setting would move, and what it would disturb."""
+        cfg = self._require_job(job_id)
+        job = cfg.job(job_id)
+        body = self._body_json()
+        raw, index = body.get("rule"), body.get("index")
+        if not isinstance(raw, dict):
+            raise _error(400, "rule must be an object")
+        if index is not None and (isinstance(index, bool)
+                                  or not isinstance(index, int)):
+            raise _error(400, "index must be a number or null")
+        ctx = placeholder_context(cfg.settings)
+        if isinstance(raw.get("source"), str):  # as the page would save it
+            known = BRACE_RE.sub(
+                lambda m: "" if m.group(1) in ctx else m.group(0),
+                raw["source"])
+            if "{" in known or "}" in known:
+                raise _error(400, BRACES)
+            raw = dict(raw, source=generalize(raw["source"]))
+        to = raw.get("deliver_to")
+        no_target = to is None or (isinstance(to, str) and not to.strip())
+        if no_target:  # not chosen yet: the rest can still be shown
+            raw = dict(raw, deliver_to=self.server.app_dir.resolve().anchor)
+        try:
+            rule = load_output_rule(raw, frozenset(s.name for s in job.steps),
+                                    ctx, os.environ)
+        except ConfigError as e:
+            raise _error(400, str(e))
+        scan = self._scan(job)
+        _, written = self._latest_written(job_id)
+        entries = written.entries if written else []
+        setting = next((s for s in scan.settings if s.how == rule.how), None)
+
+        folder = step = None
+        if rule.how != "copy":
+            folder = rule.setting_folder
+            if folder is None and setting is not None:
+                value = setting_value(job, setting)
+                folder = Path(value) if value else None
+            if folder is None and entries:
+                inside = [f for f, _ in watched_folders(job, scan)
+                          if _contains(f, rule.source)]
+                if inside:
+                    found_in = max(inside, key=lambda f: len(_parts(f)))
+                    if any(_below(e["path"], found_in) for e in entries):
+                        folder = propose_setting_folder(
+                            written, rule.source, rule.kind, found_in)
+            m = HOW_RE.fullmatch(rule.how)
+            if rule.how.startswith("option:"):
+                step = next((i for i, s in enumerate(job.steps)
+                             if s.name == m.group(1)), None)
+            elif setting is not None:
+                step = setting.step
+        reads = (folder is not None and step is not None
+                 and later_step_reads(job, scan, step, folder))
+        moves = ([e["path"] for e in entries if _contains(folder, e["path"])
+                  and _parts(e["path"]) != _parts(folder)]
+                 if folder is not None else [])
+        replaces = ([i for i, c in enumerate(job.post)
+                     if _contains(folder, _resolve(c.target, job.cwd))]
+                    if folder is not None else [])
+        conflict = None
+        if rule.how != "copy":
+            other = next((i for i, o in enumerate(job.outputs)
+                          if i != index and o.how == rule.how), None)
+            if other is not None:
+                conflict = f"{rule.how} is already used by output {other + 1}"
+        target = None
+        if rule.versions == "history" and rule.date == "source":
+            whens = [mt.when for e in entries
+                     if (mt := match(rule, e["path"])) and mt.when]
+            if whens:
+                target = target_folder(rule, self.server.now(), max(whens))
+        else:
+            target = target_folder(rule, self.server.now(), None)
+        if no_target:
+            target = None
+        # the setting a later step's reading kept from being suggested
+        suggested, skipped = "copy", rule.how if reads else None
+        if not reads:
+            for s in scan.settings:
+                value = setting_value(job, s)
+                if not (value and _contains(value, rule.source)):
+                    continue
+                if later_step_reads(job, scan, s.step, Path(value)):
+                    skipped = s.how
+                else:
+                    suggested = s.how
+                break
+
+        def stored(path) -> str:  # as jobs.toml holds it: {projects}\...
+            return config_doc.written_path(str(path), None, cfg.settings,
+                                           os.environ)
+
+        source = generalize(rule.source)
+        return {"target": str(target) if target is not None else None,
+                "generalized": stored(source), "source_path": source,
+                "date_note": (f"matches each {w}'s folder"
+                              if (w := date_width(body["rule"]["source"]))
+                              else None),
+                "setting_folder": (stored(folder) if folder is not None
+                                   else None),
+                "setting_folder_path": (str(folder) if folder is not None
+                                        else None),
+                "moves": moves, "later_step_reads": reads,
+                "replaces_post": replaces, "conflict": conflict,
+                "suggested_how": suggested, "skipped_setting": skipped}
+
     def _run_detail(self, job_id: str, run_id: str, query: dict) -> dict:
         store = self.server.store
         try:
@@ -3903,9 +5382,17 @@ class _Handler(BaseHTTPRequestHandler):
     def _start(self, job_id: str) -> dict:
         srv = self.server
         job = self._require_job(job_id).job(job_id)
-        # Probe the locks the runner will take, so a busy job or group gets
-        # a visible 409 instead of a runner that quietly does nothing.
-        probes = [(job_id, f"job '{job_id}' is already running")]
+        self._probe_locks(job)
+        srv.platform.spawn_detached(
+            [sys.executable, "-m", "control_center", "run", job_id,
+             "--trigger", "manual"], srv.app_dir)
+        raise _Reply(202, {"started": True})
+
+    def _probe_locks(self, job) -> None:
+        """Probe the locks the runner will take, so a busy job or group gets
+        a visible 409 instead of a runner that quietly does nothing."""
+        srv = self.server
+        probes = [(job.id, f"job '{job.id}' is already running")]
         if job.group:
             probes.append((f"group-{job.group}",
                            f"another {job.group} job is running"))
@@ -3914,9 +5401,21 @@ class _Handler(BaseHTTPRequestHandler):
             if lock is None:
                 raise _error(409, message)
             lock.release()  # the runner takes the real lock
+
+    def _deliver_again(self, job_id: str, run_id: str) -> dict:
+        srv = self.server
+        job = self._require_job(job_id).job(job_id)
+        try:
+            rec = srv.store.get(job_id, run_id, srv.now())
+        except FileNotFoundError:
+            raise _error(404, "unknown run")
+        if not failed_rules(job, rec.deliveries) \
+                or srv.store.read_written(job_id, run_id) is None:
+            raise _error(400, "nothing to deliver again")
+        self._probe_locks(job)
         srv.platform.spawn_detached(
-            [sys.executable, "-m", "control_center", "run", job_id,
-             "--trigger", "manual"], srv.app_dir)
+            [sys.executable, "-m", "control_center", "deliver", job_id,
+             run_id], srv.app_dir)
         raise _Reply(202, {"started": True})
 
     def _cancel(self, job_id: str, run_id: str) -> dict:
@@ -4411,6 +5910,10 @@ class RunRecord:
     # processed (new_file checks with name_period). None: not recorded (a
     # record from before this field, or a job without name_period).
     periods: list[str] | None = None
+    # One item per output rule of the job: {"rule", "status", "target",
+    # "files", "reason", "key"} (delivery.Delivery); "key" ties the item to
+    # its rule. Empty when nothing delivered.
+    deliveries: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -4436,6 +5939,7 @@ class RunRecord:
             checks=list(d.get("checks", [])),
             periods=(list(d["periods"]) if isinstance(d.get("periods"), list)
                      else None),
+            deliveries=list(d.get("deliveries", [])),
         )
 
 
@@ -4597,7 +6101,8 @@ class StateStore:
         return self._view(RunRecord.from_dict(data), now)
 
     def _delete_run(self, job_id: str, run_id: str) -> None:
-        for p in (self._record_path(job_id, run_id), self.log_path(job_id, run_id)):
+        for p in (self._record_path(job_id, run_id), self.log_path(job_id, run_id),
+                  self._written_path(job_id, run_id)):
             try:
                 p.unlink()
             except FileNotFoundError:
@@ -4606,6 +6111,31 @@ class StateStore:
     def prune(self, job_id: str) -> None:
         for rec in self._load_all(job_id)[KEEP_RUNS:]:
             self._delete_run(job_id, rec.run_id)
+
+    # -- written files ------------------------------------------------
+
+    def _written_path(self, job_id: str, run_id: str) -> Path:
+        return self.root / "written" / job_id / f"{run_id}.json"
+
+    def write_written(self, job_id: str, run_id: str, w) -> None:
+        """Keep what a run wrote (a `delivery.Written`) next to its record."""
+        _write_atomic(self._written_path(job_id, run_id),
+                      json.dumps({"entries": w.entries,
+                                  "incomplete": w.incomplete,
+                                  "unreachable": w.unreachable}, indent=2))
+
+    def read_written(self, job_id: str, run_id: str):
+        """The `Written` kept for a run, or None when missing or unreadable."""
+        from control_center.delivery import Written
+        data = _read_json(self._written_path(job_id, run_id))
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            return None
+        inc = data.get("incomplete")
+        unreachable = data.get("unreachable", [])
+        return Written(list(data["entries"]),
+                       inc if isinstance(inc, str) else None,
+                       [u for u in unreachable if isinstance(u, str)]
+                       if isinstance(unreachable, list) else [])
 
     # -- history ------------------------------------------------------
 
@@ -5202,7 +6732,7 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
     shows what ran, what failed and what is due. You set up and change every job on that page.</p>
     <p>This guide explains jobs, folders, checks and schedules, what to do when a run fails, and
     how to set up a Control Center of your own.</p>
-    <div class="guide-meta">New here? Start with chapter 8, Set up your own Control Center.
+    <div class="guide-meta">New here? Start with chapter 9, Set up your own Control Center.
     To keep this guide as a PDF, use "Print / PDF" at the top of the page.</div>
   </section>
 
@@ -5216,6 +6746,7 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
       <li><a href="#schedules">Set schedules and periods</a></li>
       <li><a href="#running">Run jobs and read the board</a></li>
       <li><a href="#failures">Fix a failed run</a></li>
+      <li><a href="#outputs">Deliver outputs</a></li>
       <li><a href="#setup">Set up your own Control Center</a></li>
     </ol>
     <p>The screenshots show invented example jobs, such as "Web analytics monthly" and
@@ -5761,8 +7292,76 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
   </section>
 
   <!-- 8 -->
-  <section class="step" id="setup">
+  <section class="step" id="outputs">
     <div class="step-num">8</div>
+    <div class="step-body">
+      <h2>Deliver outputs</h2>
+      <p>A job writes files, for example a dashboard or a CSV. After each run, the Control Center
+      can put the newest of them where your team looks for them, such as a shared folder. You choose
+      this once per output, in the job's <b>Outputs</b> section.</p>
+
+      <h3>Deliver an output</h3>
+      <ol>
+        <li>Run the job once. The Control Center looks in the job's folders for the files the run
+        wrote. Until then, <b>Outputs</b> says "Run the job once to see what it produces."</li>
+        <li>Open the job and unfold <b>Written by the latest run</b>. Tick the file, or the folder,
+        you want to deliver.</li>
+        <li>In the dialog, click <b>Pick folder</b> next to <b>Deliver to</b>. The folder must exist;
+        the Control Center never creates it.</li>
+        <li>Choose how, under <b>Versions</b> and <b>How</b> (below). The line <b>Next delivery</b>
+        shows where the file will go.</li>
+        <li>Click <b>Save output</b>. From the next successful run on, the output is delivered.
+        A run that did not succeed delivers nothing.</li>
+      </ol>
+      <div class="shot"><img src="/guide/img/shot-13-outputs.png" alt="The delivery dialog for the web dashboard: Deliver to D:\Team\Web\Dashboards, Versions Keep history, Subfolder Year_Month, Date Run date shifted by -1 months, How Copy, and the line Next delivery"></div>
+      <div class="cap">The web dashboard goes to a folder per month. The run is in December and the data is
+      from November, so the date is shifted by -1 month.</div>
+      <p>If an output is missing from the list, it is written outside the folders the Control Center
+      watches. Unfold <b>Watched folders</b>, click <b>Add folder to watch</b> and choose the folder.
+      The next run lists the files written there.</p>
+
+      <h3>Choose how it is delivered</h3>
+      <table class="facts">
+        <tr><th>You choose</th><th>What happens</th></tr>
+        <tr><td><b>Copy</b></td><td>The script keeps writing where it always has. After the run, the
+        Control Center copies the file to the folder you chose. A file with the same name there is
+        replaced; nothing else in that folder is touched.</td></tr>
+        <tr><td>A setting of the script, such as <code>setting: OUT_DIR</code> in the <b>How</b> list</td><td>Some scripts have a
+        setting for the folder they write to. Then the script writes straight to your folder, with no
+        second copy. The files no longer appear in the old place. If a later step of the job reads
+        them from there, choose <b>Copy</b>.</td></tr>
+      </table>
+
+      <h3>Keep only the newest, or keep a history</h3>
+      <ul>
+        <li><b>Newest only</b>: each delivery replaces the file of the same name.</li>
+        <li><b>Keep history</b>: each delivery goes into its own subfolder, so earlier ones stay.
+        Choose the name under <b>Subfolder</b>: <b>Year_Month</b> (2026_11), <b>Date</b> (2026-11-30),
+        <b>Date and time</b> or <b>Year</b>.</li>
+        <li><b>Date</b> decides which date names the subfolder. <b>Run date</b> is the day of the
+        run; "shifted by" moves it, for example by -1 months when a December run holds November's
+        data. <b>Date from source folder</b> takes the date from the file's own path, such as
+        <code>stats_2026-11-26.csv</code>, and is offered only when the path has a date.</li>
+      </ul>
+
+      <h3>When an output is not delivered</h3>
+      <p>The run itself still counts as succeeded. The board adds a line to the
+      job: "Succeeded - 1 output not delivered". The reason is in the job's <b>Outputs</b> section,
+      in the output's row, for example "delivery folder missing". Typical causes: the folder does not exist
+      or the network drive is not connected, or the target file is open in Excel.</p>
+      <ol>
+        <li>Fix the cause: connect the drive, create the folder, close the file.</li>
+        <li>Open the job and, in the output's row, click <b>Deliver again</b>. The files of that run
+        are copied again. The job does not run again.</li>
+      </ol>
+      <p>To stop delivering an output, open it and click <b>Remove output</b>. Files already
+      delivered stay where they are.</p>
+    </div>
+  </section>
+
+  <!-- 9 -->
+  <section class="step" id="setup">
+    <div class="step-num">9</div>
     <div class="step-body">
       <h2>Set up your own Control Center</h2>
       <p>Each person runs a Control Center of their own, on their own machine, with their own jobs.
@@ -6229,6 +7828,40 @@ button { font-family: var(--font-sans); }
 .dur i { display: inline-block; height: 0.4rem; background: var(--grey-1); }
 .more { margin-top: var(--sp-3); }
 
+/* outputs: where a job's files are delivered, what its latest run wrote */
+.out.warn .ico { color: var(--bronze-2); }
+.outs { max-width: 64rem; }
+.outs td { vertical-align: top; }
+.outs tbody tr { cursor: pointer; }
+.outs tbody tr td { background: var(--white); }
+.outs tbody tr:hover td { background: var(--row-alt); }
+.outs .n { color: var(--grey-4); font-variant-numeric: tabular-nums; width: 1.5rem; }
+.outs .src, .o-source { color: var(--black); overflow-wrap: anywhere; }
+.outs .path, .outs .sub { font-size: 0.75rem; color: var(--grey-4); overflow-wrap: anywhere; }
+.outs .path { font-family: Consolas, "Cascadia Mono", Menlo, monospace; }
+.outs td.act { text-align: right; white-space: nowrap; }
+.outs-fold { margin-top: var(--sp-3); }
+.outs-fold > summary { cursor: pointer; color: var(--grey-6); }
+.outs-fold[open] > summary { margin-bottom: var(--sp-2); }
+.written { list-style: none; max-width: 64rem; }
+.written > li { padding: 0.3rem 0; border-top: 1px solid var(--surface); }
+.written ul { list-style: none; padding-left: 1.6rem; }
+.written label { display: flex; gap: 0.5rem; align-items: baseline; cursor: pointer; font-size: 0.8rem; }
+.written input { accent-color: var(--grey-6); margin: 0; align-self: center; flex: none; }
+.written .folder { color: var(--black); font-weight: 600; overflow-wrap: anywhere; }
+.written .file { color: var(--black); overflow-wrap: anywhere; }
+.written .size { color: var(--grey-4); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.watched { max-width: 64rem; }
+.watched td.origin { color: var(--grey-4); white-space: nowrap; }
+.watched + .row-f, .written + .row-f { margin-top: var(--sp-2); }
+.o-setting { display: flex; flex-direction: column; gap: var(--sp-2); border-left: 3px solid var(--grey-1); padding-left: var(--sp-4); }
+.o-setting code, .preview code { font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.8rem; color: var(--black); overflow-wrap: anywhere; }
+.o-setting .ed-line select { max-width: 100%; }
+.o-moves { list-style: none; max-height: 8rem; overflow-y: auto; font-family: Consolas, "Cascadia Mono", Menlo, monospace; font-size: 0.75rem; color: var(--grey-5); }
+.o-moves li { overflow-wrap: anywhere; }
+.o-how-hint { display: block; margin-top: 0.25rem; }
+.form #o-how { max-width: 100%; }
+
 /* recent activity across all jobs */
 .activity { margin-top: 3rem; max-width: 76rem; }
 #activity-rows tr.day td { background: var(--white); color: var(--black); font-weight: 600; padding-top: 0.9rem; cursor: default; border-bottom: 1px solid var(--grey-1); }
@@ -6513,6 +8146,11 @@ kbd {
         <div id="run-view"></div>
       </div>
 
+      <div id="outputs" class="part">
+        <div class="part-head"><h3 class="ds-h3">Outputs</h3><a class="guide-link" href="/guide#outputs" target="_blank" rel="noopener" title="Guide: deliver outputs" aria-label="Guide: deliver outputs">?</a></div>
+        <div id="outputs-view"></div>
+      </div>
+
       <div class="part">
         <div class="part-head"><h3 class="ds-h3">Typical duration</h3><span id="durations-note" class="ds-muted"></span></div>
         <div id="durations"></div>
@@ -6721,6 +8359,81 @@ kbd {
   </form>
 </dialog>
 
+<dialog id="output-dialog" aria-labelledby="o-title">
+  <form id="outputform" class="form" method="dialog">
+    <div class="dlg-head">
+      <h2 id="o-title" class="ds-h2">Deliver an output</h2>
+      <button type="button" class="icon-btn dlg-close" title="Close (Esc)" aria-label="Close"></button>
+    </div>
+    <div class="dlg-body">
+      <div id="o-readonly" class="note blocked" hidden></div>
+      <fieldset id="o-fields" class="fields">
+        <div class="ed-grid">
+          <span>Output</span>
+          <div>
+            <code id="o-source" class="o-source"></code>
+            <span id="o-date-note" class="hint"></span>
+          </div>
+          <label for="o-to">Deliver to</label>
+          <div>
+            <div class="ed-line">
+              <input id="o-to" class="ed-wide mono" type="text" autocomplete="off" spellcheck="false">
+              <button type="button" id="o-to-pick" class="ds-btn"><span class="lbl">Pick folder</span></button>
+            </div>
+            <span class="hint">The folder must exist; the Control Center never creates it.</span>
+          </div>
+          <label for="o-versions">Versions</label>
+          <div class="ed-line">
+            <select id="o-versions">
+              <option value="newest">Newest only</option>
+              <option value="history">Keep history</option>
+            </select>
+            <span id="o-versions-hint" class="hint"></span>
+          </div>
+          <label for="o-subfolder" class="o-hist">Subfolder</label>
+          <div class="ed-line o-hist">
+            <select id="o-subfolder"></select>
+            <input id="o-custom" class="mono" type="text" autocomplete="off" spellcheck="false" aria-label="Custom subfolder" hidden>
+            <span id="o-custom-hint" class="hint" hidden>Use <code>{YYYY}</code> <code>{MM}</code> <code>{DD}</code> <code>{hhmm}</code></span>
+          </div>
+          <label for="o-date" class="o-hist">Date</label>
+          <div class="ed-line o-hist">
+            <select id="o-date">
+              <option value="run">Run date</option>
+              <option value="source">Date from source folder</option>
+            </select>
+            <span id="o-shift-wrap" class="ed-line">
+              <label for="o-shift" class="ed-inline">shifted by</label>
+              <input id="o-shift" class="n" type="text" inputmode="numeric" autocomplete="off">
+              <select id="o-unit" aria-label="Shift unit">
+                <option value="day">days</option>
+                <option value="month">months</option>
+                <option value="year">years</option>
+              </select>
+            </span>
+          </div>
+          <label for="o-how">How</label>
+          <div>
+            <select id="o-how"></select>
+            <button type="button" id="o-how-all" class="link-btn" hidden>Show all settings</button>
+            <span id="o-how-warn" class="hint o-how-hint" hidden></span>
+            <span id="o-how-hint" class="hint o-how-hint"></span>
+          </div>
+        </div>
+        <div id="o-setting" class="o-setting" hidden></div>
+      </fieldset>
+      <div id="o-preview" class="preview" aria-live="polite"></div>
+      <div id="o-result" class="result" hidden></div>
+    </div>
+    <div class="dlg-foot">
+      <button type="submit" id="o-save" class="ds-btn ds-btn-primary"><span class="lbl">Save output</span></button>
+      <button type="button" class="ds-btn dlg-close">Cancel</button>
+      <span class="grow"></span>
+      <button type="button" id="o-remove" class="ds-btn" hidden>Remove output</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="confirm-dialog" class="narrow" aria-labelledby="c-title">
   <div class="dlg-head"><h2 id="c-title" class="ds-h2"></h2></div>
   <div class="dlg-body"><p id="c-text"></p></div>
@@ -6859,6 +8572,8 @@ kbd {
     history: [],
     historyAll: false,
     durations: null,      // typical durations from the job's permanent run history
+    outputs: null,        // {jobId, key, data, error, job} of the Outputs section
+    outputsOpen: {},      // which folds of the Outputs section are open
     fastUntil: 0,
     pollFailed: false,    // a poll step failed during the current refresh
     editing: null,        // job_id the job editor edits, or null = adding a job
@@ -7604,6 +9319,7 @@ kbd {
           el("span", { className: "ds-muted", text: statusNote(job) })]),
         progressBar(job),
         needs ? el("div", { className: "needs" + (needs.blocked ? " blocked" : ""), text: needs.text }) : null,
+        undeliveredLine(job.last),
         lastCheckLine(job)]),
       laneCell(job, range),
       el("div", { className: "cell next-cell" }, [
@@ -7834,6 +9550,8 @@ kbd {
     renderRunView(job);
     renderDurations();
     renderHistory(job);
+    await loadOutputs(job);
+    renderOutputs(job);
   }
 
   // What a successful run usually takes, in seconds: the average over the
@@ -8054,6 +9772,12 @@ kbd {
       view.appendChild(el("div", { className: "note" + (run.outcome === "failed" || run.outcome === "interrupted" ? " failed"
         : (run.outcome === "skipped" ? " blocked" : "")), text: reason }));
     }
+    var notDelivered = undelivered(run);
+    if (notDelivered.length) {
+      view.appendChild(el("div", { className: "note blocked follow" }, [
+        el("b", { text: undeliveredText(notDelivered.length) }),
+        notDelivered.map(function (d) { return "\nOutput " + (d.rule + 1) + ": " + (d.reason || "failed"); }).join("")]));
+    }
     if (run.outcome === "succeeded" && job.follow_up && run.run_id === latestRunId(job)) {
       view.appendChild(el("div", { className: "note follow" }, [el("b", { text: "Next: " }), job.follow_up]));
     }
@@ -8174,6 +9898,637 @@ kbd {
     more.textContent = state.historyAll ? "Show fewer" : "Show all " + runs.length + " runs";
   }
 
+  // ------------------------------------------------------------ outputs
+
+  var SUBFOLDER_PRESETS = [["Year_Month", "{YYYY}_{MM}"], ["Date", "{YYYY}-{MM}-{DD}"],
+    ["Date and time", "{YYYY}-{MM}-{DD}_{hhmm}"], ["Year", "{YYYY}"]];
+  var DELIVERY_TEXT = {
+    "delivered": "delivered", "not_produced": "not produced by this run", "failed": "not delivered",
+    "copied_instead": "setting had no effect - copied instead"
+  };
+  var DIRECT_WRITE = "From the next run, the script writes here directly; the files will no longer appear in ";
+  var FORCED_COPY = "A later step reads from here, so this output is copied.";
+  var LATER_READS = "If a later step of this job reads these files from the old place, choose Copy.";
+  var NOT_FOLDER = "This setting does not look like a folder. Choosing it replaces its value with the delivery folder for every step.";
+
+  // The deliveries of a succeeded run that failed; a run that did not
+  // succeed delivers nothing, so it has none.
+  function undelivered(run) {
+    if (!run || run.outcome !== "succeeded") { return []; }
+    return (run.deliveries || []).filter(function (d) { return d.status === "failed"; });
+  }
+
+  function undeliveredText(n) { return "Succeeded - " + n + " " + (n === 1 ? "output" : "outputs") + " not delivered"; }
+
+  function undeliveredLine(run) {
+    var failed = undelivered(run);
+    if (!failed.length) { return null; }
+    return el("div", { className: "needs blocked", text: undeliveredText(failed.length),
+      title: failed.map(function (d) { return d.reason; }).join("\n") });
+  }
+
+  // A folder written with the separator its path uses.
+  function asFolder(path) { return path + (/\//.test(path) && !/\\/.test(path) ? "/" : "\\"); }
+
+  // Paths compare as Windows does: case-insensitive, / equals \.
+  function normPath(path) { return String(path).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase(); }
+
+  function inside(folder, path) {
+    var f = normPath(folder), p = normPath(path);
+    return p === f || p.indexOf(f + "/") === 0;
+  }
+
+  // Does output `rule` cover `path` (a written file, or a folder when
+  // `kind` is "folder")? A setting covers everything below its folder.
+  function covers(rule, path, kind) {
+    if (rule.how && rule.how !== "copy" && rule.setting_folder && inside(rule.setting_folder, path)) { return true; }
+    var parts = normPath(rule.source || "").split("<date>").map(function (t) {
+      return t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    });
+    var re = new RegExp("^" + parts.join("\\d{4}(?:[_-]?\\d{2}){0,2}") + (rule.kind === "folder" ? "(?:/.*)?$" : "$"));
+    return (kind === "folder") === (rule.kind === "folder") && re.test(normPath(path));
+  }
+
+  function coveringRule(rules, path, kind) {
+    for (var i = 0; i < rules.length; i++) { if (covers(rules[i], path, kind)) { return i; } }
+    return -1;
+  }
+
+  // "copy", or "setting: NAME" for env:NAME and option:step:--flag.
+  function howText(how) { return !how || how === "copy" ? "copy" : "setting: " + how.slice(how.lastIndexOf(":") + 1); }
+
+  // Where a script names the folder of `source` in its code: it can only be copied.
+  function writtenOut(paths, source) {
+    var best = null;
+    (paths || []).forEach(function (p) {
+      if (inside(p.folder, source) && (!best || p.folder.length > best.folder.length)) { best = p; }
+    });
+    return best ? "written out in " + best.file + ", line " + best.line : "";
+  }
+
+  // A folder and the folders above it, up to the drive or share.
+  function folderLevels(path) {
+    var sep = path.indexOf("\\") >= 0 ? "\\" : "/";
+    var p = path.replace(/[\\\/]+$/, ""), out = [];
+    while (p) {
+      out.push(p);
+      var cut = Math.max(p.lastIndexOf("\\"), p.lastIndexOf("/"));
+      if (cut <= 0) { break; }
+      var up = p.slice(0, cut);
+      if (/^[A-Za-z]:$/.test(up)) { out.push(up + sep); break; }
+      if (/^[\\\/]{2}[^\\\/]+$/.test(up)) { break; }  // \\server alone is no folder
+      p = up;
+    }
+    return out;
+  }
+
+  // The folders a setting can point to: the output's own folder (a folder
+  // output: the folder itself) and every folder above it. In a saved
+  // source the levels start above its first date.
+  function settingLevels(source, kind) {
+    var at = source.indexOf("<date>");
+    var folder = at >= 0 ? source.slice(0, at).replace(/[^\\\/]*$/, "")
+      : kind === "folder" ? source : folderOf(source);
+    return folderLevels(folder);
+  }
+
+  function checkText(c) { return c ? c.check + " " + (c.glob || c.path || c.url || "") : "?"; }
+
+  function sizeText(bytes) {
+    if (bytes < 1024) { return bytes + " B"; }
+    if (bytes < 1048576) { return Math.round(bytes / 1024) + " KB"; }
+    return (bytes / 1048576).toFixed(1) + " MB";
+  }
+
+  function incompleteText(why) {
+    if (why === "time") { return "Looking for written files stopped after 30 seconds."; }
+    if (why === "cap") { return "Only the first 1000 written files are listed."; }
+    if (why.indexOf("unreachable: ") === 0) { return "These watched folders could not be read: " + why.slice(13) + "."; }
+    return "The written files could not all be listed: " + why;
+  }
+
+  // The Outputs section changes with the latest run and its deliveries.
+  function outputsKey(job) {
+    return historyKey(job) + "|" + JSON.stringify(job.last ? job.last.deliveries || [] : []);
+  }
+
+  // What the job's scripts offer and its latest run wrote, with the rules
+  // as jobs.toml holds them.
+  async function loadOutputs(job, force) {
+    var o = state.outputs, key = outputsKey(job);
+    if (!force && o && o.jobId === job.job_id && o.key === key) { return; }
+    var got = await Promise.all([api("GET", "/api/jobs/" + enc(job.job_id) + "/outputs"), api("GET", "/api/config")]);
+    if (state.selected !== job.job_id) { return; }
+    var res = got[0], cfg = got[1], raw = null;
+    if (cfg.ok && cfg.data) {
+      var at = indexOfJob(cfg.data.doc.jobs, job.job_id);
+      raw = at >= 0 ? cfg.data.doc.jobs[at] : null;
+    }
+    state.outputs = { jobId: job.job_id, key: key, data: res.ok ? res.data : null,
+                      error: res.ok ? "" : errorText(res), job: raw };
+  }
+
+  function deliveryNode(item) {
+    if (!item || !item.status) { return el("span", { className: "ds-muted", text: "no delivery yet" }); }
+    var text = DELIVERY_TEXT[item.status] || item.status;
+    if (item.status === "delivered") {
+      return el("span", { className: "out", title: item.target || null }, [icon("check"), text]);
+    }
+    if (item.status === "not_produced") { return el("span", { className: "out ds-muted" }, [icon("minus"), text]); }
+    return el("div", {}, [el("span", { className: "out warn", title: item.target || null },
+      [icon(item.status === "failed" ? "cross" : "minus"), text]),
+      item.status === "failed" && item.reason ? el("div", { className: "sub", text: item.reason }) : null]);
+  }
+
+  function outputRow(job, rule, i, d) {
+    var item = (d.rules || [])[i] || null;
+    var source = rule.source || "";
+    var name = rule.kind === "folder" ? asFolder(fileName(source)) : fileName(source);
+    var dest = rule.versions === "history" && rule.subfolder ? asFolder(rule.deliver_to || "") + rule.subfolder
+      : rule.deliver_to || "";
+    var out = !rule.how || rule.how === "copy" ? writtenOut(d.paths, item && item.source || source) : "";
+    var again = item && item.status === "failed" && d.run_id
+      ? el("button", { type: "button", className: "ds-btn", title: "Copy the files of that run again, without running the job",
+          onclick: function (ev) { ev.stopPropagation(); deliverAgain(job, d.run_id, ev.currentTarget); } },
+        [el("span", { className: "lbl", text: "Deliver again" })]) : null;
+    return el("tr", { tabindex: "0", title: "Change this output",
+      onclick: function () { openOutput(job.job_id, i); },
+      onkeydown: function (ev) { if (ev.key === "Enter" && ev.target === ev.currentTarget) { openOutput(job.job_id, i); } } }, [
+      el("td", { className: "n", text: String(i + 1) }),
+      el("td", {}, [el("div", { className: "src", text: name }), el("div", { className: "path", text: folderOf(source) }),
+        out ? el("div", { className: "sub", text: out }) : null]),
+      el("td", {}, [el("div", { className: "path", text: dest })]),
+      el("td", { className: "nowrap", text: howText(rule.how) }),
+      el("td", {}, [deliveryNode(item)]),
+      el("td", { className: "act" }, [again])
+    ]);
+  }
+
+  // The rules with their paths expanded ({projects} as the server reads
+  // it), to compare with the written paths.
+  function expandedRules(rules, d) {
+    return rules.map(function (r, i) {
+      var x = (d.rules || [])[i];
+      return x && x.source ? Object.assign({}, r, { source: x.source, setting_folder: x.setting_folder }) : r;
+    });
+  }
+
+  // The written files grouped by folder, each with a tick: a ticked one
+  // is delivered by a rule; ticking one opens the delivery dialog.
+  function writtenList(job, rules, entries) {
+    var groups = [], byFolder = {};
+    entries.forEach(function (e) {
+      var folder = folderOf(e.path), k = normPath(folder);
+      if (!byFolder[k]) { byFolder[k] = { folder: folder, files: [] }; groups.push(byFolder[k]); }
+      byFolder[k].files.push(e);
+    });
+    var tick = function (path, kind, children) {
+      var at = coveringRule(rules, path, kind);
+      var box = el("input", { type: "checkbox", checked: at >= 0,
+        "aria-label": (at >= 0 ? "Delivered by output " + (at + 1) + ": " : "Deliver ") + path,
+        onclick: function (ev) {
+          ev.preventDefault();  // ticked once the rule is saved
+          if (at >= 0) { openOutput(job.job_id, at); } else { openOutput(job.job_id, null, path, kind); }
+        } });
+      return el("label", { title: at >= 0 ? "Delivered by output " + (at + 1) : "Deliver this " + kind }, [box].concat(children));
+    };
+    return el("ul", { className: "written" }, groups.map(function (g) {
+      return el("li", {}, [
+        tick(g.folder, "folder", [el("span", { className: "folder", text: asFolder(g.folder) })]),
+        el("ul", {}, g.files.map(function (e) {
+          return el("li", {}, [tick(e.path, "file", [el("span", { className: "file", text: fileName(e.path) }),
+            el("span", { className: "size", text: sizeText(e.size) })])]);
+        }))]);
+    }));
+  }
+
+  function foldBox(key, summary, children) {
+    var box = el("details", { className: "outs-fold", open: !!state.outputsOpen[key] }, [el("summary", { text: summary })].concat(children));
+    box.addEventListener("toggle", function () { state.outputsOpen[key] = box.open; });
+    return box;
+  }
+
+  function renderOutputs(job) {
+    var o = state.outputs && state.outputs.jobId === job.job_id ? state.outputs : null;
+    var sig = JSON.stringify(o ? [o.key, o.data, o.error, o.job && o.job.outputs, o.job && o.job.watch] : null);
+    paint($("outputs-view"), sig, function (view) {
+      if (!o) { return; }
+      if (!o.data) {
+        view.appendChild(el("div", { className: "ds-muted", text: "Outputs cannot be shown: " + o.error }));
+        return;
+      }
+      var d = o.data, rules = (o.job && o.job.outputs) || [];
+      if (rules.length) {
+        view.appendChild(el("div", { className: "ds-table-wrap" }, [el("table", { className: "ds-table plain outs" }, [
+          el("thead", {}, [el("tr", {}, [el("th", { text: "#" }), el("th", { text: "Output" }), el("th", { text: "Deliver to" }),
+            el("th", { text: "How" }), el("th", { text: "Last delivery" }), el("th", {})])]),
+          el("tbody", {}, rules.map(function (r, i) { return outputRow(job, r, i, d); }))])]));
+      }
+      if (!d.run_id) {
+        view.appendChild(el("p", { className: "ds-muted", text: "Run the job once to see what it produces." }));
+      } else {
+        if (d.incomplete) {
+          view.appendChild(el("div", { className: "note blocked" }, [el("b", { text: "The list may be incomplete. " }),
+            incompleteText(d.incomplete)]));
+        }
+        var n = d.written.length;
+        view.appendChild(foldBox("written", "Written by the latest run (" + n + (n === 1 ? " file)" : " files)"), n
+          ? [el("p", { className: "hint", text: "Tick a file or a folder to deliver it somewhere else after each run." }),
+             writtenList(job, expandedRules(rules, d), d.written)]
+          : [el("p", { className: "ds-muted", text: "The latest run wrote no files in the watched folders." })]));
+      }
+      var add = el("button", { type: "button", className: "ds-btn", onclick: function () { addWatchFolder(job, add); } },
+        [icon("plus"), el("span", { className: "lbl", text: "Add folder to watch" })]);
+      add.disabled = picking;
+      view.appendChild(foldBox("watched", "Watched folders (" + d.watched.length + ")", [
+        el("p", { className: "hint", text: "After a run, the files it wrote are looked for in these folders. " +
+          "If an output is missing from the list, add the folder it is written to." }),
+        el("table", { className: "ds-table plain watched" }, [el("tbody", {}, d.watched.map(function (w) {
+          return el("tr", {}, [el("td", { className: "mono", text: w.folder }), el("td", { className: "origin", text: w.origin })]);
+        }))]),
+        el("div", { className: "row-f" }, [add])]));
+    });
+  }
+
+  // Write the job back as jobs.toml holds it, if jobs.toml is still at
+  // `version`. Resolves to the response.
+  function putJob(jobId, version, job) {
+    return api("PUT", "/api/config/jobs/" + enc(jobId), { version: version, job: job });
+  }
+
+  async function addWatchFolder(job, button) {
+    var data = await pickOnMachine(button, "/api/pick-folder", undefined, null);
+    if (!data) { return; }
+    var folder = data.written || data.path, res;
+    try {
+      res = await api("GET", "/api/config");
+      if (res.ok && res.data) {
+        var at = indexOfJob(res.data.doc.jobs, job.job_id);
+        if (at < 0) { toast("Job " + job.name + " is no longer in jobs.toml.", "error"); return; }
+        var raw = JSON.parse(JSON.stringify(res.data.doc.jobs[at]));
+        var watch = raw.watch || [];
+        if (watch.some(function (w) { return normPath(w) === normPath(folder); })) {
+          toast(folder + " is watched already.");
+          return;
+        }
+        raw.watch = watch.concat([folder]);
+        res = await putJob(job.job_id, res.data.version, raw);
+      }
+    } catch (e) { toast("Folder not added, could not reach the server: " + e.message, "error"); return; }
+    if (!res.ok) { toast("Folder not added: " + errorText(res), "error"); return; }
+    toast(savedText("Watching " + folder + ". The next run lists the files written there.", res.data), savedKind(res.data));
+    state.outputsOpen.watched = true;
+    await refreshOutputs(job.job_id);
+  }
+
+  async function refreshOutputs(jobId) {
+    var job = jobById(jobId);
+    if (!job || state.selected !== jobId) { return; }
+    await loadOutputs(job, true);
+    renderOutputs(job);
+  }
+
+  async function deliverAgain(job, runId, button) {
+    button.disabled = true;
+    var res;
+    try { res = await api("POST", "/api/runs/" + enc(job.job_id) + "/" + enc(runId) + "/deliver"); }
+    catch (e) { button.disabled = false; toast("Deliver again: could not reach the server: " + e.message, "error"); return; }
+    if (!res.ok) { button.disabled = false; toast("Deliver again: " + errorText(res), "error"); return; }
+    toast("Delivering the outputs of " + job.name + " again.");
+    state.fastUntil = Date.now() + START_GRACE_MS;
+    refresh();
+  }
+
+  // Names of the folders the job's outputs go to, for the test install's
+  // Run confirmation; none when jobs.toml cannot be read.
+  async function deliveryTargets(jobId) {
+    try {
+      var res = await api("GET", "/api/config");
+      var jobs = res.ok && res.data ? res.data.doc.jobs : [], at = indexOfJob(jobs, jobId), seen = {};
+      return (at >= 0 ? jobs[at].outputs || [] : []).map(function (r) { return r.deliver_to; })
+        .filter(function (t) { var k = normPath(t || ""); if (!t || seen[k]) { return false; } seen[k] = true; return true; });
+    } catch (e) { return []; }
+  }
+
+  // ---- the delivery dialog
+
+  // {jobId, index, version, job, base, source, kind, writable, preview,
+  //  pending, seq, settingFolder, levels, howTouched, howChanged, told, forced,
+  //  settings, others}
+  var outEdit = null;
+  var outTimer = null;
+
+  // Open the dialog for output `index` of the job, or (index null) for a
+  // new output of the written `source` (a file or a folder).
+  async function openOutput(jobId, index, source, kind) {
+    var res;
+    try { res = await api("GET", "/api/config"); }
+    catch (e) { toast("The output cannot open: the server does not answer (" + e.message + ").", "error"); return; }
+    if (!res.ok || !res.data) { toast("The output cannot open: " + errorText(res), "error"); return; }
+    var at = indexOfJob(res.data.doc.jobs, jobId);
+    if (at < 0) { toast("Job " + jobId + " is no longer in jobs.toml.", "error"); refresh(); return; }
+    var job = res.data.doc.jobs[at], rules = job.outputs || [];
+    if (index !== null && !rules[index]) { toast("This output is no longer in jobs.toml.", "error"); refreshOutputs(jobId); return; }
+    var base = index === null ? { source: source, kind: kind } : JSON.parse(JSON.stringify(rules[index]));
+    var writable = !!res.data.writable;
+    outEdit = { jobId: jobId, index: index, version: res.data.version, job: job, base: base,
+                source: base.source || "", kind: base.kind === "folder" ? "folder" : "file", writable: writable,
+                preview: null, pending: false, seq: 0, settingFolder: base.setting_folder || null, levels: null,
+                howTouched: index !== null, howChanged: false, told: {}, forced: null };
+    var o = state.outputs && state.outputs.jobId === jobId ? state.outputs.data : null;
+
+    $("o-title").textContent = index === null ? "Deliver an output" : "Output " + (index + 1);
+    $("o-source").textContent = outEdit.kind === "folder" ? asFolder(outEdit.source) : outEdit.source;
+    $("o-date-note").textContent = "";
+    $("o-to").value = base.deliver_to || "";
+    $("o-versions").value = base.versions === "history" ? "history" : "newest";
+    var sub = $("o-subfolder");
+    clear(sub);
+    SUBFOLDER_PRESETS.concat([["Custom", ""]]).forEach(function (p) {
+      sub.appendChild(el("option", { value: p[1], text: p[0], title: p[1] || null }));
+    });
+    var preset = SUBFOLDER_PRESETS.filter(function (p) { return p[1] === base.subfolder; })[0];
+    sub.value = base.subfolder ? (preset ? preset[1] : "") : SUBFOLDER_PRESETS[0][1];
+    $("o-custom").value = base.subfolder && !preset ? base.subfolder : "";
+    $("o-date").value = base.date === "source" ? "source" : "run";
+    $("o-shift").value = base.shift ? String(base.shift) : "0";
+    $("o-unit").value = base.shift_unit || "month";
+    var how = $("o-how");
+    clear(how);
+    how.appendChild(el("option", { value: "copy", text: "Copy" }));
+    var settings = (o && o.settings) || [];
+    if (base.how && base.how !== "copy" && !settings.some(function (s) { return s.how === base.how; })) {
+      how.appendChild(el("option", { value: base.how, text: howText(base.how) }));
+    }
+    // folder settings only; the others (a Python path, a user id) on request
+    var shown = settings.filter(function (s) { return s.folder_like || s.how === base.how; });
+    shown.forEach(function (s) { how.appendChild(howOption(s)); });
+    outEdit.settings = settings;
+    outEdit.others = settings.filter(function (s) { return shown.indexOf(s) < 0; });
+    $("o-how-all").hidden = !outEdit.others.length;
+    how.value = base.how || "copy";
+    $("o-fields").disabled = !writable;
+    $("o-readonly").textContent = writable ? "" : "Read only: " + (res.data.reason || "the page cannot write jobs.toml.");
+    $("o-readonly").hidden = writable;
+    $("o-remove").hidden = index === null || !writable;
+    $("o-setting").hidden = true;
+    showResult("o-result", "");
+    syncOutputForm();
+    if (!$("output-dialog").open) { $("output-dialog").showModal(); }
+    queueOutputPreview(0);
+  }
+
+  function howOption(s) {
+    return el("option", { value: s.how, text: "setting: " + s.name + " (" + s.file + ", line " + s.line + ")" });
+  }
+
+  // Is `value` one of the select's options? (no selector built from it)
+  function hasOption(select, value) {
+    return Array.prototype.some.call(select.options, function (opt) { return opt.value === value; });
+  }
+
+  function showAllSettings() {
+    var e = outEdit;
+    if (!e) { return; }
+    e.others.forEach(function (s) { if (!hasOption($("o-how"), s.how)) { $("o-how").appendChild(howOption(s)); } });
+    e.others = [];
+    $("o-how-all").hidden = true;
+    $("o-how").focus();
+  }
+
+  function syncOutputForm() {
+    var history = $("o-versions").value === "history";
+    Array.prototype.forEach.call(document.querySelectorAll(".o-hist"), function (n) { n.hidden = !history; });
+    var custom = $("o-subfolder").value === "";
+    $("o-custom").hidden = !custom;
+    $("o-custom-hint").hidden = !custom;
+    var p = outEdit && outEdit.preview;
+    var bySource = $("o-how").value === "copy" && !!p && p.generalized.indexOf("<date>") >= 0;
+    var opt = $("o-date").querySelector('option[value="source"]');
+    opt.disabled = !bySource;
+    opt.hidden = !bySource;
+    if (!bySource && $("o-date").value === "source" && p) { $("o-date").value = "run"; }
+    $("o-shift-wrap").hidden = $("o-date").value !== "run";
+    $("o-versions-hint").textContent = history ? "Each delivery goes into its own dated subfolder."
+      : "Each delivery replaces the file of the same name.";
+    var how = $("o-how").value, chosen = ((outEdit && outEdit.settings) || []).filter(function (s) { return s.how === how; })[0];
+    $("o-how-warn").textContent = NOT_FOLDER;
+    $("o-how-warn").hidden = !chosen || chosen.folder_like;
+  }
+
+  // The rule as jobs.toml would hold it, from the dialog. Fields the
+  // dialog does not show (required) stay as they were.
+  function outputFromForm() {
+    var e = outEdit, r = {};
+    Object.keys(e.base).forEach(function (k) { r[k] = e.base[k]; });
+    ["kind", "versions", "subfolder", "date", "shift", "shift_unit", "setting_folder"].forEach(function (k) { delete r[k]; });
+    r.source = e.source;
+    if (e.kind === "folder") { r.kind = "folder"; }
+    r.deliver_to = $("o-to").value.trim();
+    if ($("o-versions").value === "history") {
+      r.versions = "history";
+      r.subfolder = $("o-subfolder").value || $("o-custom").value.trim();
+      if ($("o-date").value === "source") { r.date = "source"; }
+      else {
+        var shift = $("o-shift").value.trim();
+        if (shift && shift !== "0") { r.shift = /^-?\d+$/.test(shift) ? parseInt(shift, 10) : shift; r.shift_unit = $("o-unit").value; }
+      }
+    }
+    r.how = $("o-how").value;
+    if (r.how !== "copy" && e.settingFolder) { r.setting_folder = e.settingFolder; }
+    return r;
+  }
+
+  function queueOutputPreview(wait) {
+    if (!outEdit) { return; }
+    outEdit.pending = true;
+    syncOutputSave();
+    clearTimeout(outTimer);
+    outTimer = setTimeout(loadOutputPreview, wait === undefined ? PREVIEW_WAIT_MS : wait);
+  }
+
+  function syncOutputSave() {
+    var e = outEdit, p = e && e.preview;
+    $("o-save").disabled = !e || !e.writable || e.pending || !p || !!p.conflict || !$("o-to").value.trim()
+      || ($("o-how").value !== "copy" && !p.setting_folder);
+  }
+
+  async function loadOutputPreview() {
+    var e = outEdit;
+    if (!e) { return; }
+    var seq = ++e.seq, rule = outputFromForm();
+    if (!rule.deliver_to) { delete rule.deliver_to; }  // the target waits for a folder; the rest can be shown
+    var res;
+    try { res = await api("POST", "/api/jobs/" + enc(e.jobId) + "/outputs/preview", { rule: rule, index: e.index }); }
+    catch (err) { res = { ok: false, status: 0, data: null, text: err.message }; }
+    if (outEdit !== e || seq !== e.seq) { return; }
+    e.pending = false;
+    e.preview = res.ok ? res.data : null;
+    if (res.ok) {
+      var p = res.data, how = $("o-how").value;
+      // a new output starts the way the scripts suggest
+      if (!e.howTouched) {
+        e.howTouched = true;
+        if (p.suggested_how !== "copy" && how === "copy" && hasOption($("o-how"), p.suggested_how)) {
+          $("o-how").value = p.suggested_how;
+          e.settingFolder = null;
+          return queueOutputPreview(0);
+        }
+        if (how === "copy" && p.skipped_setting) { e.forced = p.skipped_setting; }  // say why it stays Copy
+      }
+      // a later step reads the old place: copy, once; choosing the setting again keeps it
+      if (e.howChanged && how !== "copy" && p.later_step_reads && !e.told[how]) {
+        e.told[how] = true;
+        e.forced = how;
+        e.howChanged = false;
+        $("o-how").value = "copy";
+        return queueOutputPreview(0);
+      }
+      e.howChanged = false;
+      if (how !== "copy" && !e.levels) {
+        // from the ticked file's own folder up; the proposal is preselected
+        e.levels = settingLevels(e.index === null ? e.source : p.source_path, e.kind);
+      }
+    }
+    renderOutputPreview(res);
+  }
+
+  function renderOutputPreview(res) {
+    var e = outEdit, p = e.preview, how = $("o-how").value, box = $("o-preview");
+    syncOutputForm();
+    clear(box);
+    box.classList.toggle("bad", !res.ok);
+    if (!res.ok) {
+      box.textContent = "This output cannot be saved like this: " + errorText(res);
+      $("o-setting").hidden = true;
+      $("o-how-hint").textContent = "";
+      syncOutputSave();
+      return;
+    }
+    $("o-source").textContent = e.kind === "folder" ? asFolder(p.generalized) : p.generalized;
+    $("o-date-note").textContent = p.date_note || "";
+    var o = state.outputs && state.outputs.jobId === e.jobId ? state.outputs.data : null;
+    $("o-how-hint").textContent = how !== "copy" ? ""
+      : e.forced ? FORCED_COPY + " (setting: " + e.forced.slice(e.forced.lastIndexOf(":") + 1) + ")"
+      : writtenOut(o && o.paths, p.source_path);
+
+    var setting = $("o-setting");
+    clear(setting);
+    setting.hidden = how === "copy";
+    if (how !== "copy") {
+      var name = how.slice(how.lastIndexOf(":") + 1);
+      (p.replaces_post || []).forEach(function (i) {
+        setting.appendChild(el("div", { className: "note" }, ["This replaces the check: ",
+          el("code", { text: checkText((e.job.post || [])[i]) }),
+          ". It is removed, and this output must then be written by every run."]));
+      });
+      if (p.conflict) {
+        var other = parseInt(p.conflict.replace(/^.*output /, ""), 10) - 1;
+        setting.appendChild(el("div", { className: "note blocked" }, [p.conflict + ". One setting moves everything it controls, " +
+          "so it can serve one output only. ",
+          el("button", { type: "button", className: "link-btn", text: "Change output " + (other + 1),
+            onclick: function () { openOutput(e.jobId, other); } })]));
+      }
+      if (p.setting_folder) {
+        var levels = e.levels || [], chosen = levels.filter(function (f) {
+          return normPath(f) === normPath(p.setting_folder_path);
+        })[0];
+        if (!chosen) { chosen = p.setting_folder_path; levels = [chosen].concat(levels); }
+        var pick = el("select", { "aria-label": "Folder " + name + " points to today",
+          onchange: function () { e.settingFolder = pick.value; queueOutputPreview(0); } },
+          levels.map(function (f) { return el("option", { value: f, text: f }); }));
+        pick.value = chosen;
+        setting.appendChild(el("div", { className: "ed-line" }, [el("code", { text: name }), "points to", pick, "today"]));
+        setting.appendChild(el("div", {}, [DIRECT_WRITE, el("code", { text: p.setting_folder_path }), "."]));
+        var moves = p.moves || [];
+        if (moves.length) {
+          setting.appendChild(el("div", { text: moves.length === 1 ? "This file moves too:" : "These " + moves.length + " files move too:" }));
+          setting.appendChild(el("ul", { className: "o-moves" }, moves.map(function (m) { return el("li", { text: m }); })));
+        }
+      } else {
+        setting.appendChild(el("div", { className: "note blocked", text: "Where " + name + " points today is not known. " +
+          "Run the job once, so the files it writes are seen, or choose Copy." }));
+      }
+      setting.appendChild(el("div", { className: "hint", text: LATER_READS }));
+    }
+
+    if (!$("o-to").value.trim()) {
+      box.appendChild(el("span", { text: "Choose the folder to deliver to." }));
+    } else if (p.target === null) {
+      box.appendChild(el("span", { text: "Each file goes into the subfolder of the date in its source folder." }));
+    } else {
+      var adds = how !== "copy" && p.setting_folder && (p.moves || []).some(function (m) {
+        return normPath(folderOf(m)) !== normPath(p.setting_folder_path);
+      });
+      box.appendChild(el("b", { text: "Next delivery: " }));
+      box.appendChild(el("code", { text: p.target }));
+      if (adds) { box.appendChild(document.createTextNode(" (the script adds its own subfolders)")); }
+    }
+    syncOutputSave();
+  }
+
+  async function pickOutputFolder() {
+    var data = await pickOnMachine($("o-to-pick"), "/api/pick-folder", undefined, "o-result");
+    if (!data || !outEdit) { return; }
+    showResult("o-result", "");
+    $("o-to").value = data.written || data.path;
+    queueOutputPreview(0);
+  }
+
+  async function saveOutput(ev) {
+    ev.preventDefault();
+    var e = outEdit;
+    if (!e || !e.preview || !e.writable || e.pending) { return; }
+    var p = e.preview, rule = outputFromForm();
+    rule.source = p.generalized;  // dates in the path match any date; {projects} kept
+    var job = JSON.parse(JSON.stringify(e.job));
+    if (rule.how !== "copy") {
+      rule.setting_folder = p.setting_folder;
+      var drop = p.replaces_post || [];
+      if (drop.length) {  // the rule checks the output from now on
+        job.post = (job.post || []).filter(function (c, i) { return drop.indexOf(i) < 0; });
+        if (!job.post.length) { delete job.post; }
+        rule.required = true;
+      }
+    }
+    var outputs = (job.outputs || []).slice();
+    if (e.index === null) { outputs.push(rule); } else { outputs[e.index] = rule; }
+    job.outputs = outputs;
+    var number = e.index === null ? outputs.length : e.index + 1, res;
+    try { res = await busy($("o-save"), function () { return putJob(e.jobId, e.version, job); }); }
+    catch (err) { formError("output-dialog", "o-result", "Output not saved, could not reach the server: " + err.message); return; }
+    if (!res.ok) {
+      if (res.status === 409 && errorText(res).indexOf(STALE_HINT) >= 0 && $("output-dialog").open) {
+        staleBox("o-result", "Output", errorText(res), function () { openOutput(e.jobId, e.index, e.base.source, e.kind); });
+        return;
+      }
+      formError("output-dialog", "o-result", "Output not saved: " + errorText(res));
+      return;
+    }
+    $("output-dialog").close();
+    toast(savedText("Saved output " + number + ". It is delivered from the next run.", res.data), savedKind(res.data));
+    await refreshOutputs(e.jobId);
+    refresh();
+  }
+
+  async function removeOutput() {
+    var e = outEdit;
+    if (!e || e.index === null) { return; }
+    var yes = await ask({ title: "Remove output " + (e.index + 1) + "?",
+      text: "From the next run, " + (e.base.source || "this output") + " is no longer delivered. " +
+        "Files delivered so far stay where they are.", confirm: "Remove output", danger: true });
+    if (!yes) { return; }
+    var job = JSON.parse(JSON.stringify(e.job)), res;
+    job.outputs.splice(e.index, 1);
+    if (!job.outputs.length) { delete job.outputs; }
+    try { res = await putJob(e.jobId, e.version, job); }
+    catch (err) { formError("output-dialog", "o-result", "Output not removed, could not reach the server: " + err.message); return; }
+    if (!res.ok) { formError("output-dialog", "o-result", "Output not removed: " + errorText(res)); return; }
+    $("output-dialog").close();
+    toast(savedText("Removed output " + (e.index + 1) + ".", res.data), savedKind(res.data));
+    await refreshOutputs(e.jobId);
+  }
+
   // ------------------------------------------------------------ actions
 
   var TEST_RUN_TEXT = "This runs the real commands against the real project folders. " +
@@ -8182,9 +10537,10 @@ kbd {
   // Run from a click or a key: a test install asks first, as its commands are real.
   async function runJob(jobId) {
     if (state.testInstall) {
-      var job = jobById(jobId);
+      var job = jobById(jobId), text = TEST_RUN_TEXT, targets = await deliveryTargets(jobId);
+      if (targets.length) { text += " Outputs are delivered to: " + targets.join(", ") + "."; }
       var yes = await ask({ title: "Run " + (job ? job.name : jobId) + " in the test install?",
-        text: TEST_RUN_TEXT, confirm: "Run" });
+        text: text, confirm: "Run" });
       if (!yes) { return; }
     }
     return startRun(jobId);
@@ -9033,7 +11389,7 @@ kbd {
   // ---- file and folder dialogs on the machine
 
   function syncPickButtons() {
-    ["j-cwd-pick", "j-add-py", "j-add-ps1"].forEach(function (id) { $(id).disabled = picking; });
+    ["j-cwd-pick", "j-add-py", "j-add-ps1", "o-to-pick"].forEach(function (id) { $(id).disabled = picking; });
     $("add-job").disabled = addBlocked || picking;
     $("add-any-job").disabled = addBlocked;
   }
@@ -9054,7 +11410,7 @@ kbd {
     syncPickButtons();
     if (res && !res.ok) { problem = "Dialog: " + errorText(res); }
     if (problem) {
-      if (failId) { formError("job-dialog", failId, problem); } else { toast(problem, "error"); }
+      if (failId) { formError($(failId).closest("dialog").id, failId, problem); } else { toast(problem, "error"); }
       return null;
     }
     return res.data && !res.data.cancelled ? res.data : null;
@@ -9281,7 +11637,7 @@ kbd {
     state.editing = jobId;
     optionCache = {};  // the scripts may have changed since the editor was last open
     editor = { id: jobId, schedule: raw.schedule === undefined ? "manual" : raw.schedule, schedOpen: false,
-               monthly: null, idTouched: false };
+               monthly: null, idTouched: false, raw: raw };
     $("j-title").textContent = jobId ? "Edit " + (raw.name || jobId) : "Add job";
     $("j-name").value = raw.name || "";
     $("j-id").hidden = !!jobId;
@@ -9369,6 +11725,10 @@ kbd {
     if (text) { job.follow_up = text; }
     text = $("j-notes").value.replace(/\s+$/, "");
     if (text.trim()) { job.notes = text; }
+    // set on the page's Outputs section, not in this form: keep them
+    var raw = editor.raw || {};
+    if (raw.outputs) { job.outputs = raw.outputs; }
+    if (raw.watch) { job.watch = raw.watch; }
     return job;
   }
 
@@ -9628,6 +11988,26 @@ kbd {
   });
   $("job-dialog").addEventListener("close", function () { state.editing = null; editor = null; formSteps = []; });
   $("jobform").addEventListener("submit", saveJob);
+  $("outputform").addEventListener("submit", saveOutput);
+  $("output-dialog").addEventListener("close", function () { outEdit = null; clearTimeout(outTimer); });
+  $("o-to").addEventListener("input", function () { queueOutputPreview(); });
+  $("o-to-pick").addEventListener("click", pickOutputFolder);
+  ["o-versions", "o-subfolder", "o-date", "o-unit"].forEach(function (id) {
+    $(id).addEventListener("change", function () { syncOutputForm(); queueOutputPreview(0); });
+  });
+  ["o-custom", "o-shift"].forEach(function (id) { $(id).addEventListener("input", function () { queueOutputPreview(); }); });
+  $("o-how").addEventListener("change", function () {
+    var e = outEdit, how = $("o-how").value;
+    if (!e) { return; }
+    e.howChanged = true;
+    e.forced = null;
+    e.settingFolder = how === e.base.how ? e.base.setting_folder || null : null;
+    e.levels = null;
+    syncOutputForm();
+    queueOutputPreview(0);
+  });
+  $("o-how-all").addEventListener("click", showAllSettings);
+  $("o-remove").addEventListener("click", removeOutput);
   $("c-ok").addEventListener("click", function () { $("confirm-dialog").close("ok"); });
   $("c-cancel").addEventListener("click", function () { $("confirm-dialog").close(""); });
   $("confirm-dialog").addEventListener("close", function () {
@@ -15965,6 +18345,309 @@ BINARY['control_center/static/guide/img/shot-12-add-job.png'] = (
     "RXmF5bbXV+QlXhxul5qGxjbi/b9e5uSjFiZaL43FapW7NHVXE14vA3i38+4vuPz4It7tBOAJyHfx"
     "ni9+Qj4A8KsGACAf5AMA8gEA+SAfAJAPAMgH+QDkw5+LB4AwUAoGSgEAAAAAAAAAAAAAAAAAAAAA"
     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPDc8P8D4KLcrkeIVxMAAAAASUVORK5CYII="
+)
+
+BINARY['control_center/static/guide/img/shot-13-outputs.png'] = (
+    "iVBORw0KGgoAAAANSUhEUgAAAnwAAAIkCAMAAACz7gb+AAADAFBMVEX//////v7+/v7//f39/f3/"
+    "+/v8/Pz7+/v/+vr6+vr6+vn++fn5+fn5+fj4+Pj4+Pf49/X39/f+8/P29vb29fX19fX19PT09PT0"
+    "9PP08/Pz8/Py8vL08fDw8PDw8O/v7+/u7u7u7u3t7e3t7Ovs7Oz96+vs6+js6+Tr6+vt6ubq6ujp"
+    "6enp6OTo6Ofq5uTm5ubm5eDl5eXl5eHk5OTj4+Pk4+Di4uDh4eHg4ODh4N3f397f3tnd3dvc3Nrm"
+    "2Nbb2tja2tra2dXZ2NTY2NjX19fY19TV1dXW1dLV1NDT09PU1NDR0dHS0c7R0M7Pz8/Ozs7PzsrN"
+    "zMrPy7/My8XMyrzLysnrxcPJyMbIyMfHxsXGxcHFxMPDw8LCwr/Bwb+/v76/vru8vLy+vbjIure6"
+    "ube5ubi4t7e3trO1tbG0tLSzs7O0s6+0s66ysrCxsbGysayvr631m5uurautrq6trKesq6urqqWq"
+    "qaipqKWop6OmpqSlpJ+jo6OjoqChoaCgn5yenp2dnZmcnJydm5abm5uamZWYmJeXl5eYl5GWlY6V"
+    "lZWUlJSVlI6Uk46TkYuSkpGRkI2RkIaRj4mPj4+PjomOjYmOjYOrioWNjIWMi4mLioeJiYmKiIGJ"
+    "h4CHh4eHhoKGhYCFhIGEg4CDgnqCgYGBgHyCgHiAf3p9fX1/fXd9fHh8enJ6enqednB5eXd4eHd2"
+    "dnZ1dXRzc3JxcXFwcHBvb29ubm1ra2vvXFzsPT2EXV1oaGdmZmZlZWRkZGNiYmJgYGBfX15eXl1a"
+    "XVxcXFtaWlpZWVlYV1dWVlVUVFRTU1NSUlFQUFBPT09NTU1MTExLS0tKSklHR0dGRkVERERDQ0JB"
+    "QUFAQEBAQD4+Pj07Ozo4ODg1NTQyMjIwMC8tLSwrKiopKSgnJyboFxfmAwPmAAAlJSUiIiIhISAf"
+    "Hx8eHh4dHRwbGxsaGhoZGRgXFxcWFhUUFBQTEhIQEBAODg4NDQ0MDAwLCwsJCQkHBwcGBgUEBAQD"
+    "AwMCAgIBAQEAAADsPZ8UAAA/OklEQVR42u2dC1QUV7qo/9OX032ZQziHEA4ZWAzEIas9QRZyNQMC"
+    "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"
+    "4EszcDWd7n+Gai3p8Xqhg961jq5Y0jhjA0syPrPmMq2JWbJI7fco37jJ53ifZfNm9t9avnzluvnS"
+    "DHawfY5KvmpydWf2dijnCvI59tc/riD1avHy5avXzWyi19Kxr+5RmWaHQ5pKC7tFO4UGlXCNhZKP"
+    "v3fje38m2ZSmfDM7SDNsRl/d6r/Wlkn33RZ6u8205ONu2Tyax8vn+Hif9G/XSEuU39LyxrNq+biS"
+    "b620PoMr+T7sIhng5eNy8rcyvuRTrjXzDv+r2NK1kU7KnqyTfnOX5KHs2gzuZ0Ll+xvKN27ySfcT"
+    "+aTFbPLOmvvztjyt/yt7UerIdh2jBdcxtuqLS2yHcq7yVksZyx6UzrzV9ce9d6qknHykgmb3SqUP"
+    "+/k235+WfvNwn1Td5lPWbnyb78eCRVLHLaQ57zjz76ymfNK/1pA/rV3SDU8zpHO7/vyhdOlars2X"
+    "U8JtpYIUl8fuOq6vbJlBFp0xv4zIt5JUkpV/0ZDvbzMOktIvpW3p3IoK6czuLdLtT9Xyreta7VhB"
+    "Mqxc6yDfHljfvW/u3LlS6b7uxTPrSeFYWLdo7lzSAW8/M3N1/3J1Ae74x05HRzotKHWcifKNgXyk"
+    "DZcnnV/2lG3dPudW38oZ9eTeX/EgSyvRmbkDbNXtDmGu6j7ffraPXIJ1zeyTuo8F+fawXeRqKDsc"
+    "bFcdd0dGJZ/Qrlf2dp+0PyRNtILuzitNWvI5dpPKsYw4009qzY03H97u2iPNqLnTdZ+/p7ux60Py"
+    "e3jSlkM8mV/f2fM3It++h20d1Y5q+e7+2MX1div6e5qJNn9+cLepQC2fNH+gK59kWLmW0BPK5FoQ"
+    "pBi92Nv9oyP57VHIWr4dXU+z1adrL00mjdUsOs1B+cbu8dqcRVrPPuZop2rPFVDfh1ifzGY9N6Pz"
+    "Hq7V+Cbc4HN0HLrYGa1b0B8v5SrIGUuVd4Xrj2vOnTn0Rp5w15hPn8ffBpz58ZA8z9VYS3UPSJ2z"
+    "Ice51BGr11f92W4Pe3/+zzxXmP8i25mz9vlPxpaPbbYXL32RpfKaOWpQt1dTvu1bXuMm0LrPOTag"
+    "bvhWC4LyISgfyoegfAjKh/IhKB+C8qF8CMqHoHwIgvIhKB+CoHwIyocgKB+C8iEIyoegfAiC8iEo"
+    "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"
+    "Bsr3Bsjn7olvtaB8+EoVyofyoXwIyofy"
+    "oXwoH8o3VfaMw2UADpcBkzRcBg4UBDhQ0GQNFIQgCIIgCIIgCIIgCIIgCIIgCIIgCIIgCIIgCIIg"
+    "CIIgCIIgCIIgCIIgCDIF+f81Su4X2/SR9QAAAABJRU5ErkJggg=="
 )
 
 

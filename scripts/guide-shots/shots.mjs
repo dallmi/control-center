@@ -1,6 +1,7 @@
 // Takes the user guide screenshots from a staged, invented Control Center.
 // Run: npm install && npx playwright install chromium && npm run shots
 // Output: ../../control_center/static/guide/img/shot-NN-slug.png
+// Only some: npm run shots -- 13 (the numbers NN to take; the others stay as they are)
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, mkdirSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,6 +14,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "..", "..");
 const OUT = join(ROOT, "control_center", "static", "guide", "img");
 const NOW = "2026-12-02T10:30:00";
+const ONLY = process.argv.slice(2).map((n) => "shot-" + String(n).padStart(2, "0") + "-");
+const wanted = (name) => !ONLY.length || ONLY.some((p) => name.startsWith(p));
 
 function freePort() {
   return new Promise((ok, fail) => {
@@ -45,7 +48,7 @@ async function main() {
   mkdirSync(OUT, { recursive: true });
   // a renamed or dropped shot must not linger from an earlier capture
   for (const f of readdirSync(OUT)) {
-    if (/^shot-.*\.png$/.test(f)) rmSync(join(OUT, f));
+    if (/^shot-.*\.png$/.test(f) && wanted(f)) rmSync(join(OUT, f));
   }
   const folder = mkdtempSync(join(tmpdir(), "cc-guide-"));
   const port = await freePort();
@@ -66,6 +69,7 @@ async function main() {
     });
     const page = await ctx.newPage();
     const shot = async (name, target) => {
+      if (!wanted(name)) return;
       const path = join(OUT, name);
       if (target) await target.screenshot({ path });
       else await page.screenshot({ path });
@@ -73,6 +77,7 @@ async function main() {
     };
     // element crop with a little air around it, kept inside the viewport
     const padded = async (name, locator, pad = 4) => {
+      if (!wanted(name)) return;
       await locator.scrollIntoViewIfNeeded();
       const b = await locator.boundingBox();
       const x = Math.max(0, b.x - pad), y = Math.max(0, b.y - pad);
@@ -84,6 +89,7 @@ async function main() {
     // the open job's panel from its title to the end of the log, taken
     // beyond the viewport so title, buttons and log are all in the picture
     const detailShot = async (name) => {
+      if (!wanted(name)) return;
       const b = await page.evaluate(() => {
         const d = document.getElementById("d-title").getBoundingClientRect();
         const r = document.getElementById("run-view").getBoundingClientRect();
@@ -162,6 +168,17 @@ async function main() {
     await page.click("#add-any-job");
     await page.waitForSelector("#job-dialog[open]");
     await padded("shot-12-add-job.png", page.locator("#job-dialog"), -2);
+
+    // 13 delivery dialog of an output that keeps history
+    if (wanted("shot-13-")) {
+      await open("#job=web_analytics_monthly");
+      await page.waitForSelector("#d-title:not(:empty)");
+      await page.waitForSelector("#outputs-view tbody tr");
+      await page.locator("#outputs-view tbody tr").first().click();
+      await page.waitForSelector("#output-dialog[open]");
+      await page.waitForFunction(() => document.getElementById("o-preview").textContent.includes("Next delivery"));
+      await padded("shot-13-outputs.png", page.locator("#output-dialog"), -2);
+    }
   } finally {
     if (browser) await browser.close();
     cleanup();

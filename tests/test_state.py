@@ -293,6 +293,20 @@ def test_record_periods_roundtrip_and_legacy_none(tmp_path):
     assert RunRecord.from_dict(rec.to_dict()).periods == []
 
 
+def test_record_deliveries_roundtrip_and_legacy_empty(tmp_path):
+    store, _ = make_store(tmp_path)
+    rec = store.new_run("job", "manual", ["a"], 1, T0)
+    assert rec.deliveries == []
+    item = {"rule": 0, "status": "failed", "target": "T", "files": 0,
+            "reason": "delivery folder missing: T"}
+    rec.deliveries = [item]
+    store.save(rec)
+    assert store.get("job", rec.run_id, T0).deliveries == [item]
+    old = rec.to_dict()
+    del old["deliveries"]  # a record written before the field existed
+    assert RunRecord.from_dict(old).deliveries == []
+
+
 def test_hash_cache_persists_after_flush(tmp_path):
     store, _ = make_store(tmp_path)
     cache = store.hash_cache()
@@ -441,3 +455,35 @@ def test_history_skips_broken_lines(tmp_path):
     store.append_history(finished(store, "job", T0 + timedelta(hours=1)))
     assert len(store.history("job")) == 2
     assert store.history("nope") == []
+
+
+def test_written_round_trip_and_prune(tmp_path):
+    from control_center.delivery import Written
+    store, _ = make_store(tmp_path)
+    assert store.read_written("job", "nope") is None
+    w = Written([{"path": "D:/x/a.csv", "size": 3, "mtime": "2026-03-02T09:00:00"}],
+                "cap")
+    ids = []
+    for i in range(KEEP_RUNS + 2):
+        rec = store.new_run("job", "auto", [], 1, T0 + timedelta(minutes=i))
+        rec.outcome = "succeeded"
+        store.write_written("job", rec.run_id, w)
+        store.save(rec)
+        ids.append(rec.run_id)
+    assert store.read_written("job", ids[-1]) == w
+    assert store.read_written("job", ids[0]) is None
+    assert not store._written_path("job", ids[0]).exists()
+
+
+def test_written_keeps_unreachable_folders_and_legacy_is_empty(tmp_path):
+    import json
+    from control_center.delivery import Written
+    store, _ = make_store(tmp_path)
+    w = Written([], "unreachable: Q:/Team", ["Q:/Team"])
+    store.write_written("job", "r1", w)
+    assert store.read_written("job", "r1") == w
+    path = store._written_path("job", "r1")
+    data = json.loads(path.read_text())
+    del data["unreachable"]  # a list written before the field existed
+    path.write_text(json.dumps(data))
+    assert store.read_written("job", "r1").unreachable == []

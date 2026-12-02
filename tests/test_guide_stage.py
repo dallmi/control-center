@@ -212,3 +212,19 @@ def test_log_timings_match_recorded_step_durations(tmp_path):
             assert d == sec
             checked += 1
     assert checked > 20
+
+
+def test_stage_has_a_delivery_that_failed_and_one_that_worked(tmp_path):
+    folder = _stage(tmp_path)
+    cfg = load_config(folder / "jobs.toml", env=ENV)
+    job = cfg.job("web_analytics_monthly")
+    assert job.outputs and job.outputs[0].versions == "history"
+    recs = [r for r in _records(folder) if r["deliveries"]]
+    statuses = {d["status"] for r in recs for d in r["deliveries"]}
+    assert {"delivered", "failed"} <= statuses
+    latest = max((r for r in recs if r["job_id"] == "web_analytics_monthly"),
+                 key=lambda r: r["started"])
+    assert latest["outcome"] == "succeeded"
+    store_dir = folder / "state" / "written" / "web_analytics_monthly"
+    assert (store_dir / f"{latest['run_id']}.json").exists()
+    assert "D:\\Team" in (folder / "jobs.toml").read_text(encoding="utf-8")

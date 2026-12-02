@@ -14,13 +14,22 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from control_center import config_doc, script_args
 from control_center.config import (
-    Config, ConfigError, Schedule, _decode, _schedule_table, expand,
-    is_page_owned, load_config, parse_schedule, placeholder_context,
+    BRACE_RE, HOW_RE, Config, ConfigError, Schedule, _decode, _schedule_table,
+    expand,
+    is_page_owned, load_config, load_output_rule, parse_schedule,
+    placeholder_context,
 )
 from control_center.config_doc import Doc, VersionConflict
+from control_center.checks import _resolve
+from control_center.delivery import (
+    _below, _contains, _parts, failed_rules, item_rules, later_step_reads,
+    propose_setting_folder, setting_value, watched_folders,
+)
+from control_center.outputs import date_width, generalize, match, target_folder
 from control_center.periods import next_attempt
 from control_center.platform import PICK_FILTERS, Platform
 from control_center.scheduler import sync_job, sync_remind
+from control_center.script_scan import ScanResult, scan_job
 from control_center.state import StateStore, machine_id
 from control_center.status import (
     UPCOMING_DAYS, duration_stats, job_statuses, schedule_text,
@@ -44,6 +53,7 @@ NOT_CONVERTED = ("jobs.toml has not been converted yet - restart serve to "
                  "convert it")
 STALE_VERSION = ("jobs.toml changed on disk since the page read it - reload "
                  "and apply your change again.")
+BRACES = "This path contains { or } and cannot be used for an output."
 
 
 class _Reply(Exception):
@@ -247,6 +257,9 @@ class _Handler(BaseHTTPRequestHandler):
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "runs":
                 return self._job_runs(segs[2])
+            if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
+                    and segs[3] == "outputs":
+                return self._outputs(segs[2])
             if len(segs) == 4 and segs[:2] == ["api", "runs"]:
                 return self._run_detail(segs[2], segs[3], query)
             if len(segs) == 5 and segs[:2] == ["api", "runs"] \
@@ -256,9 +269,15 @@ class _Handler(BaseHTTPRequestHandler):
             if len(segs) == 4 and segs[:2] == ["api", "jobs"] \
                     and segs[3] == "run":
                 return self._start(segs[2])
+            if len(segs) == 5 and segs[:2] == ["api", "jobs"] \
+                    and segs[3:] == ["outputs", "preview"]:
+                return self._outputs_preview(segs[2])
             if len(segs) == 5 and segs[:2] == ["api", "runs"] \
                     and segs[4] == "cancel":
                 return self._cancel(segs[2], segs[3])
+            if len(segs) == 5 and segs[:2] == ["api", "runs"] \
+                    and segs[4] == "deliver":
+                return self._deliver_again(segs[2], segs[3])
             if segs == ["api", "pick-file"]:
                 return self._pick_file(query.get("multiple") == ["1"],
                                        query.get("kind", ["py"])[0])
@@ -333,6 +352,166 @@ class _Handler(BaseHTTPRequestHandler):
         return {"runs": [r.to_dict() for r in runs],
                 "durations": duration_stats(store.history(job_id))}
 
+    def _scan(self, job) -> ScanResult:
+        """What the job's scripts offer; an unreadable scan offers nothing."""
+        try:
+            return scan_job(job)
+        except Exception:
+            return ScanResult((), ())
+
+    def _latest_written(self, job_id: str):
+        """(run, written) of the newest run that kept a written list."""
+        store = self.server.store
+        for rec in store.runs(job_id, self.server.now()):
+            written = store.read_written(job_id, rec.run_id)
+            if written is not None:
+                return rec, written
+        return None, None
+
+    def _outputs(self, job_id: str) -> dict:
+        """What the job's scripts offer and what its latest run wrote, for
+        the delivery dialog."""
+        job = self._require_job(job_id).job(job_id)
+        scan = self._scan(job)
+        rec, written = self._latest_written(job_id)
+        items: dict[int, dict] = {}
+        for r, d in item_rules(job, rec.deliveries if rec else []):
+            items.setdefault(r, d)
+        rules = []
+        for i, rule in enumerate(job.outputs):
+            d = items.get(i)
+            rules.append({"index": i,
+                          "status": d.get("status") if d else None,
+                          "target": d.get("target") if d else None,
+                          "reason": d.get("reason") if d else None,
+                          # expanded, for the page to match written paths
+                          "source": rule.source,
+                          "setting_folder": (str(rule.setting_folder)
+                                             if rule.setting_folder else None)})
+        settings = sorted(scan.settings, key=lambda s: not s.folder_like)
+        return {
+            "run_id": rec.run_id if rec else None,
+            "written": written.entries if written else [],
+            "incomplete": written.incomplete if written else None,
+            "watched": [{"folder": str(f), "origin": o}
+                        for f, o in watched_folders(job, scan)],
+            "settings": [{"how": s.how, "name": s.name, "default": s.default,
+                          "file": s.file, "line": s.line,
+                          "folder_like": s.folder_like} for s in settings],
+            "paths": [{"folder": p.folder, "file": p.file, "line": p.line}
+                      for p in scan.paths],
+            "rules": rules,
+        }
+
+    def _outputs_preview(self, job_id: str) -> dict:
+        """What a rule, as the page would save it, would do: its target,
+        what a setting would move, and what it would disturb."""
+        cfg = self._require_job(job_id)
+        job = cfg.job(job_id)
+        body = self._body_json()
+        raw, index = body.get("rule"), body.get("index")
+        if not isinstance(raw, dict):
+            raise _error(400, "rule must be an object")
+        if index is not None and (isinstance(index, bool)
+                                  or not isinstance(index, int)):
+            raise _error(400, "index must be a number or null")
+        ctx = placeholder_context(cfg.settings)
+        if isinstance(raw.get("source"), str):  # as the page would save it
+            known = BRACE_RE.sub(
+                lambda m: "" if m.group(1) in ctx else m.group(0),
+                raw["source"])
+            if "{" in known or "}" in known:
+                raise _error(400, BRACES)
+            raw = dict(raw, source=generalize(raw["source"]))
+        to = raw.get("deliver_to")
+        no_target = to is None or (isinstance(to, str) and not to.strip())
+        if no_target:  # not chosen yet: the rest can still be shown
+            raw = dict(raw, deliver_to=self.server.app_dir.resolve().anchor)
+        try:
+            rule = load_output_rule(raw, frozenset(s.name for s in job.steps),
+                                    ctx, os.environ)
+        except ConfigError as e:
+            raise _error(400, str(e))
+        scan = self._scan(job)
+        _, written = self._latest_written(job_id)
+        entries = written.entries if written else []
+        setting = next((s for s in scan.settings if s.how == rule.how), None)
+
+        folder = step = None
+        if rule.how != "copy":
+            folder = rule.setting_folder
+            if folder is None and setting is not None:
+                value = setting_value(job, setting)
+                folder = Path(value) if value else None
+            if folder is None and entries:
+                inside = [f for f, _ in watched_folders(job, scan)
+                          if _contains(f, rule.source)]
+                if inside:
+                    found_in = max(inside, key=lambda f: len(_parts(f)))
+                    if any(_below(e["path"], found_in) for e in entries):
+                        folder = propose_setting_folder(
+                            written, rule.source, rule.kind, found_in)
+            m = HOW_RE.fullmatch(rule.how)
+            if rule.how.startswith("option:"):
+                step = next((i for i, s in enumerate(job.steps)
+                             if s.name == m.group(1)), None)
+            elif setting is not None:
+                step = setting.step
+        reads = (folder is not None and step is not None
+                 and later_step_reads(job, scan, step, folder))
+        moves = ([e["path"] for e in entries if _contains(folder, e["path"])
+                  and _parts(e["path"]) != _parts(folder)]
+                 if folder is not None else [])
+        replaces = ([i for i, c in enumerate(job.post)
+                     if _contains(folder, _resolve(c.target, job.cwd))]
+                    if folder is not None else [])
+        conflict = None
+        if rule.how != "copy":
+            other = next((i for i, o in enumerate(job.outputs)
+                          if i != index and o.how == rule.how), None)
+            if other is not None:
+                conflict = f"{rule.how} is already used by output {other + 1}"
+        target = None
+        if rule.versions == "history" and rule.date == "source":
+            whens = [mt.when for e in entries
+                     if (mt := match(rule, e["path"])) and mt.when]
+            if whens:
+                target = target_folder(rule, self.server.now(), max(whens))
+        else:
+            target = target_folder(rule, self.server.now(), None)
+        if no_target:
+            target = None
+        # the setting a later step's reading kept from being suggested
+        suggested, skipped = "copy", rule.how if reads else None
+        if not reads:
+            for s in scan.settings:
+                value = setting_value(job, s)
+                if not (value and _contains(value, rule.source)):
+                    continue
+                if later_step_reads(job, scan, s.step, Path(value)):
+                    skipped = s.how
+                else:
+                    suggested = s.how
+                break
+
+        def stored(path) -> str:  # as jobs.toml holds it: {projects}\...
+            return config_doc.written_path(str(path), None, cfg.settings,
+                                           os.environ)
+
+        source = generalize(rule.source)
+        return {"target": str(target) if target is not None else None,
+                "generalized": stored(source), "source_path": source,
+                "date_note": (f"matches each {w}'s folder"
+                              if (w := date_width(body["rule"]["source"]))
+                              else None),
+                "setting_folder": (stored(folder) if folder is not None
+                                   else None),
+                "setting_folder_path": (str(folder) if folder is not None
+                                        else None),
+                "moves": moves, "later_step_reads": reads,
+                "replaces_post": replaces, "conflict": conflict,
+                "suggested_how": suggested, "skipped_setting": skipped}
+
     def _run_detail(self, job_id: str, run_id: str, query: dict) -> dict:
         store = self.server.store
         try:
@@ -365,9 +544,17 @@ class _Handler(BaseHTTPRequestHandler):
     def _start(self, job_id: str) -> dict:
         srv = self.server
         job = self._require_job(job_id).job(job_id)
-        # Probe the locks the runner will take, so a busy job or group gets
-        # a visible 409 instead of a runner that quietly does nothing.
-        probes = [(job_id, f"job '{job_id}' is already running")]
+        self._probe_locks(job)
+        srv.platform.spawn_detached(
+            [sys.executable, "-m", "control_center", "run", job_id,
+             "--trigger", "manual"], srv.app_dir)
+        raise _Reply(202, {"started": True})
+
+    def _probe_locks(self, job) -> None:
+        """Probe the locks the runner will take, so a busy job or group gets
+        a visible 409 instead of a runner that quietly does nothing."""
+        srv = self.server
+        probes = [(job.id, f"job '{job.id}' is already running")]
         if job.group:
             probes.append((f"group-{job.group}",
                            f"another {job.group} job is running"))
@@ -376,9 +563,21 @@ class _Handler(BaseHTTPRequestHandler):
             if lock is None:
                 raise _error(409, message)
             lock.release()  # the runner takes the real lock
+
+    def _deliver_again(self, job_id: str, run_id: str) -> dict:
+        srv = self.server
+        job = self._require_job(job_id).job(job_id)
+        try:
+            rec = srv.store.get(job_id, run_id, srv.now())
+        except FileNotFoundError:
+            raise _error(404, "unknown run")
+        if not failed_rules(job, rec.deliveries) \
+                or srv.store.read_written(job_id, run_id) is None:
+            raise _error(400, "nothing to deliver again")
+        self._probe_locks(job)
         srv.platform.spawn_detached(
-            [sys.executable, "-m", "control_center", "run", job_id,
-             "--trigger", "manual"], srv.app_dir)
+            [sys.executable, "-m", "control_center", "deliver", job_id,
+             run_id], srv.app_dir)
         raise _Reply(202, {"started": True})
 
     def _cancel(self, job_id: str, run_id: str) -> dict:

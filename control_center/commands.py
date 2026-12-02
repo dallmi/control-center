@@ -92,8 +92,10 @@ def path_activation(settings: Settings) -> list[str]:
 
 
 def step_env(job: Job, base: Mapping[str, str],
-             settings: Settings | None = None) -> dict[str, str]:
-    """Environment for a step process.
+             settings: Settings | None = None,
+             overrides: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for a step process; `overrides` (an output rule's
+    setting for this run) win over the job's vars.
 
     When the conda installation has no activation script but the
     environment's python exists (environments stored apart from the conda
@@ -108,6 +110,7 @@ def step_env(job: Job, base: Mapping[str, str],
         env["CONDA_PREFIX"] = str(settings.conda_python.parent)
         env["CONDA_DEFAULT_ENV"] = settings.conda_env
     env.update(job.vars)
+    env.update(overrides or {})
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     return env

@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT))
 from control_center.__main__ import main as cc_main  # noqa: E402
 from control_center.config import load_config  # noqa: E402
 from control_center.config_doc import read_doc, render  # noqa: E402
+from control_center.outputs import rule_key  # noqa: E402
 from control_center.periods import is_business_day, nth_business_day  # noqa: E402
 from control_center.platform import current_platform  # noqa: E402
 from control_center.state import StateStore, machine_id  # noqa: E402
@@ -58,6 +59,27 @@ if a.fail:
     print("ConnectionError: source system did not answer", file=sys.stderr)
     sys.exit(1)
 print(f"{a.label}: done")
+'''
+
+# Two report scripts with an output each. One writes into a fixed folder, so
+# its output can only be copied; the other reads its folder from the
+# environment, so the page can offer to redirect it (a setting).
+EXPORT_COPY = '''"""Demo step: writes one CSV into the output folder next to it."""
+from pathlib import Path
+
+out = Path(__file__).resolve().parent / "output"
+out.mkdir(exist_ok=True)
+(out / "video_report.csv").write_text("month,views\\n2026-11,1200\\n")
+print("report written")
+'''
+EXPORT_SETTING = '''"""Demo step: writes one CSV into REPORT_DIR (default: the output folder)."""
+import os
+from pathlib import Path
+
+out = Path(os.environ.get("REPORT_DIR") or Path(__file__).resolve().parent / "output")
+out.mkdir(parents=True, exist_ok=True)
+(out / "headcount.csv").write_text("team,people\\nAnalytics,12\\n")
+print("snapshot written to", out)
 '''
 
 # The configured jobs in the former hand-written layout. The default demo
@@ -123,7 +145,11 @@ period   = 'month'
 schedule = {{ business_day = 3, times = ['06:00'] }}
 steps = [
   {{ name = 'Fetch video metrics', cmd = 'step.py --seconds 8 --lines 10 --label fetch' }},
-  {{ name = 'Build report',        cmd = 'step.py --seconds 3 --label report' }},
+  {{ name = 'Build report',        cmd = 'export_copy.py' }},
+]
+# a copy rule: the script writes where it always has, the page copies it on
+outputs = [
+  {{ source = '{{projects}}/brightcove/output/video_report.csv', deliver_to = '{{projects}}/shared/brightcove', versions = 'history', subfolder = '{{YYYY}}_{{MM}}', shift = -1 }},
 ]
 
 [[job]]
@@ -157,8 +183,12 @@ cwd      = '{{projects}}/headcount'
 period   = 'day'
 schedule = {{ days = 'business', times = ['16:30'] }}
 steps = [
-  {{ name = 'Snapshot', cmd = 'step.py --seconds 6 --lines 8 --label snapshot' }},
+  {{ name = 'Snapshot', cmd = 'export_setting.py' }},
   {{ name = 'Publish',  cmd = 'step.py --seconds 2 --label publish' }},
+]
+# a setting rule: the script writes straight into the delivery folder
+outputs = [
+  {{ source = '{{projects}}/headcount/output/headcount.csv', deliver_to = '{{projects}}/shared/headcount', how = 'env:REPORT_DIR', setting_folder = '{{projects}}/headcount/output' }},
 ]
 """
 
@@ -248,6 +278,13 @@ def write_app(target: Path, port: int, today, old_layout: bool = False) -> None:
         (projects / name).mkdir(parents=True, exist_ok=True)
         (projects / name / "step.py").write_text(STEP_SCRIPT, encoding="utf-8")
     (projects / "geduld" / "inbox").mkdir(exist_ok=True)
+    (projects / "brightcove" / "export_copy.py").write_text(
+        EXPORT_COPY, encoding="utf-8")
+    (projects / "headcount" / "export_setting.py").write_text(
+        EXPORT_SETTING, encoding="utf-8")
+    # delivery folders must exist: the Control Center never creates them
+    for name in ("brightcove", "headcount"):
+        (projects / "shared" / name).mkdir(parents=True, exist_ok=True)
     (projects / "newsletter" / "newsletter_stats.py").write_text(
         STEP_SCRIPT, encoding="utf-8")
     (projects / "monthend").mkdir(exist_ok=True)
@@ -295,9 +332,10 @@ class Seeder:
     def run(self, job_id: str, started: datetime, outcome: str = "succeeded",
             trigger: str = "scheduled", seconds: float = 120,
             fail_step: int | None = None, reason: str = "",
-            checks: list[dict] | None = None) -> None:
+            checks: list[dict] | None = None,
+            outputs: tuple[list[dict], list[dict]] | None = None) -> None:
         """One finished run with a plausible log; skipped when it would lie
-        in the future."""
+        in the future. `outputs` is (files the run wrote, deliveries)."""
         if started >= self.now:
             return
         job = self.cfg.job(job_id)
@@ -336,11 +374,31 @@ class Seeder:
         rec.ended = rec.heartbeat = ended
         rec.reason = reason
         rec.checks = checks or []
+        if outputs:
+            from control_center.delivery import Written
+            written, rec.deliveries = outputs
+            self.store.write_written(job_id, rec.run_id, Written(written))
         self.store.save(rec)
         path = self.store.log_path(job_id, rec.run_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("\n".join(log) + ("\n" if log else ""),
                         encoding="utf-8")
+
+    def outputs(self, cfg, job_id: str, started: datetime, relative: str,
+                ok: bool = True) -> tuple[list[dict], list[dict]]:
+        """The file a run wrote under the job's folder and its one delivery;
+        not ok: the delivery folder was missing."""
+        job = cfg.job(job_id)
+        stamp = (started + timedelta(seconds=40)).isoformat(timespec="seconds")
+        path = (job.cwd / relative).as_posix()
+        target = job.outputs[0].deliver_to
+        item = ({"rule": 0, "status": "delivered", "target": str(target),
+                 "files": 1, "reason": ""} if ok else
+                {"rule": 0, "status": "failed", "target": str(target),
+                 "files": 0,
+                 "reason": f"delivery folder missing: {target}"})
+        item["key"] = rule_key(job.outputs[0])
+        return [{"path": path, "size": 2048, "mtime": stamp}], [item]
 
     def at(self, day, hm: str, jitter: int = 40) -> datetime:
         h, m = hm.split(":")
@@ -394,7 +452,9 @@ def seed(target: Path, now: datetime) -> None:
                                "detail": "no new file matches inbox/*.xlsx"}])
         # Brightcove: the 3rd business day of each month.
         if d == nth_business_day(d.year, d.month, 3, hol):
-            s.run("brightcove", s.at(d, "06:00"), seconds=760)
+            at = s.at(d, "06:00")
+            s.run("brightcove", at, seconds=760, outputs=s.outputs(
+                cfg, "brightcove", at, "output/video_report.csv"))
         # Intranet: Tuesdays and Thursdays.
         if d.weekday() in (1, 3):
             s.run("intranet", s.at(d, "07:00"),
@@ -411,8 +471,17 @@ def seed(target: Path, now: datetime) -> None:
                                "detail": "token.json does not exist"}])
         # Headcount: business afternoons.
         if business:
-            s.run("headcount", s.at(d, "16:30"),
-                  seconds=s.rng.uniform(300, 380))
+            at = s.at(d, "16:30")
+            s.run("headcount", at, seconds=s.rng.uniform(300, 380),
+                  outputs=s.outputs(cfg, "headcount", at,
+                                    "output/headcount.csv"))
+
+    # a manual run whose report could not be delivered: the delivery folder
+    # was not reachable ("Deliver again" repeats the copy)
+    at = s.at(today - timedelta(days=2), "13:40")
+    s.run("brightcove", at, trigger="manual", seconds=300,
+          outputs=s.outputs(cfg, "brightcove", at, "output/video_report.csv",
+                            ok=False))
 
     jid, seq = "newsletter_stats", "01_export_raw"
     s.run(jid, s.at(today - timedelta(days=12), "10:05"), trigger="manual",

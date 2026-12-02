@@ -139,7 +139,7 @@
     shows what ran, what failed and what is due. You set up and change every job on that page.</p>
     <p>This guide explains jobs, folders, checks and schedules, what to do when a run fails, and
     how to set up a Control Center of your own.</p>
-    <div class="guide-meta">New here? Start with chapter 8, Set up your own Control Center.
+    <div class="guide-meta">New here? Start with chapter 9, Set up your own Control Center.
     To keep this guide as a PDF, use "Print / PDF" at the top of the page.</div>
   </section>
 
@@ -153,6 +153,7 @@
       <li><a href="#schedules">Set schedules and periods</a></li>
       <li><a href="#running">Run jobs and read the board</a></li>
       <li><a href="#failures">Fix a failed run</a></li>
+      <li><a href="#outputs">Deliver outputs</a></li>
       <li><a href="#setup">Set up your own Control Center</a></li>
     </ol>
     <p>The screenshots show invented example jobs, such as "Web analytics monthly" and
@@ -698,8 +699,76 @@
   </section>
 
   <!-- 8 -->
-  <section class="step" id="setup">
+  <section class="step" id="outputs">
     <div class="step-num">8</div>
+    <div class="step-body">
+      <h2>Deliver outputs</h2>
+      <p>A job writes files, for example a dashboard or a CSV. After each run, the Control Center
+      can put the newest of them where your team looks for them, such as a shared folder. You choose
+      this once per output, in the job's <b>Outputs</b> section.</p>
+
+      <h3>Deliver an output</h3>
+      <ol>
+        <li>Run the job once. The Control Center looks in the job's folders for the files the run
+        wrote. Until then, <b>Outputs</b> says "Run the job once to see what it produces."</li>
+        <li>Open the job and unfold <b>Written by the latest run</b>. Tick the file, or the folder,
+        you want to deliver.</li>
+        <li>In the dialog, click <b>Pick folder</b> next to <b>Deliver to</b>. The folder must exist;
+        the Control Center never creates it.</li>
+        <li>Choose how, under <b>Versions</b> and <b>How</b> (below). The line <b>Next delivery</b>
+        shows where the file will go.</li>
+        <li>Click <b>Save output</b>. From the next successful run on, the output is delivered.
+        A run that did not succeed delivers nothing.</li>
+      </ol>
+      <div class="shot"><img src="/guide/img/shot-13-outputs.png" alt="The delivery dialog for the web dashboard: Deliver to D:\Team\Web\Dashboards, Versions Keep history, Subfolder Year_Month, Date Run date shifted by -1 months, How Copy, and the line Next delivery"></div>
+      <div class="cap">The web dashboard goes to a folder per month. The run is in December and the data is
+      from November, so the date is shifted by -1 month.</div>
+      <p>If an output is missing from the list, it is written outside the folders the Control Center
+      watches. Unfold <b>Watched folders</b>, click <b>Add folder to watch</b> and choose the folder.
+      The next run lists the files written there.</p>
+
+      <h3>Choose how it is delivered</h3>
+      <table class="facts">
+        <tr><th>You choose</th><th>What happens</th></tr>
+        <tr><td><b>Copy</b></td><td>The script keeps writing where it always has. After the run, the
+        Control Center copies the file to the folder you chose. A file with the same name there is
+        replaced; nothing else in that folder is touched.</td></tr>
+        <tr><td>A setting of the script, such as <code>setting: OUT_DIR</code> in the <b>How</b> list</td><td>Some scripts have a
+        setting for the folder they write to. Then the script writes straight to your folder, with no
+        second copy. The files no longer appear in the old place. If a later step of the job reads
+        them from there, choose <b>Copy</b>.</td></tr>
+      </table>
+
+      <h3>Keep only the newest, or keep a history</h3>
+      <ul>
+        <li><b>Newest only</b>: each delivery replaces the file of the same name.</li>
+        <li><b>Keep history</b>: each delivery goes into its own subfolder, so earlier ones stay.
+        Choose the name under <b>Subfolder</b>: <b>Year_Month</b> (2026_11), <b>Date</b> (2026-11-30),
+        <b>Date and time</b> or <b>Year</b>.</li>
+        <li><b>Date</b> decides which date names the subfolder. <b>Run date</b> is the day of the
+        run; "shifted by" moves it, for example by -1 months when a December run holds November's
+        data. <b>Date from source folder</b> takes the date from the file's own path, such as
+        <code>stats_2026-11-26.csv</code>, and is offered only when the path has a date.</li>
+      </ul>
+
+      <h3>When an output is not delivered</h3>
+      <p>The run itself still counts as succeeded. The board adds a line to the
+      job: "Succeeded - 1 output not delivered". The reason is in the job's <b>Outputs</b> section,
+      in the output's row, for example "delivery folder missing". Typical causes: the folder does not exist
+      or the network drive is not connected, or the target file is open in Excel.</p>
+      <ol>
+        <li>Fix the cause: connect the drive, create the folder, close the file.</li>
+        <li>Open the job and, in the output's row, click <b>Deliver again</b>. The files of that run
+        are copied again. The job does not run again.</li>
+      </ol>
+      <p>To stop delivering an output, open it and click <b>Remove output</b>. Files already
+      delivered stay where they are.</p>
+    </div>
+  </section>
+
+  <!-- 9 -->
+  <section class="step" id="setup">
+    <div class="step-num">9</div>
     <div class="step-body">
       <h2>Set up your own Control Center</h2>
       <p>Each person runs a Control Center of their own, on their own machine, with their own jobs.

@@ -12,7 +12,10 @@ import pytest
 
 from control_center import runner, state
 from control_center.checks import content_hash, fingerprint
-from control_center.config import Check, Config, Job, Schedule, Settings, Step
+from control_center.config import (
+    Check, Config, Job, OutputRule, Schedule, Settings, Step,
+)
+from control_center.outputs import rule_key
 from control_center.runner import run_job
 from control_center.state import StateStore
 from tests.fakes import FakePlatform
@@ -1143,3 +1146,401 @@ def test_held_lock_does_not_touch_keep_awake(tmp_path, env):
     finally:
         held.release()
     assert plat.awake_calls == []
+
+
+# ------------------------------------------------------------ delivery
+
+def _with_outputs(job, *rules):
+    return replace(job, outputs=tuple(rules))
+
+
+def test_setting_rule_env_reaches_step(tmp_path, env):
+    store, plat = env
+    target = tmp_path / "target"
+    target.mkdir()
+    step = Step("Write", py(
+        "import os, pathlib; d = pathlib.Path(os.environ['OUT_DIR']); "
+        "(d / 'x.csv').write_text('x'); "
+        "open('seen.txt', 'w').write(os.environ['OUT_DIR'])"))
+    job = _with_outputs(
+        make_job(tmp_path, [step]),
+        OutputRule(source=str(tmp_path / "old"), kind="folder",
+                   deliver_to=target, how="env:OUT_DIR",
+                   setting_folder=tmp_path / "old"))
+    job = replace(job, vars={"OUT_DIR": "from-vars"})
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert (tmp_path / "seen.txt").read_text() == str(target)
+    assert rec.deliveries == [{"rule": 0, "status": "delivered",
+                               "target": str(target), "files": 1,
+                               "reason": "",
+                               "key": rule_key(job.outputs[0])}]
+    saved = store.get("j", rec.run_id, datetime.now())
+    assert saved.deliveries == rec.deliveries
+
+
+def test_setting_rule_option_is_spliced(tmp_path, env):
+    store, plat = env
+    target = tmp_path / "target"
+    target.mkdir()
+    step = Step("Write", py(
+        "import sys; open('argv.txt', 'w').write(repr(sys.argv[1:]))")
+        + ' --out "elsewhere"')
+    job = _with_outputs(
+        make_job(tmp_path, [Step("Load", py("pass")), step]),
+        OutputRule(source=str(tmp_path / "old"), kind="folder",
+                   deliver_to=target, how="option:Write:--out",
+                   setting_folder=tmp_path / "old"))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert (tmp_path / "argv.txt").read_text() == repr(["--out", str(target)])
+    assert job.steps[1].cmd.endswith('--out "elsewhere"')  # config untouched
+
+
+def test_setting_ignored_is_copied_instead(tmp_path, env):
+    store, plat = env
+    target = tmp_path / "target"
+    target.mkdir()
+    step = Step("Write", py(
+        "import pathlib; p = pathlib.Path('old/r/2027_02/x.csv'); "
+        "p.parent.mkdir(parents=True); p.write_text('data')"))
+    job = _with_outputs(
+        make_job(tmp_path, [step]),
+        OutputRule(source=str(tmp_path / "old"), kind="folder",
+                   deliver_to=target, how="env:OUT_DIR",
+                   setting_folder=tmp_path / "old"))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert (target / "r" / "2027_02" / "x.csv").read_text() == "data"
+    assert (tmp_path / "old" / "r" / "2027_02" / "x.csv").exists()
+    (item,) = rec.deliveries
+    assert item["status"] == "copied_instead" and item["files"] == 1
+    assert item["reason"] == "setting had no effect - copied instead"
+    assert plat.notifications == []
+
+
+def test_required_rule_not_produced_fails_run(tmp_path, env):
+    store, plat = env
+    target = tmp_path / "target"
+    target.mkdir()
+    source = str(tmp_path / "old")  # not there; its parent is
+    job = _with_outputs(
+        make_job(tmp_path, [Step("A", py("pass"))]),
+        OutputRule(source=source, kind="folder", deliver_to=target,
+                   how="env:OUT_DIR", setting_folder=tmp_path / "old",
+                   required=True))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "failed"
+    assert rec.reason == f"exited 0 but did not write: {source}"
+    assert rec.deliveries[0]["status"] == "not_produced"
+    assert plat.notifications == [("Job: failed", rec.reason)]
+
+
+def test_not_required_rule_not_produced_still_succeeds(tmp_path, env):
+    store, plat = env
+    (tmp_path / "target").mkdir()
+    job = _with_outputs(
+        make_job(tmp_path, [Step("A", py("pass"))]),
+        OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                   deliver_to=tmp_path / "target"))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert rec.deliveries[0]["status"] == "not_produced"
+
+
+def test_run_watches_its_own_target_not_the_delivery_folder(tmp_path, env):
+    """A setting rule's run target is watched (the plan's dated folder);
+    the delivery folder itself is not, so earlier deliveries never make
+    the scan grow."""
+    store, plat = env
+    cwd, team = tmp_path / "job", tmp_path / "team"
+    cwd.mkdir()
+    team.mkdir()
+    step = Step("Write", py(
+        "import os, pathlib; d = pathlib.Path(os.environ['OUT_DIR']); "
+        "(d / 'x.csv').write_text('x'); "
+        f"pathlib.Path({str(team / 'stray.txt')!r}).write_text('s')"))
+    job = _with_outputs(
+        make_job(cwd, [step]),
+        OutputRule(source=str(cwd / "old"), kind="folder", deliver_to=team,
+                   versions="history", subfolder="{YYYY}", how="env:OUT_DIR",
+                   setting_folder=cwd / "old"))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    year = team / f"{rec.started.year:04d}"
+    written = [e["path"] for e in store.read_written("j", rec.run_id).entries]
+    assert written == [str(year / "x.csv")]
+    assert rec.deliveries[0]["status"] == "delivered"
+
+
+def test_missing_setting_folder_skips_run(tmp_path, env):
+    store, plat = env
+    target = tmp_path / "gone"
+    job = _with_outputs(
+        make_job(tmp_path, [Step("A", py("open('ran.txt', 'w')"))]),
+        OutputRule(source=str(tmp_path / "old"), kind="folder",
+                   deliver_to=target, versions="history",
+                   subfolder="{YYYY}", how="env:OUT_DIR",
+                   setting_folder=tmp_path / "old"))
+    rec = run(make_cfg(tmp_path, job), "j", "scheduled", store, plat)
+    assert rec.outcome == "skipped"
+    assert rec.reason == f"delivery folder missing: {target}"
+    assert statuses(rec) == ["not_run"]
+    assert not (tmp_path / "ran.txt").exists()
+    assert not target.exists()
+    assert store.read_written("j", rec.run_id) is None
+    assert plat.notifications == [("Job: skipped", rec.reason)]
+
+
+def test_delivery_failure_keeps_succeeded_and_notifies(tmp_path, env):
+    store, plat = env
+    target = tmp_path / "gone"
+    job = _with_outputs(
+        make_job(tmp_path, [Step("A", py(
+            "import os; os.makedirs('out'); open('out/a.csv', 'w')"))]),
+        OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                   deliver_to=target))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    reason = f"delivery folder missing: {target}"
+    assert rec.deliveries[0]["status"] == "failed"
+    assert rec.deliveries[0]["reason"] == reason
+    assert plat.notifications == [("Job: output not delivered", reason)]
+    assert not target.exists()
+
+
+def test_failed_step_still_records_written(tmp_path, env):
+    store, plat = env
+    (tmp_path / "target").mkdir()
+    job = _with_outputs(
+        make_job(tmp_path, [Step("A", py(
+            "import os, sys; os.makedirs('out'); open('out/a.csv', 'w'); "
+            "sys.exit(1)"))]),
+        OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                   deliver_to=tmp_path / "target"))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "failed"
+    w = store.read_written("j", rec.run_id)
+    assert [Path(e["path"]).name for e in w.entries] == ["a.csv"]
+    assert rec.deliveries == []  # failed runs never deliver
+    assert list((tmp_path / "target").iterdir()) == []
+
+
+def test_post_check_failure_records_but_does_not_deliver(tmp_path, env):
+    store, plat = env
+    (tmp_path / "target").mkdir()
+    job = _with_outputs(
+        make_job(tmp_path, [Step("A", py(
+            "import os; os.makedirs('out'); open('out/a.csv', 'w')"))],
+            post=[Check("modified", "missing.txt")]),
+        OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                   deliver_to=tmp_path / "target"))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "failed"
+    assert store.read_written("j", rec.run_id).entries
+    assert rec.deliveries == []
+    assert list((tmp_path / "target").iterdir()) == []
+
+
+def test_copy_rule_delivers_in_the_run(tmp_path, env):
+    store, plat = env
+    target = tmp_path / "target"
+    target.mkdir()
+    job = _with_outputs(
+        make_job(tmp_path, [Step("A", py(
+            "import os; os.makedirs('out', exist_ok=True); "
+            "open('out/a.csv', 'w').write('new')"))]),
+        OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                   deliver_to=target))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert (target / "a.csv").read_text() == "new"
+    assert rec.deliveries[0]["status"] == "delivered"
+
+
+def test_cancelled_run_records_written(tmp_path, env):
+    store, plat = env
+    job = make_job(tmp_path, [Step("A", py("open('a.txt', 'w')")),
+                              Step("B", py("pass"))])
+    orig = store.cancel_requested
+    store.cancel_requested = lambda job_id, run_id: (
+        (tmp_path / "a.txt").exists() or orig(job_id, run_id))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "cancelled"
+    w = store.read_written("j", rec.run_id)
+    assert "a.txt" in [Path(e["path"]).name for e in w.entries]
+
+
+def test_no_new_data_records_nothing(tmp_path, env):
+    store, plat = env
+    (tmp_path / "in").mkdir()
+    job = make_job(tmp_path, [Step("A", py("pass"))],
+                   pre=[Check("new_file", "in/*.csv", "input")])
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "no_new_data"
+    assert store.read_written("j", rec.run_id) is None
+
+
+@pytest.mark.parametrize("broken", ["record_written", "scan_job"])
+def test_recording_errors_never_change_the_outcome(tmp_path, env, monkeypatch,
+                                                   capsys, broken):
+    store, plat = env
+
+    def boom(*a, **k):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(runner, broken, boom)
+    job = make_job(tmp_path, [Step("A", py("pass"))])
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert "disk on fire" in capsys.readouterr().out
+
+
+def test_written_store_error_never_changes_the_outcome(tmp_path, env,
+                                                       monkeypatch, capsys):
+    store, plat = env
+    target = tmp_path / "target"
+    target.mkdir()
+
+    def boom(*a, **k):
+        raise OSError("share gone")
+
+    monkeypatch.setattr(store, "write_written", boom)
+    job = _with_outputs(
+        make_job(tmp_path, [Step("A", py(
+            "import os; os.makedirs('out'); open('out/a.csv', 'w')"))]),
+        OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                   deliver_to=target))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert "share gone" in capsys.readouterr().out
+    assert (target / "a.csv").exists()  # delivery still used the list
+
+
+def test_delivery_beats_the_heartbeat(tmp_path, env, monkeypatch):
+    store, plat = env
+    saves = _spy_saves(store, monkeypatch)
+    marks = {}
+
+    def fake_deliver(job, written, run_start, plan, beat):
+        marks["before"] = len(saves)
+        beat()
+        beat()
+        marks["after"] = len(saves)
+        return runner.Delivery([], [])
+
+    monkeypatch.setattr(runner, "deliver", fake_deliver)
+    job = make_job(tmp_path, [Step("A", py("pass"))])
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat,
+              monotonic=ticker(100))
+    assert rec.outcome == "succeeded", rec.reason
+    assert marks["after"] - marks["before"] == 2
+
+
+def _required_copy_job(tmp_path):
+    (tmp_path / "target").mkdir()
+    return _with_outputs(
+        make_job(tmp_path, [Step("A", py(
+            "import os; os.makedirs('out'); open('out/a.csv', 'w')"))]),
+        OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                   deliver_to=tmp_path / "target", required=True))
+
+
+def test_recording_error_never_fails_a_required_rule(tmp_path, env,
+                                                    monkeypatch, capsys):
+    store, plat = env
+
+    def boom(*a, **k):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(runner, "record_written", boom)
+    job = _required_copy_job(tmp_path)
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    reason = "could not record what the run wrote (disk on fire)"
+    assert rec.deliveries[0]["status"] == "failed"
+    assert rec.deliveries[0]["reason"] == reason
+    assert plat.notifications == [("Job: output not delivered", reason)]
+    assert "disk on fire" in capsys.readouterr().out
+
+
+def test_cut_short_recording_never_fails_a_required_rule(tmp_path, env,
+                                                        monkeypatch):
+    store, plat = env
+    monkeypatch.setattr(runner, "record_written",
+                        lambda *a, **k: runner.Written([], "cap"))
+    job = _required_copy_job(tmp_path)
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert rec.deliveries[0]["status"] == "failed"
+    assert rec.deliveries[0]["reason"] == \
+        "could not record what the run wrote (cap)"
+
+
+def test_unreachable_folder_unrelated_to_a_required_rule_still_fails(
+        tmp_path, env):
+    store, plat = env
+    job = replace(_required_copy_job(tmp_path),
+                  steps=(Step("A", py("pass")),),
+                  watch=(tmp_path / "offline" / "share",))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "failed"
+    assert rec.reason == ("exited 0 but did not write: "
+                          + str(tmp_path / "out" / "a.csv"))
+    w = store.read_written("j", rec.run_id)
+    assert w.unreachable == [str(tmp_path / "offline" / "share")]
+
+
+def test_unreachable_folder_overlapping_a_required_rule_is_softened(
+        tmp_path, env):
+    store, plat = env
+    (tmp_path / "target").mkdir()
+    share = tmp_path / "offline" / "share"
+    job = replace(
+        _with_outputs(
+            make_job(tmp_path, [Step("A", py("pass"))]),
+            OutputRule(source=str(share / "a.csv"), kind="file",
+                       deliver_to=tmp_path / "target", required=True)),
+        watch=(share,))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    reason = f"could not record what the run wrote (unreachable: {share})"
+    assert rec.deliveries[0]["status"] == "failed"
+    assert rec.deliveries[0]["reason"] == reason
+    assert plat.notifications == [("Job: output not delivered", reason)]
+
+
+def test_month_file_failure_delivers_nothing(tmp_path, env):
+    """The run fails because the new input was not renamed: no output of
+    that run is delivered."""
+    store, plat = env
+    team = tmp_path / "team"
+    team.mkdir()
+    job = replace(_geduld(tmp_path), outputs=(
+        OutputRule(source=str(tmp_path / "rename_step.py"), kind="file",
+                   deliver_to=team),))
+    (tmp_path / "in" / "export.xlsx").write_text("no date inside")
+    (tmp_path / "rename_step.py").touch()  # written during the run
+    rec = run(make_cfg(tmp_path, job), "g", "scheduled", store, plat)
+    assert rec.outcome == "failed"
+    assert rec.reason.startswith("new input not renamed")
+    assert rec.deliveries == []
+    assert list(team.iterdir()) == []
+
+
+def test_recording_failure_without_message_is_named(tmp_path, env,
+                                                    monkeypatch):
+    store, plat = env
+
+    def boom(*a, **kw):
+        raise RuntimeError()
+
+    monkeypatch.setattr(runner, "record_written", boom)
+    job = _with_outputs(make_job(tmp_path, [Step("A", py("pass"))]),
+                        OutputRule(source=str(tmp_path / "a.csv"),
+                                   kind="file", deliver_to=tmp_path))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded"
+    assert rec.deliveries[0]["status"] == "failed"
+    assert rec.deliveries[0]["reason"] == (
+        "could not record what the run wrote (RuntimeError)")

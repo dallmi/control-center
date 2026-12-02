@@ -9,7 +9,7 @@ PAGE = STATIC / "index.html"
 IMG_DIR = STATIC / "guide" / "img"
 
 CHAPTERS = ["what-it-does", "folders", "add-a-job", "checks", "schedules",
-            "running", "failures", "setup"]
+            "running", "failures", "outputs", "setup"]
 ANCHORS = CHAPTERS + ["period", "settings"]
 
 # Labels of the page the guide must name in bold, exactly as the page writes them.
@@ -21,7 +21,10 @@ LABELS = ["Add job", "Add Python job", "Edit job", "Edit schedule", "Delete job"
           "Save schedule", "Save settings", "Add time", "Projects folder",
           "Conda root", "Conda environment", "Reminder time", "Holidays",
           "Needs attention", "Overdue", "Waiting for input", "Jump to the error",
-          "Typical duration", "Reload", "Cancel run"]
+          "Typical duration", "Reload", "Cancel run", "Outputs", "Deliver to",
+          "Versions", "Newest only", "Keep history", "Subfolder", "Date",
+          "Run date", "Date from source folder", "How", "Copy",
+          "Add folder to watch", "Deliver again", "Save output"]
 
 
 def _guide() -> str:
@@ -109,3 +112,13 @@ def test_guide_has_no_dev_paths_or_names():
     low = _guide().lower()
     for w in ["/users", "/private", "/tmp", "localhost"]:
         assert w not in low
+
+
+def test_guide_shows_the_delivery_dialog():
+    html = _guide()
+    assert "/guide/img/shot-13-outputs.png" in html
+    assert (IMG_DIR / "shot-13-outputs.png").is_file()
+    chapter = re.search(r'<section class="step" id="outputs">.*?</section>',
+                        html, flags=re.S).group(0)
+    assert "shot-13-outputs.png" in chapter
+    assert "Succeeded - 1 output not delivered" in chapter
