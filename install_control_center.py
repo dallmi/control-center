@@ -2191,7 +2191,11 @@ def _norm(text: str) -> str:
 
 def _source_regex(source: str) -> str:
     parts = [re.escape(p) for p in _norm(source).split(DATE_MARK)]
-    return r"(?<!\d)(?P<d>\d{4}(?:[_-]?\d{2}(?:[_-]?\d{2})?)?)(?!\d)".join(parts)
+    out = parts[0]
+    for i, part in enumerate(parts[1:]):
+        out += (rf"(?<!\d)(?P<d{i}>\d{{4}}(?:[_-]?\d{{2}}(?:[_-]?\d{{2}})?)?)(?!\d)"
+                + part)
+    return out
 
 
 def match(rule: OutputRule, path: Path | str) -> Match | None:
@@ -2204,10 +2208,11 @@ def match(rule: OutputRule, path: Path | str) -> Match | None:
     if not m:
         return None
     when = None
-    if "d" in m.re.groupindex:
-        when = _parse_parts(_digits(m.group("d")))
-        if when is None:
-            return None
+    for i in range(len(m.re.groupindex) - (1 if rule.kind == "folder" else 0)):
+        found = _parse_parts(_digits(m.group(f"d{i}")))
+        if found is None:
+            return None  # every date part must be a real date
+        when = when or found
     if rule.kind == "folder":
         return Match(m.group("rest"), when)
     return Match(text.rsplit("/", 1)[-1], when)

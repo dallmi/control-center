@@ -97,3 +97,11 @@ def test_with_option_replaces_and_appends():
     assert with_option('agentpack.ps1 -Out "C:\\a b" -NoOpen', "-Out", r"D:\T") == 'agentpack.ps1 -Out "D:\\T" -NoOpen'
     assert with_option("x.py --out C:\\old --a 1", "--out", r"D:\T") == 'x.py --out "D:\\T" --a 1'
     assert with_option("x.py --a 1", "--out", r"D:\T") == 'x.py --a 1 --out "D:\\T"'
+
+
+def test_rule_with_several_date_parts_matches():
+    r = rule(source=generalize(r"D:\R\2027\2027_01\a.csv"))
+    assert r.source.count("<date>") == 2
+    m = match(r, Path(r"d:\r\2027\2027_01\A.csv"))
+    assert m and m.when == date(2027, 1, 1)
+    assert match(r, Path(r"d:\r\2027\2027_13\A.csv")) is None
