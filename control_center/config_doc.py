@@ -94,13 +94,19 @@ def read_doc(path: Path) -> tuple[Doc, str]:
         raw = tomllib.loads(_decode(path, data))
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path.name}: invalid TOML: {e}") from e
-    settings = dict(raw.get("settings", {}))
+    settings, jobs = raw.get("settings", {}), raw.get("job", [])
+    if not isinstance(settings, dict):
+        raise ConfigError(f"{path.name}: [settings] must be a table")
+    if not (isinstance(jobs, list)
+            and all(isinstance(j, dict) for j in jobs)):
+        raise ConfigError(
+            f"{path.name}: 'job' must be a list of [[job]] tables")
+    settings = dict(settings)
     hols = settings.get("holidays")
     if isinstance(hols, list):  # a hand-written 2026-12-25 reads as a date
         settings["holidays"] = [h.isoformat() if isinstance(h, date) else h
                                 for h in hols]
-    return {"settings": settings, "jobs": list(raw.get("job", []))}, \
-        _version(data)
+    return {"settings": settings, "jobs": list(jobs)}, _version(data)
 
 
 # ---------------------------------------------------------------- render
@@ -218,7 +224,7 @@ def _render_job(job: dict) -> str:
         elif k == "notes" and isinstance(v, str):
             lines.append(f"notes = {_multiline(v)}")
         else:
-            lines.append(f"{k:<8} = {_value(v)}")
+            lines.append(f"{_key(k):<8} = {_value(v)}")
     return "\n".join(lines) + "\n"
 
 
@@ -226,7 +232,7 @@ def render(doc: Doc) -> str:
     """The whole jobs.toml for this doc, in the page's fixed layout."""
     settings = doc["settings"]
     out = [PAGE_HEADER, "\n[settings]\n"]
-    out += [f"{k:<10} = {_value(settings[k])}\n"
+    out += [f"{_key(k):<10} = {_value(settings[k])}\n"
             for k in _ordered(settings, SETTINGS_ORDER)
             if settings[k] is not None]
     out += [_render_job(j) for j in doc["jobs"]]
@@ -276,6 +282,14 @@ def save(path: Path, doc: Doc, expected_version: str,
             f"{path.name} changed on disk since the page read it - reload "
             "and apply your change again")
     text = render(doc)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as e:  # a lone surrogate, e.g. from JSON
+        line = text[:e.start].rsplit("\n", 1)[-1]
+        line = line.encode("utf-8", "replace").decode("utf-8")
+        raise ConfigError(
+            "not saved - a broken character that cannot be written as "
+            f"UTF-8 follows: {line}") from e
 
     def verify(tmp: Path) -> None:
         load_config(tmp, ui_path=tmp.with_name(MISSING_UI))

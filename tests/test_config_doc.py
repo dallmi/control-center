@@ -370,3 +370,38 @@ def test_projects_placeholder_windows_rules(monkeypatch, path, projects,
     monkeypatch.setattr(config_doc, "os",
                         types.SimpleNamespace(path=ntpath, sep="\\"))
     assert config_doc._with_placeholder(path, projects) == expected
+
+
+# ---------------------------------------------------------------- odd input
+
+@pytest.mark.parametrize("key", ["a.b", "x y", "ä"])
+def test_odd_top_level_keys_stay_one_key(key):
+    doc = _doc()
+    doc["settings"][key] = "s"
+    doc["jobs"][0][key] = "j"
+    raw = tomllib.loads(render(doc))
+    assert raw["settings"][key] == "s"
+    assert raw["job"][0][key] == "j"
+
+
+def test_save_refuses_lone_surrogate(tmp_path):
+    path = _write(tmp_path)
+    before = path.read_bytes()
+    doc, version = read_doc(path)
+    doc["jobs"][0]["name"] = "bad \ud800 name"
+    with pytest.raises(ConfigError, match="UTF-8"):
+        save(path, doc, version, tmp_path / "backup")
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["jobs.toml"]
+
+
+@pytest.mark.parametrize("text, message", [
+    ("[job]\nid = 'a'\n", "'job' must be a list of \\[\\[job\\]\\] tables"),
+    ("job = ['a']\n", "'job' must be a list of \\[\\[job\\]\\] tables"),
+    ("settings = 'x'\n", "\\[settings\\] must be a table"),
+])
+def test_read_doc_refuses_wrong_shape(tmp_path, text, message):
+    p = tmp_path / "jobs.toml"
+    p.write_text(text, encoding="utf-8")
+    with pytest.raises(ConfigError, match="jobs.toml: " + message):
+        read_doc(p)
