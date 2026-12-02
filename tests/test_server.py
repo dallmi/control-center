@@ -1385,3 +1385,53 @@ def test_outputs_needs_good_host(out_env):
                        {"rule": {}}, host=host)[0] == 403
     assert client.call("POST", "/api/jobs/alpha/outputs/preview",
                        {"rule": {}}, header=False)[0] == 403
+
+
+def _own_job(tmp_path, steps, extra=""):
+    return (OUT_JOB.split("steps = ")[0] + f"steps = {steps}\n" + extra
+            ).replace("cwd = '{projects}'\n", "cwd = '{projects}'\n", 1)
+
+
+def test_preview_proposes_the_watched_folder_itself(tmp_path):
+    job = _own_job(tmp_path, "[{ name = 'Make', cmd = 'echo hi' }]",
+                   "watch = ['{projects}/_Reports']\n")
+    for client, plat, store, _ in _serve(tmp_path, FakePlatform(), job=job):
+        a = tmp_path / "_Reports" / "A" / "2027_02" / "a.csv"
+        b = tmp_path / "_Reports" / "B" / "2027_02" / "b.csv"
+        _written_run(store, tmp_path, [a, b])
+        rule = {"source": str(a), "deliver_to": "{projects}/deliver",
+                "how": "env:OUT_DIR"}
+        data = _preview(client, rule)[1]
+        assert data["setting_folder"] == str(tmp_path / "_Reports")
+        assert data["moves"] == [str(a), str(b)]
+
+
+def test_preview_job_var_overrides_the_literal_default(tmp_path):
+    (tmp_path / "a.py").write_text(A_PY, encoding="utf-8")
+    job = _own_job(tmp_path, "[{ name = 'Make', cmd = 'a.py' }]",
+                   "[job.vars]\nREPORT_DIR = '{projects}/_Reports'\n")
+    for client, *_ in _serve(tmp_path, FakePlatform(), job=job):
+        rule = {"source": "{projects}/_Reports/x.csv",
+                "deliver_to": "{projects}/d", "how": "env:REPORT_DIR"}
+        data = _preview(client, rule)[1]
+        assert data["setting_folder"] == str(tmp_path / "_Reports")
+        # the var, not D:\Tools\Reports, holds the source
+        copy = {"source": "{projects}/_Reports/x.csv",
+                "deliver_to": "{projects}/d"}
+        assert _preview(client, copy)[1]["suggested_how"] == "env:REPORT_DIR"
+
+
+def test_preview_option_rule_reads_from_its_own_step(tmp_path):
+    (tmp_path / "c.py").write_text("x = r'D:\\Tools\\Mid\\x.csv'\n",
+                                   encoding="utf-8")
+    job = _own_job(tmp_path, "[{ name = 'Make', cmd = 'echo a' }, "
+                   "{ name = 'Pub', cmd = 'c.py' }, "
+                   "{ name = 'Final', cmd = 'echo b' }]")
+    for client, *_ in _serve(tmp_path, FakePlatform(), job=job):
+        rule = {"source": "{projects}/out/x.csv", "deliver_to": "{projects}/d",
+                "setting_folder": "D:\\Tools\\Mid"}
+        # step Pub (after Make) reads the folder; Final comes after Pub
+        assert _preview(client, dict(
+            rule, how="option:Make:--out-dir"))[1]["later_step_reads"] is True
+        assert _preview(client, dict(
+            rule, how="option:Final:--out-dir"))[1]["later_step_reads"] is False

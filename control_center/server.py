@@ -21,7 +21,7 @@ from control_center.config import (
 from control_center.config_doc import Doc, VersionConflict
 from control_center.checks import _resolve
 from control_center.delivery import (
-    _contains, _parts, later_step_reads, propose_setting_folder,
+    _below, _contains, _parts, later_step_reads, propose_setting_folder,
     watched_folders,
 )
 from control_center.outputs import date_width, generalize, match, target_folder
@@ -435,9 +435,8 @@ class _Handler(BaseHTTPRequestHandler):
                           if _contains(f, rule.source)]
                 if inside:
                     found_in = max(inside, key=lambda f: len(_parts(f)))
-                    proposed = propose_setting_folder(written, found_in)
-                    if proposed != found_in:
-                        folder = proposed
+                    if any(_below(e["path"], found_in) for e in entries):
+                        folder = propose_setting_folder(written, found_in)
             m = HOW_RE.fullmatch(rule.how)
             if rule.how.startswith("option:"):
                 step = next((i for i, s in enumerate(job.steps)
