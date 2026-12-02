@@ -427,6 +427,19 @@ never from the work machine. `python scripts/demo.py --old-layout` writes the
 former hand-written `jobs.toml` and `jobs.ui.toml` instead, so the one-time
 conversion at start-up can be watched.
 
+The guide's screenshots come from a staged, invented Control Center
+(`scripts/guide_stage.py`, Windows-style paths, a frozen clock), never from a
+real one:
+
+```bash
+cd scripts/guide-shots && npm install && npx playwright install chromium && npm run shots
+cd ../.. && python3 scripts/guide_reduce.py control_center/static/guide/img
+```
+
+`shots.mjs` stages into a temp folder, drives the page in Chromium at
+1400x900 and removes the folder afterwards; `guide_reduce.py` shrinks each
+PNG to a 256-colour palette and fails above 80 KB.
+
 ## Repository safety
 
 This repository must stay safe to publish. Activate the checks once per clone:

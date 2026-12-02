@@ -1,0 +1,12 @@
+{
+  "name": "guide-shots",
+  "private": true,
+  "description": "Takes the user guide screenshots from a staged Control Center",
+  "type": "module",
+  "scripts": {
+    "shots": "node shots.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.65.2"
+  }
+}

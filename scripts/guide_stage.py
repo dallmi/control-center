@@ -243,8 +243,16 @@ class _Seeder:
 
 def stage(folder: Path, now: datetime, running_pid: int) -> None:
     """Write jobs.toml and state/ into `folder` (never runs anything)."""
-    folder = Path(folder)
+    folder = Path(folder).resolve()
+    marker = folder / ".guide-stage"
+    if (folder == ROOT or (folder / "control_center").exists()
+            or ((folder / "jobs.toml").exists() and not marker.exists())):
+        raise SystemExit(
+            f"refusing to stage into {folder}: it is the repository, holds "
+            "control_center/ or holds a jobs.toml that is not a staged one. "
+            "Use a new, empty folder.")
     folder.mkdir(parents=True, exist_ok=True)
+    marker.write_text("staged by guide_stage.py\n", encoding="ascii")
     # a restage starts clean: only a previous stage's own files go
     shutil.rmtree(folder / "state", ignore_errors=True)
     (folder / "jobs.toml").unlink(missing_ok=True)

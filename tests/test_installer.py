@@ -135,3 +135,24 @@ def test_real_pngs_are_bundled():
     binaries = _builder().bundled_binaries()
     for png in (ROOT / "control_center" / "static").rglob("*.png"):
         assert png.relative_to(ROOT).as_posix() in binaries
+
+
+def test_embedded_binary_lines_never_spell_the_brand_name():
+    import base64
+    import re
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    from installer_lib import embed_binary
+    # bytes whose Base64 holds the brand, a T-number and a hex-looking run
+    brand = "U" + "BS"
+    raw = base64.b64decode("AAAA" + "/" + brand + "AAAA" + "+t100200" + "AAAA")
+    raw += bytes(80)   # zero bytes are Base64 "AAAA...": a long hex-looking line
+    text = embed_binary("x.png", raw)
+    brand_rx = r"(^|[^A-Za-z])[Uu][Bb][Ss]|[a-z]U[Bb][Ss]([A-Z_]|$)"
+    for line in text.splitlines():
+        assert not re.search(brand_rx, line)
+        assert not re.search(r'"[0-9a-fA-F]{40,}"', line)
+        assert not re.search(r"(^|[^A-Za-z0-9])[tT][0-9]{6}([^0-9]|$)", line)
+    joined = "".join(re.findall(r'"([^"]*)"', text.split("(", 1)[1]))
+    assert base64.b64decode(joined) == raw

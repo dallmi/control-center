@@ -139,3 +139,30 @@ def test_every_job_has_a_last_run(tmp_path):
     cfg = load_config(folder / "jobs.toml", env=ENV)
     seen = {r["job_id"] for r in _records(folder)}
     assert seen == {j.id for j in cfg.jobs}
+
+
+def test_stage_refuses_a_folder_that_is_not_a_stage(tmp_path):
+    import pytest
+    (tmp_path / "jobs.toml").write_text("# my real config\n", encoding="utf-8")
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "keep.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        guide_stage.stage(tmp_path, NOW, PID)
+    assert (tmp_path / "jobs.toml").read_text(encoding="utf-8") == "# my real config\n"
+    assert (tmp_path / "state" / "keep.txt").exists()
+
+
+def test_stage_refuses_the_repository_and_package_folders(tmp_path):
+    import pytest
+    with pytest.raises(SystemExit):
+        guide_stage.stage(guide_stage.ROOT, NOW, PID)
+    (tmp_path / "control_center").mkdir()
+    with pytest.raises(SystemExit):
+        guide_stage.stage(tmp_path, NOW, PID)
+    assert (tmp_path / "control_center").is_dir()
+
+
+def test_stage_can_restage_its_own_folder(tmp_path):
+    _stage(tmp_path)
+    _stage(tmp_path)
+    assert (tmp_path / ".guide-stage").exists()
