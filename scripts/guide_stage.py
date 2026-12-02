@@ -32,6 +32,7 @@ from control_center.platform import current_platform  # noqa: E402
 from control_center.state import StateStore, machine_id  # noqa: E402
 
 PROJECTS = "D:\\Projects"
+TEAM = "D:\\Team"
 ENV = {"LOCALAPPDATA": "C:\\Users\\Public\\AppData\\Local"}
 
 
@@ -61,7 +62,12 @@ def _doc(holiday: str) -> dict:
                  {"name": "Build dashboard",
                   "cmd": "python scripts\\3_build_dashboard.py"}],
              "post": [{"check": "modified",
-                       "path": "output\\web-dashboard.html"}]},
+                       "path": "output\\web-dashboard.html"}],
+             "outputs": [{"source": "{projects}\\web-analytics\\output\\"
+                                    "web-dashboard.html",
+                          "deliver_to": TEAM + "\\Web\\Dashboards",
+                          "versions": "history", "subfolder": "{YYYY}_{MM}",
+                          "shift": -1, "shift_unit": "month"}]},
             {"id": "search_trends_daily", "name": "Search trends daily",
              "group": "Web", "cwd": "{projects}\\search-trends",
              "period": "day",
@@ -86,7 +92,10 @@ def _doc(holiday: str) -> dict:
                  {"name": "Export statistics",
                   "cmd": "powershell -ExecutionPolicy Bypass -File "
                          "scripts\\export_stats.ps1",
-                  "expect_output": "Export complete"}]},
+                  "expect_output": "Export complete"}],
+             "outputs": [{"source": "{projects}\\newsletter\\output\\"
+                                    "stats_<date>.csv",
+                          "deliver_to": TEAM + "\\Newsletter"}]},
             {"id": "survey_results_monthly", "name": "Survey results monthly",
              "cwd": "{projects}\\survey", "period": "month",
              "schedule": {"day": 5, "times": ["18:00"]},
@@ -159,6 +168,38 @@ def _traceback(folder: str, day: str) -> list[str]:
     ]
 
 
+def _written(started: datetime, *files: tuple[str, int]) -> list[dict]:
+    stamp = (started + timedelta(seconds=30)).isoformat(timespec="seconds")
+    return [{"path": f"{PROJECTS}\\{path}", "size": size, "mtime": stamp}
+            for path, size in files]
+
+
+def _web_outputs(started: datetime) -> tuple[list[dict], list[dict]]:
+    """What a web analytics run wrote, delivered into the month before."""
+    month = started.year * 12 + started.month - 2
+    target = f"{TEAM}\\Web\\Dashboards\\{month // 12}_{month % 12 + 1:02d}"
+    written = _written(started,
+                       ("web-analytics\\output\\web-dashboard.html", 412_000),
+                       (f"web-analytics\\data\\clean_{started.date()}.parquet",
+                        18_400_000))
+    return written, [{"rule": 0, "status": "delivered", "target": target,
+                      "files": 1, "reason": ""}]
+
+
+def _newsletter_outputs(started: datetime,
+                        ok: bool) -> tuple[list[dict], list[dict]]:
+    written = _written(started, (
+        f"newsletter\\output\\stats_{started.date()}.csv", 38_700))
+    target = f"{TEAM}\\Newsletter"
+    if ok:
+        item = {"rule": 0, "status": "delivered", "target": target,
+                "files": 1, "reason": ""}
+    else:
+        item = {"rule": 0, "status": "failed", "target": target, "files": 0,
+                "reason": f"delivery folder missing: {target}"}
+    return written, [item]
+
+
 class _Seeder:
     def __init__(self, store: StateStore, cfg, now: datetime):
         self.store, self.cfg, self.now = store, cfg, now
@@ -172,7 +213,8 @@ class _Seeder:
     def run(self, job_id: str, started: datetime, outcome: str = "succeeded",
             trigger: str = "scheduled", seconds: float = 150,
             fail_step: int | None = None, reason: str = "",
-            checks: list[dict] | None = None) -> None:
+            checks: list[dict] | None = None,
+            outputs: tuple[list[dict], list[dict]] | None = None) -> None:
         if started >= self.now:
             return
         job = self.cfg.job(job_id)
@@ -209,6 +251,10 @@ class _Seeder:
         rec.ended = rec.heartbeat = ended
         rec.reason = reason
         rec.checks = checks or []
+        if outputs:  # (files the run wrote, one delivery per output rule)
+            from control_center.delivery import Written
+            written, rec.deliveries = outputs
+            self.store.write_written(job_id, rec.run_id, Written(written))
         self.store.save(rec)
         self.store.append_history(rec)
         path = self.store.log_path(job_id, rec.run_id)
@@ -288,7 +334,9 @@ def stage(folder: Path, now: datetime, running_pid: int) -> None:
                 s.run("campaign_performance", s.at(d, "10:00"),
                       seconds=s.rng.uniform(120, 200))
         if d == nth_business_day(d.year, d.month, 3, hol):
-            s.run("web_analytics_monthly", s.at(d, "06:00"), seconds=640)
+            at = s.at(d, "06:00")
+            s.run("web_analytics_monthly", at, seconds=640,
+                  outputs=_web_outputs(at))
         if d.weekday() in (1, 3):
             s.run("intranet_page_views", s.at(d, "07:30"),
                   seconds=s.rng.uniform(60, 110))
@@ -300,9 +348,9 @@ def stage(folder: Path, now: datetime, running_pid: int) -> None:
                            "ok": False,
                            "detail": "no new file matches input\\survey_*.xlsx"}])
     for back in (16, 6):
-        s.run("newsletter_statistics", s.at(today - timedelta(days=back),
-                                           "11:15"), trigger="manual",
-              seconds=40)
+        at = s.at(today - timedelta(days=back), "11:15")
+        s.run("newsletter_statistics", at, trigger="manual", seconds=40,
+              outputs=_newsletter_outputs(at, ok=back != 6))
     s.running("campaign_performance", running_pid)
 
 
