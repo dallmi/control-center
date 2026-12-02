@@ -5,7 +5,7 @@ import pytest
 
 from control_center.config import (
     Check, ConfigError, Schedule, format_schedule, load_config,
-    parse_schedule, save_schedule,
+    PAGE_HEADER, is_page_owned, parse_schedule, save_schedule,
 )
 from tests.fakes import write_config
 
@@ -523,3 +523,54 @@ def test_step_cwd_must_be_text_and_expandable(tmp_path):
         with pytest.raises(ConfigError, match="cwd"):
             load_config(write_config(tmp_path, job_block(steps=steps)),
                         env=ENV)
+
+
+# ------------------------------------------------- notes, page-owned file
+
+JOB = """
+[[job]]
+id = 'alpha'
+name = 'Alpha'
+cwd = '{projects}'
+period = 'day'
+steps = [{ name = 'Go', cmd = 'echo a' }]
+"""
+UI_JOB = """
+[[job]]
+id = 'beta'
+name = 'Beta'
+cwd = '{projects}'
+period = 'day'
+steps = [{ name = 'Go', cmd = 'python "D:\\Tools\\b.py"' }]
+"""
+
+
+def test_notes_key_is_accepted_and_ignored(tmp_path):
+    write_config(tmp_path, JOB.replace("period", "notes = 'why'\nperiod"))
+    cfg = load_config(tmp_path / "jobs.toml")
+    assert cfg.jobs[0].id == "alpha"
+
+
+def test_notes_must_be_a_string(tmp_path):
+    write_config(tmp_path, JOB.replace("period", "notes = 5\nperiod"))
+    with pytest.raises(ConfigError, match="job 'alpha': notes must be a string"):
+        load_config(tmp_path / "jobs.toml")
+
+
+def test_page_owned_file_ignores_leftover_ui_file(tmp_path):
+    p = write_config(tmp_path, JOB)
+    p.write_text(PAGE_HEADER + p.read_text(), encoding="utf-8")
+    (tmp_path / "jobs.ui.toml").write_text(UI_JOB)
+    cfg = load_config(p)
+    assert [j.id for j in cfg.jobs] == ["alpha"] and cfg.ui_error is None
+
+
+def test_hand_written_file_still_reads_ui_file(tmp_path):
+    p = write_config(tmp_path, JOB)
+    (tmp_path / "jobs.ui.toml").write_text(UI_JOB)
+    assert [j.id for j in load_config(p).jobs] == ["alpha", "beta"]
+
+
+def test_is_page_owned():
+    assert is_page_owned("\ufeff" + PAGE_HEADER + "[settings]\n")
+    assert not is_page_owned("# my jobs\n" + PAGE_HEADER)

@@ -23,7 +23,9 @@ SETTINGS_KEYS = frozenset({"projects", "conda_root", "conda_env", "remind_at",
                            "port", "holidays"})
 JOB_KEYS = frozenset({"id", "name", "cwd", "period", "schedule", "steps", "pre",
                       "post", "vars", "group", "follow_up", "remind_from_day",
-                      "pause_seconds"})
+                      "pause_seconds", "notes"})
+PAGE_HEADER = ("# jobs.toml - written by the Control Center page; "
+               "edit jobs in the page.\n")
 STEP_KEYS = frozenset({"name", "cmd", "expect_output", "cwd"})
 MAX_PAUSE_SECONDS = 3600
 CHECK_KEYS = frozenset({"check", "glob", "path", "url", "kind",
@@ -181,7 +183,7 @@ def format_schedule(s: Schedule) -> str:
     return f"{{ {head}, times = [{times}] }}"
 
 
-def _expand(text: str, ctx: Mapping[str, str], env: Mapping[str, str],
+def expand(text: str, ctx: Mapping[str, str], env: Mapping[str, str],
             where: str) -> str:
     def brace(m: re.Match) -> str:
         name = m.group(1)
@@ -306,6 +308,22 @@ def _name_period(c: dict, kind_name: str, w: str) -> str | None:
     return value
 
 
+_expand = expand
+
+
+def is_page_owned(text: str) -> bool:
+    """True when the file starts with the page header (BOM ignored)."""
+    return text.lstrip("\ufeff").startswith(PAGE_HEADER.rstrip("\n"))
+
+
+def placeholder_context(settings: Settings) -> dict[str, str]:
+    return {
+        "projects": settings.projects,
+        "conda_python": str(settings.conda_python),
+        "onedrive": settings.onedrive,
+    }
+
+
 def _load_job(raw: dict, ctx, env) -> Job:
     jid = raw.get("id")
     if not isinstance(jid, str) or not jid:
@@ -316,6 +334,8 @@ def _load_job(raw: dict, ctx, env) -> Job:
             f"{w}: id may only use letters, digits, '_' and '-'")
     _no_unknown_keys(raw, JOB_KEYS, w)
     name = _str(raw, "name", w)
+    if "notes" in raw and not isinstance(raw["notes"], str):
+        raise ConfigError(f"{w}: notes must be a string")
     period = _str(raw, "period", w)
     if period not in PERIODS:
         raise ConfigError(f"{w}: period '{period}' must be day or month")
@@ -414,16 +434,13 @@ def load_config(path: Path, env: Mapping[str, str] | None = None,
         data = path.read_bytes()
     except OSError as e:
         raise ConfigError(f"{path.name}: cannot read: {e}") from e
+    text = _decode(path, data)
     try:
-        raw = tomllib.loads(_decode(path, data))
+        raw = tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{path.name}: invalid TOML: {e}") from e
     settings = _load_settings(raw.get("settings", {}), env)
-    ctx = {
-        "projects": settings.projects,
-        "conda_python": str(settings.conda_python),
-        "onedrive": settings.onedrive,
-    }
+    ctx = placeholder_context(settings)
     jobs, seen = [], set()
     for rj in raw.get("job", []):
         job = _load_job(rj, ctx, env)
@@ -434,7 +451,8 @@ def load_config(path: Path, env: Mapping[str, str] | None = None,
     ui_path = path.with_name(UI_JOBS_FILE) if ui_path is None else Path(ui_path)
     ui_error = None
     try:
-        jobs += _load_ui_jobs(ui_path, ctx, env, seen)
+        if not is_page_owned(text):
+            jobs += _load_ui_jobs(ui_path, ctx, env, seen)
     except (ConfigError, OSError, tomllib.TOMLDecodeError) as e:
         msg = str(e)
         ui_error = (msg if msg.startswith(f"{UI_JOBS_FILE}: ")
