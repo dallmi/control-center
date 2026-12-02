@@ -525,3 +525,13 @@ def test_to_dict_has_source_but_no_page_script_fields(tmp_path):
     d = st.to_dict()
     assert d["source"] == "jobs.toml"
     assert not {"script", "args", "scripts"} & set(d)
+
+
+def test_brief_run_counts_undelivered_outputs():
+    from control_center.status import brief_run
+    r = rec("succeeded", datetime(2026, 11, 30, 13, 40))
+    r.deliveries = [{"rule": 0, "status": "failed"},
+                    {"rule": 1, "status": "delivered"}]
+    assert brief_run(r)["undelivered"] == 1
+    r.deliveries = []
+    assert brief_run(r)["undelivered"] == 0

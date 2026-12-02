@@ -316,3 +316,14 @@ def test_dialog_saves_placeholders_and_compares_expanded_paths():
     render = _function_body(html, "renderOutputPreview")
     assert "p.setting_folder_path" in render and "p.source_path" in render
     assert "data.written" in _function_body(html, "pickOutputFolder")
+
+
+def test_setting_folder_line_reads_as_a_sentence():
+    html = PAGE.read_text(encoding="ascii")
+    assert '"currently points to", pick]' in html
+    assert 'pick, "today"]' not in html
+
+
+def test_shown_run_reloads_after_deliver_again():
+    html = PAGE.read_text(encoding="ascii")
+    assert "|| deliveriesChanged(job, state.run)" in html

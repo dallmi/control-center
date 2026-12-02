@@ -245,6 +245,23 @@ def test_copy_into_locked_target_keeps_old_file(tmp_path, monkeypatch):
     assert list(tmp_path.rglob("*.cc-tmp")) == []
 
 
+def test_missing_source_is_named_as_such(tmp_path):
+    # Deliver again after the source was moved or deleted: the reason must
+    # point at the source, not suggest the target cannot be written.
+    target = tmp_path / "T"
+    target.mkdir()
+    src = tmp_path / "out" / "a.csv"
+    put(src, "new")
+    rule = OutputRule(source=str(src), kind="file", deliver_to=target)
+    job = job_with(tmp_path, rule)
+    w = wrote(src)
+    src.unlink()
+    item = deliver(job, w, RUN, plan_settings(job, RUN), no_beat).items[0]
+    assert item["status"] == "failed"
+    assert item["reason"] == f"source file no longer exists: {src}"
+    assert list(tmp_path.rglob("*.cc-tmp")) == []
+
+
 def test_copy_into_removes_temp_file_on_error_and_reraises(tmp_path):
     src = tmp_path / "a.csv"
     put(src, "abc")

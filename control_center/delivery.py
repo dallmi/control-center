@@ -310,6 +310,8 @@ def _copy_all(r: int, files: list[tuple[Path, Path, Path]],
             copy_into(src, folder, rel, beat)
             copied += 1
         except Exception as exc:
+            if not failure and not os.path.exists(src):
+                failure = f"source file no longer exists: {src}"
             failure = failure or f"could not write {folder / rel}: {exc}"
     if failure:
         return _item(r, "failed", files[0][1], copied, failure)

@@ -124,6 +124,10 @@ def brief_run(rec: RunRecord) -> dict:
         "reason": rec.reason[:REASON_MAX],
         "failed_step": next((s.name for s in rec.steps
                              if s.status == "failed"), ""),
+        # Outputs this run failed to deliver; Deliver again lowers it, so
+        # the page knows to reload a run it already shows.
+        "undelivered": sum(1 for d in rec.deliveries
+                           if d.get("status") == "failed"),
     }
 
 

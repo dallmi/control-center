@@ -2502,6 +2502,8 @@ def _copy_all(r: int, files: list[tuple[Path, Path, Path]],
             copy_into(src, folder, rel, beat)
             copied += 1
         except Exception as exc:
+            if not failure and not os.path.exists(src):
+                failure = f"source file no longer exists: {src}"
             failure = failure or f"could not write {folder / rel}: {exc}"
     if failure:
         return _item(r, "failed", files[0][1], copied, failure)
@@ -9526,7 +9528,8 @@ kbd {
     }
 
     var runId = currentRunId(job);
-    if (runId && (!state.run || state.run.run_id !== runId || state.run.outcome === "running")) {
+    if (runId && (!state.run || state.run.run_id !== runId || state.run.outcome === "running"
+                  || deliveriesChanged(job, state.run))) {
       var runPath = "/api/runs/" + enc(job.job_id) + "/";
       var r = await api("GET", runPath + enc(runId) + "?lines=" + LOG_LINES);
       if (r.status === 404 && state.pinnedRun) {
@@ -9916,6 +9919,14 @@ kbd {
   function undelivered(run) {
     if (!run || run.outcome !== "succeeded") { return []; }
     return (run.deliveries || []).filter(function (d) { return d.status === "failed"; });
+  }
+
+  // Deliver again changes a finished run's deliveries; the listing shows the
+  // new count first, so a run already on screen is read again.
+  function deliveriesChanged(job, run) {
+    var listed = (job.last && job.last.run_id === run.run_id) ? undelivered(job.last).length
+      : ((job.recent || []).filter(function (r) { return r.run_id === run.run_id; })[0] || {}).undelivered;
+    return typeof listed === "number" && listed !== undelivered(run).length;
   }
 
   function undeliveredText(n) { return "Succeeded - " + n + " " + (n === 1 ? "output" : "outputs") + " not delivered"; }
@@ -10434,11 +10445,11 @@ kbd {
           return normPath(f) === normPath(p.setting_folder_path);
         })[0];
         if (!chosen) { chosen = p.setting_folder_path; levels = [chosen].concat(levels); }
-        var pick = el("select", { "aria-label": "Folder " + name + " points to today",
+        var pick = el("select", { "aria-label": "Folder " + name + " currently points to",
           onchange: function () { e.settingFolder = pick.value; queueOutputPreview(0); } },
           levels.map(function (f) { return el("option", { value: f, text: f }); }));
         pick.value = chosen;
-        setting.appendChild(el("div", { className: "ed-line" }, [el("code", { text: name }), "points to", pick, "today"]));
+        setting.appendChild(el("div", { className: "ed-line" }, [el("code", { text: name }), "currently points to", pick]));
         setting.appendChild(el("div", {}, [DIRECT_WRITE, el("code", { text: p.setting_folder_path }), "."]));
         var moves = p.moves || [];
         if (moves.length) {
@@ -12164,6 +12175,10 @@ def brief_run(rec: RunRecord) -> dict:
         "reason": rec.reason[:REASON_MAX],
         "failed_step": next((s.name for s in rec.steps
                              if s.status == "failed"), ""),
+        # Outputs this run failed to deliver; Deliver again lowers it, so
+        # the page knows to reload a run it already shows.
+        "undelivered": sum(1 for d in rec.deliveries
+                           if d.get("status") == "failed"),
     }
 
 
