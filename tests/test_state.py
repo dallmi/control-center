@@ -441,3 +441,21 @@ def test_history_skips_broken_lines(tmp_path):
     store.append_history(finished(store, "job", T0 + timedelta(hours=1)))
     assert len(store.history("job")) == 2
     assert store.history("nope") == []
+
+
+def test_written_round_trip_and_prune(tmp_path):
+    from control_center.delivery import Written
+    store, _ = make_store(tmp_path)
+    assert store.read_written("job", "nope") is None
+    w = Written([{"path": "D:/x/a.csv", "size": 3, "mtime": "2026-03-02T09:00:00"}],
+                "cap")
+    ids = []
+    for i in range(KEEP_RUNS + 2):
+        rec = store.new_run("job", "auto", [], 1, T0 + timedelta(minutes=i))
+        rec.outcome = "succeeded"
+        store.write_written("job", rec.run_id, w)
+        store.save(rec)
+        ids.append(rec.run_id)
+    assert store.read_written("job", ids[-1]) == w
+    assert store.read_written("job", ids[0]) is None
+    assert not store._written_path("job", ids[0]).exists()

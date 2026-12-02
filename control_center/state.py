@@ -349,7 +349,8 @@ class StateStore:
         return self._view(RunRecord.from_dict(data), now)
 
     def _delete_run(self, job_id: str, run_id: str) -> None:
-        for p in (self._record_path(job_id, run_id), self.log_path(job_id, run_id)):
+        for p in (self._record_path(job_id, run_id), self.log_path(job_id, run_id),
+                  self._written_path(job_id, run_id)):
             try:
                 p.unlink()
             except FileNotFoundError:
@@ -358,6 +359,27 @@ class StateStore:
     def prune(self, job_id: str) -> None:
         for rec in self._load_all(job_id)[KEEP_RUNS:]:
             self._delete_run(job_id, rec.run_id)
+
+    # -- written files ------------------------------------------------
+
+    def _written_path(self, job_id: str, run_id: str) -> Path:
+        return self.root / "written" / job_id / f"{run_id}.json"
+
+    def write_written(self, job_id: str, run_id: str, w) -> None:
+        """Keep what a run wrote (a `delivery.Written`) next to its record."""
+        _write_atomic(self._written_path(job_id, run_id),
+                      json.dumps({"entries": w.entries,
+                                  "incomplete": w.incomplete}, indent=2))
+
+    def read_written(self, job_id: str, run_id: str):
+        """The `Written` kept for a run, or None when missing or unreadable."""
+        from control_center.delivery import Written
+        data = _read_json(self._written_path(job_id, run_id))
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+            return None
+        inc = data.get("incomplete")
+        return Written(list(data["entries"]),
+                       inc if isinstance(inc, str) else None)
 
     # -- history ------------------------------------------------------
 
