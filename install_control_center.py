@@ -796,7 +796,7 @@ SETTINGS_KEYS = frozenset({"projects", "conda_root", "conda_env", "remind_at",
                            "port", "holidays"})
 JOB_KEYS = frozenset({"id", "name", "cwd", "period", "schedule", "steps", "pre",
                       "post", "vars", "group", "follow_up", "remind_from_day",
-                      "pause_seconds", "notes"})
+                      "pause_seconds", "notes", "outputs", "watch"})
 PAGE_HEADER = ("# jobs.toml - written by the Control Center page; "
                "edit jobs in the page.\n")
 STEP_KEYS = frozenset({"name", "cmd", "expect_output", "cwd"})
@@ -804,6 +804,19 @@ MAX_PAUSE_SECONDS = 3600
 CHECK_KEYS = frozenset({"check", "glob", "path", "url", "kind",
                         "name_period"})
 PERIOD_GROUPS = ("y", "m")  # named groups a name_period regex must have
+OUTPUT_KEYS = frozenset({"source", "kind", "deliver_to", "versions",
+                         "subfolder", "date", "shift", "shift_unit", "how",
+                         "setting_folder", "required"})
+OUTPUT_KINDS = ("file", "folder")
+OUTPUT_VERSIONS = ("newest", "history")
+OUTPUT_DATES = ("run", "source")
+SHIFT_UNITS = ("day", "month", "year")
+MAX_SHIFT = 1200
+SUBFOLDER_TOKENS = ("{YYYY}", "{MM}", "{DD}", "{hhmm}")
+SUBFOLDER_BAD_RE = re.compile(r'[\\/:*?"<>|]')
+HOW_RE = re.compile(r"copy|env:[A-Za-z_][A-Za-z0-9_]*"
+                    r"|option:(.+):(-{1,2}[A-Za-z][A-Za-z0-9_-]*)")
+DATE_MARK = "<date>"
 BRACE_RE = re.compile(r"\{(\w+)\}")
 PCT_RE = re.compile(r"%([^%\s]+)%")
 
@@ -837,6 +850,22 @@ WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
 @dataclass(frozen=True)
+class OutputRule:
+    """One file or folder a job produces and where to deliver it."""
+    source: str  # expanded; the <date> marker is kept
+    kind: str  # "file" | "folder"
+    deliver_to: Path
+    versions: str = "newest"  # "newest" | "history"
+    subfolder: str = ""  # tokens {YYYY} {MM} {DD} {hhmm}; not expanded
+    date: str = "run"  # "run" | "source"
+    shift: int = 0
+    shift_unit: str = "month"  # "day" | "month" | "year"
+    how: str = "copy"  # "copy" | "env:NAME" | "option:STEP:--flag"
+    setting_folder: Path | None = None
+    required: bool = False
+
+
+@dataclass(frozen=True)
 class Schedule:
     kind: str
     days: str | None = None
@@ -863,6 +892,8 @@ class Job:
     # Wait this long before each step after the first, so a network drive
     # can show what the step before wrote.
     pause_seconds: int = 0
+    outputs: tuple[OutputRule, ...] = ()
+    watch: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -989,6 +1020,98 @@ def _no_unknown_keys(table: dict, allowed: frozenset, where: str) -> None:
     unknown = sorted(set(table) - allowed)
     if unknown:
         raise ConfigError(f"{where}: unknown key '{unknown[0]}'")
+
+
+def _load_outputs(raw: object, jid: str, step_names: frozenset, ctx,
+                  env) -> tuple[OutputRule, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError(f"job '{jid}': outputs must be a list")
+    out, settings = [], {}
+    for i, r in enumerate(raw):
+        w = f"job '{jid}': outputs[{i}]"
+        if not isinstance(r, dict):
+            raise ConfigError(f"{w}: must be a table")
+        _no_unknown_keys(r, OUTPUT_KEYS, w)
+
+        def choice(key, allowed, default):
+            v = r.get(key, default)
+            if v not in allowed:
+                raise ConfigError(
+                    f"{w}: {key} '{v}' must be one of {', '.join(allowed)}")
+            return v
+
+        kind = choice("kind", OUTPUT_KINDS, "file")
+        versions = choice("versions", OUTPUT_VERSIONS, "newest")
+        date_from = choice("date", OUTPUT_DATES, "run")
+        unit = choice("shift_unit", SHIFT_UNITS, "month")
+        shift = r.get("shift", 0)
+        if (isinstance(shift, bool) or not isinstance(shift, int)
+                or not -MAX_SHIFT <= shift <= MAX_SHIFT):
+            raise ConfigError(
+                f"{w}: shift must be an integer {-MAX_SHIFT}..{MAX_SHIFT}")
+        required = r.get("required", False)
+        if not isinstance(required, bool):
+            raise ConfigError(f"{w}: required must be true or false")
+        subfolder = _str(r, "subfolder", w, "")
+        if versions == "history" and not subfolder:
+            raise ConfigError(f"{w}: versions = 'history' needs a subfolder")
+        rest = subfolder
+        for t in SUBFOLDER_TOKENS:
+            rest = rest.replace(t, "")
+        if (".." in subfolder or SUBFOLDER_BAD_RE.search(rest)
+                or "{" in rest or "}" in rest):
+            raise ConfigError(
+                f"{w}: subfolder '{subfolder}' may only use a plain name "
+                f"and the tokens {', '.join(SUBFOLDER_TOKENS)}")
+        how = _str(r, "how", w, "copy")
+        m = HOW_RE.fullmatch(how)
+        if not m:
+            raise ConfigError(
+                f"{w}: how '{how}' must be copy, env:NAME or "
+                "option:STEP:--flag")
+        if how.startswith("option:") and m.group(1) not in step_names:
+            raise ConfigError(
+                f"{w}: how names step '{m.group(1)}', which the job "
+                "does not have")
+        source = _expand(_str(r, "source", w), ctx, env, f"{w}.source")
+        deliver_to = Path(_expand(_str(r, "deliver_to", w), ctx, env,
+                                  f"{w}.deliver_to"))
+        setting = None
+        if how == "copy":
+            if "setting_folder" in r:
+                raise ConfigError(
+                    f"{w}: setting_folder only goes with env: or option:")
+        else:
+            if "setting_folder" not in r:
+                raise ConfigError(f"{w}: how '{how}' needs a setting_folder")
+            setting = Path(_expand(_str(r, "setting_folder", w), ctx, env,
+                                   f"{w}.setting_folder"))
+            if how in settings:
+                raise ConfigError(
+                    f"{w}: how '{how}' is already used by outputs"
+                    f"[{settings[how]}]")
+            settings[how] = i
+        if date_from == "source" and (setting is not None
+                                      or DATE_MARK not in source):
+            raise ConfigError(
+                f"{w}: date = 'source' needs a {DATE_MARK} in source and "
+                "how = 'copy'")
+        out.append(OutputRule(source, kind, deliver_to, versions, subfolder,
+                              date_from, shift, unit, how, setting,
+                              required))
+    return tuple(out)
+
+
+def _load_watch(raw: object, jid: str, ctx, env) -> tuple[Path, ...]:
+    if raw is None:
+        return ()
+    w = f"job '{jid}': watch"
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ConfigError(f"{w} must be a list of folders")
+    return tuple(Path(_expand(x, ctx, env, f"{w}[{i}]"))
+                 for i, x in enumerate(raw))
 
 
 # ---------------------------------------------------------------- loading
@@ -1165,6 +1288,9 @@ def _load_job(raw: dict, ctx, env) -> Job:
         follow_up=_str(raw, "follow_up", w, ""),
         remind_from_day=remind,
         pause_seconds=pause,
+        outputs=_load_outputs(raw.get("outputs"), jid,
+                              frozenset(s.name for s in steps), ctx, env),
+        watch=_load_watch(raw.get("watch"), jid, ctx, env),
     )
 
 
@@ -1278,11 +1404,17 @@ SETTINGS_ORDER = ("projects", "conda_root", "conda_env", "remind_at", "port",
                   "holidays")
 JOB_ORDER = ("id", "name", "group", "cwd", "period", "schedule",
              "remind_from_day", "pause_seconds", "vars", "steps", "pre",
-             "post", "follow_up", "notes")
+             "post", "outputs", "watch", "follow_up", "notes")
 STEP_ORDER = ("name", "cmd", "cwd", "expect_output")
 CHECK_ORDER = ("check", "glob", "path", "url", "kind", "name_period")
 CHECK_DEFAULTS = {"kind": "blocking"}
-LIST_KEYS = ("steps", "pre", "post")  # one inline table per line
+OUTPUT_ORDER = ("source", "kind", "deliver_to", "how", "setting_folder",
+                "versions", "subfolder", "date", "shift", "shift_unit",
+                "required")
+OUTPUT_DEFAULTS = {"kind": "file", "versions": "newest", "date": "run",
+                   "shift": 0, "shift_unit": "month", "how": "copy",
+                   "required": False}
+LIST_KEYS = ("steps", "pre", "post", "outputs")  # one inline table per line
 BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 MISSING_UI = "jobs.ui.toml.none"  # never exists: validation reads no page jobs
 RESERVED_IDS = ("remind",)  # CC-remind is the reminder task
@@ -1458,7 +1590,8 @@ def _omitted(key: str, v: object) -> bool:
     """Absent, empty or default: left out of the file."""
     if v is None:
         return True
-    if key in ("group", "follow_up", "notes", "vars", "pre", "post"):
+    if key in ("group", "follow_up", "notes", "vars", "pre", "post",
+               "outputs", "watch"):
         return v in ("", {}, [])
     if key == "pause_seconds":
         return v == 0 and not isinstance(v, bool)
@@ -1471,6 +1604,8 @@ def _item(key: str, x: object) -> str:
         return _value(x)
     if key == "steps":
         return _inline(x, STEP_ORDER)
+    if key == "outputs":
+        return _inline(x, OUTPUT_ORDER, OUTPUT_DEFAULTS)
     return _inline(x, CHECK_ORDER, CHECK_DEFAULTS)
 
 

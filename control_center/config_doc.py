@@ -32,11 +32,17 @@ SETTINGS_ORDER = ("projects", "conda_root", "conda_env", "remind_at", "port",
                   "holidays")
 JOB_ORDER = ("id", "name", "group", "cwd", "period", "schedule",
              "remind_from_day", "pause_seconds", "vars", "steps", "pre",
-             "post", "follow_up", "notes")
+             "post", "outputs", "watch", "follow_up", "notes")
 STEP_ORDER = ("name", "cmd", "cwd", "expect_output")
 CHECK_ORDER = ("check", "glob", "path", "url", "kind", "name_period")
 CHECK_DEFAULTS = {"kind": "blocking"}
-LIST_KEYS = ("steps", "pre", "post")  # one inline table per line
+OUTPUT_ORDER = ("source", "kind", "deliver_to", "how", "setting_folder",
+                "versions", "subfolder", "date", "shift", "shift_unit",
+                "required")
+OUTPUT_DEFAULTS = {"kind": "file", "versions": "newest", "date": "run",
+                   "shift": 0, "shift_unit": "month", "how": "copy",
+                   "required": False}
+LIST_KEYS = ("steps", "pre", "post", "outputs")  # one inline table per line
 BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 MISSING_UI = "jobs.ui.toml.none"  # never exists: validation reads no page jobs
 RESERVED_IDS = ("remind",)  # CC-remind is the reminder task
@@ -212,7 +218,8 @@ def _omitted(key: str, v: object) -> bool:
     """Absent, empty or default: left out of the file."""
     if v is None:
         return True
-    if key in ("group", "follow_up", "notes", "vars", "pre", "post"):
+    if key in ("group", "follow_up", "notes", "vars", "pre", "post",
+               "outputs", "watch"):
         return v in ("", {}, [])
     if key == "pause_seconds":
         return v == 0 and not isinstance(v, bool)
@@ -225,6 +232,8 @@ def _item(key: str, x: object) -> str:
         return _value(x)
     if key == "steps":
         return _inline(x, STEP_ORDER)
+    if key == "outputs":
+        return _inline(x, OUTPUT_ORDER, OUTPUT_DEFAULTS)
     return _inline(x, CHECK_ORDER, CHECK_DEFAULTS)
 
 
