@@ -127,3 +127,11 @@ def test_page_has_general_job_editor():
                    "/api/config", "function splitCommand(", "function jobFromForm("]:
         assert marker in html
     assert "/api/ui-jobs" not in html and "added in page" not in html
+
+
+def test_page_has_settings_period_and_test_cues():
+    html = PAGE.read_text(encoding="ascii")
+    for marker in ['id="settings-dialog"', 'id="s-period"', 'id="test-mark"',
+                   'id="conversion-note"', "test_install",
+                   "This runs the real commands against the real project folders."]:
+        assert marker in html
