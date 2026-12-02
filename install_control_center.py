@@ -4307,6 +4307,9 @@ button { font-family: var(--font-sans); }
 .step .meta { font-size: 0.75rem; color: var(--grey-4); display: flex; align-items: center; gap: 0.3rem; margin-top: 0.1rem; }
 .step.failed .meta { color: var(--black); }
 .step.failed .meta .ico { color: var(--primary); }
+.steps.plan { margin-top: 0; }
+.step.new .meta { color: var(--black); font-weight: 600; }
+#plan-note.changed { color: var(--black); }
 
 .checks { margin: var(--sp-3) 0; }
 .checks summary { cursor: pointer; color: var(--grey-6); }
@@ -4563,6 +4566,11 @@ kbd {
       </div>
       <dl id="d-facts" class="facts"></dl>
       <div id="d-needs"></div>
+
+      <div id="plan" class="part" hidden>
+        <div class="part-head"><h3 class="ds-h3">Steps</h3><span id="plan-note" class="ds-muted"></span></div>
+        <div id="plan-view"></div>
+      </div>
 
       <div class="part">
         <div class="part-head"><h3 id="run-title" class="ds-h3">Latest run</h3></div>
@@ -5722,6 +5730,7 @@ kbd {
     } else if (!runId) {
       state.run = null;
     }
+    renderPlan(job);
     renderRunView(job);
     renderDurations();
     renderHistory(job);
@@ -5861,6 +5870,33 @@ kbd {
       el("div", { className: "n", text: "Step " + (index + 1) }),
       el("div", { className: "name", text: step.name }),
       el("div", { className: "meta" }, meta)]);
+  }
+
+  // The steps jobs.toml holds now, which the next run uses. A run keeps the
+  // step list it started with, so a step added since shows up here first.
+  // Page jobs list their scripts under the title already.
+  function renderPlan(job) {
+    var steps = job.steps || [];
+    var box = $("plan");
+    box.hidden = !steps.length || isPageJob(job);
+    if (box.hidden) { return; }
+    var usual = {};
+    ((state.durations && state.durations.steps) || []).forEach(function (st) { usual[st.name] = st.avg; });
+    var note = $("plan-note");
+    note.textContent = job.steps_changed
+      ? "changed in jobs.toml since the latest run; the next run does these"
+      : "the next run does these, as set in jobs.toml";
+    note.className = "ds-muted" + (job.steps_changed ? " changed" : "");
+    paint($("plan-view"), JSON.stringify([steps, usual]), function (view) {
+      view.appendChild(el("ol", { className: "steps plan" }, steps.map(function (st, i) {
+        var meta = st["new"] ? "new since the latest run"
+          : (usual[st.name] === undefined ? "" : "usually " + duration(usual[st.name]));
+        return el("li", { className: "step plan" + (st["new"] ? " new" : "") }, [
+          el("div", { className: "n", text: "Step " + (i + 1) }),
+          el("div", { className: "name", text: st.name }),
+          el("div", { className: "meta", text: meta })]);
+      })));
+    });
   }
 
   function logNode(text) {
@@ -7135,6 +7171,11 @@ class JobStatus:
     # The board: every kept run, newest first, and the attempts ahead.
     recent: list[RunRecord] = field(default_factory=list)
     upcoming: list[datetime] = field(default_factory=list)
+    # The steps in jobs.toml now, which the next run uses, as
+    # {"name", "new"}; "new" when the latest run did not have that step.
+    # Names only: a command is expanded from the environment.
+    steps: list[dict] = field(default_factory=list)
+    steps_changed: bool = False  # differs from the latest run's step list
 
     def to_dict(self) -> dict:
         return {
@@ -7166,6 +7207,8 @@ class JobStatus:
             "recent": [brief_run(r) for r in self.recent],
             "upcoming": [a.isoformat(timespec="seconds")
                          for a in self.upcoming],
+            "steps": self.steps,
+            "steps_changed": self.steps_changed,
         }
 
 
@@ -7200,6 +7243,19 @@ def _last(runs: list[RunRecord]) -> RunRecord | None:
                 finished[0] if finished else None)
 
 
+def _step_fields(job: Job, latest: RunRecord | None) -> dict:
+    """The configured steps, compared with the run the page shows as the
+    latest one: a run's own step list is fixed when it starts, so steps
+    added to jobs.toml afterwards appear only here until the next run."""
+    names = [s.name for s in job.steps]
+    before = [s.name for s in latest.steps] if latest else None
+    return {
+        "steps": [{"name": n, "new": before is not None and n not in before}
+                  for n in names],
+        "steps_changed": before is not None and before != names,
+    }
+
+
 def _page_fields(job: Job) -> dict:
     """script/args of a page job; empty for every other job (a hand-edited
     job in jobs.ui.toml is not in page form and shows no script)."""
@@ -7220,13 +7276,15 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
     hasher = cached_hasher(cache)
     for job in cfg.jobs:
         runs = store.runs(job.id, now)
+        running = next((r for r in runs if r.outcome == "running"), None)
+        last = _last(runs)
         out.append(JobStatus(
             job_id=job.id,
             name=job.name,
             schedule=schedule_text(job.schedule),
             due=due_state(job, runs, now, cfg.settings.holidays),
-            last=_last(runs),
-            running=next((r for r in runs if r.outcome == "running"), None),
+            last=last,
+            running=running,
             next_attempt=next_run(job, runs, now, cfg.settings.holidays),
             unmet=_unmet_now(job, store, platform, hasher),
             follow_up=job.follow_up,
@@ -7238,6 +7296,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             pause_seconds=job.pause_seconds,
             recent=runs,
             upcoming=upcoming_runs(job, runs, now, cfg.settings.holidays),
+            **_step_fields(job, running or last),
             **_page_fields(job),
         ))
     cache.flush()

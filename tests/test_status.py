@@ -414,6 +414,75 @@ def test_listing_carries_recent_runs_and_upcoming(tmp_path):
     assert d["upcoming"][:2] == ["2026-11-30T09:00:00", "2026-11-30T11:00:00"]
 
 
+
+# ------------------------------------------------ configured steps
+
+def five_then_seven(tmp_path, running=False):
+    """Brightcove-like: the latest run had five steps, jobs.toml now has
+    seven."""
+    store = StateStore(tmp_path / "state", "m", lambda pid: True)
+    names = ["CMS", "Viewed", "Daily", "Combine", "Parquet"]
+    j = Job("bc", "Brightcove", Path("."), "month", BC_S,
+            tuple(Step(n, "x") for n in names + ["Dashboard", "Copy"]),
+            (), (), {}, None, "", None)
+    cfg = Config(tmp_path / "jobs.toml",
+                 Settings("", Path("."), "e", Path("."), "08:30", 8790, HOLS, ""),
+                 (j,))
+    now = at(MON, "08:00")
+    r = store.new_run("bc", "scheduled", names, 1, now - timedelta(hours=15))
+    r.outcome = "running" if running else "succeeded"
+    store.save(r)
+    (st,) = job_statuses(cfg, store, FakePlatform(), now)
+    return st.to_dict()
+
+
+def test_listing_carries_the_configured_steps_and_marks_new_ones(tmp_path):
+    d = five_then_seven(tmp_path)
+    assert [s["name"] for s in d["steps"]] == [
+        "CMS", "Viewed", "Daily", "Combine", "Parquet", "Dashboard", "Copy"]
+    assert [s["name"] for s in d["steps"] if s["new"]] == ["Dashboard", "Copy"]
+    assert d["steps_changed"] is True
+    # names only: a command is expanded from the environment and stays home
+    assert all(set(s) == {"name", "new"} for s in d["steps"])
+
+
+def test_steps_compare_with_a_running_run_too(tmp_path):
+    d = five_then_seven(tmp_path, running=True)
+    assert [s["name"] for s in d["steps"] if s["new"]] == ["Dashboard", "Copy"]
+
+
+def test_steps_unchanged_and_without_runs(tmp_path):
+    store = StateStore(tmp_path / "state", "m", lambda pid: True)
+    cfg = Config(tmp_path / "jobs.toml",
+                 Settings("", Path("."), "e", Path("."), "08:30", 8790, HOLS, ""),
+                 (job(id="a"), job(id="b")))
+    now = at(MON, "08:00")
+    r = store.new_run("a", "scheduled", ["s"], 1, now - timedelta(hours=1))
+    r.outcome = "succeeded"
+    store.save(r)
+    a, b = (s.to_dict() for s in job_statuses(cfg, store, FakePlatform(), now))
+    assert a["steps"] == [{"name": "s", "new": False}]
+    assert a["steps_changed"] is False
+    # never run: nothing to compare with, so nothing is new
+    assert b["steps"] == [{"name": "s", "new": False}]
+    assert b["steps_changed"] is False
+
+
+def test_a_removed_step_counts_as_changed(tmp_path):
+    store = StateStore(tmp_path / "state", "m", lambda pid: True)
+    cfg = Config(tmp_path / "jobs.toml",
+                 Settings("", Path("."), "e", Path("."), "08:30", 8790, HOLS, ""),
+                 (job(id="a"),))
+    now = at(MON, "08:00")
+    r = store.new_run("a", "scheduled", ["s", "gone"], 1, now - timedelta(hours=1))
+    r.outcome = "failed"
+    store.save(r)
+    (st,) = job_statuses(cfg, store, FakePlatform(), now)
+    d = st.to_dict()
+    assert d["steps"] == [{"name": "s", "new": False}]
+    assert d["steps_changed"] is True
+
+
 # ------------------------------------------------ typical durations
 
 def hist(outcome, secs, steps):

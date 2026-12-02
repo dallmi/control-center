@@ -242,6 +242,11 @@ class JobStatus:
     # The board: every kept run, newest first, and the attempts ahead.
     recent: list[RunRecord] = field(default_factory=list)
     upcoming: list[datetime] = field(default_factory=list)
+    # The steps in jobs.toml now, which the next run uses, as
+    # {"name", "new"}; "new" when the latest run did not have that step.
+    # Names only: a command is expanded from the environment.
+    steps: list[dict] = field(default_factory=list)
+    steps_changed: bool = False  # differs from the latest run's step list
 
     def to_dict(self) -> dict:
         return {
@@ -273,6 +278,8 @@ class JobStatus:
             "recent": [brief_run(r) for r in self.recent],
             "upcoming": [a.isoformat(timespec="seconds")
                          for a in self.upcoming],
+            "steps": self.steps,
+            "steps_changed": self.steps_changed,
         }
 
 
@@ -307,6 +314,19 @@ def _last(runs: list[RunRecord]) -> RunRecord | None:
                 finished[0] if finished else None)
 
 
+def _step_fields(job: Job, latest: RunRecord | None) -> dict:
+    """The configured steps, compared with the run the page shows as the
+    latest one: a run's own step list is fixed when it starts, so steps
+    added to jobs.toml afterwards appear only here until the next run."""
+    names = [s.name for s in job.steps]
+    before = [s.name for s in latest.steps] if latest else None
+    return {
+        "steps": [{"name": n, "new": before is not None and n not in before}
+                  for n in names],
+        "steps_changed": before is not None and before != names,
+    }
+
+
 def _page_fields(job: Job) -> dict:
     """script/args of a page job; empty for every other job (a hand-edited
     job in jobs.ui.toml is not in page form and shows no script)."""
@@ -327,13 +347,15 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
     hasher = cached_hasher(cache)
     for job in cfg.jobs:
         runs = store.runs(job.id, now)
+        running = next((r for r in runs if r.outcome == "running"), None)
+        last = _last(runs)
         out.append(JobStatus(
             job_id=job.id,
             name=job.name,
             schedule=schedule_text(job.schedule),
             due=due_state(job, runs, now, cfg.settings.holidays),
-            last=_last(runs),
-            running=next((r for r in runs if r.outcome == "running"), None),
+            last=last,
+            running=running,
             next_attempt=next_run(job, runs, now, cfg.settings.holidays),
             unmet=_unmet_now(job, store, platform, hasher),
             follow_up=job.follow_up,
@@ -345,6 +367,7 @@ def job_statuses(cfg: Config, store: StateStore, platform: Platform,
             pause_seconds=job.pause_seconds,
             recent=runs,
             upcoming=upcoming_runs(job, runs, now, cfg.settings.holidays),
+            **_step_fields(job, running or last),
             **_page_fields(job),
         ))
     cache.flush()

@@ -241,6 +241,9 @@ button { font-family: var(--font-sans); }
 .step .meta { font-size: 0.75rem; color: var(--grey-4); display: flex; align-items: center; gap: 0.3rem; margin-top: 0.1rem; }
 .step.failed .meta { color: var(--black); }
 .step.failed .meta .ico { color: var(--primary); }
+.steps.plan { margin-top: 0; }
+.step.new .meta { color: var(--black); font-weight: 600; }
+#plan-note.changed { color: var(--black); }
 
 .checks { margin: var(--sp-3) 0; }
 .checks summary { cursor: pointer; color: var(--grey-6); }
@@ -497,6 +500,11 @@ kbd {
       </div>
       <dl id="d-facts" class="facts"></dl>
       <div id="d-needs"></div>
+
+      <div id="plan" class="part" hidden>
+        <div class="part-head"><h3 class="ds-h3">Steps</h3><span id="plan-note" class="ds-muted"></span></div>
+        <div id="plan-view"></div>
+      </div>
 
       <div class="part">
         <div class="part-head"><h3 id="run-title" class="ds-h3">Latest run</h3></div>
@@ -1656,6 +1664,7 @@ kbd {
     } else if (!runId) {
       state.run = null;
     }
+    renderPlan(job);
     renderRunView(job);
     renderDurations();
     renderHistory(job);
@@ -1795,6 +1804,33 @@ kbd {
       el("div", { className: "n", text: "Step " + (index + 1) }),
       el("div", { className: "name", text: step.name }),
       el("div", { className: "meta" }, meta)]);
+  }
+
+  // The steps jobs.toml holds now, which the next run uses. A run keeps the
+  // step list it started with, so a step added since shows up here first.
+  // Page jobs list their scripts under the title already.
+  function renderPlan(job) {
+    var steps = job.steps || [];
+    var box = $("plan");
+    box.hidden = !steps.length || isPageJob(job);
+    if (box.hidden) { return; }
+    var usual = {};
+    ((state.durations && state.durations.steps) || []).forEach(function (st) { usual[st.name] = st.avg; });
+    var note = $("plan-note");
+    note.textContent = job.steps_changed
+      ? "changed in jobs.toml since the latest run; the next run does these"
+      : "the next run does these, as set in jobs.toml";
+    note.className = "ds-muted" + (job.steps_changed ? " changed" : "");
+    paint($("plan-view"), JSON.stringify([steps, usual]), function (view) {
+      view.appendChild(el("ol", { className: "steps plan" }, steps.map(function (st, i) {
+        var meta = st["new"] ? "new since the latest run"
+          : (usual[st.name] === undefined ? "" : "usually " + duration(usual[st.name]));
+        return el("li", { className: "step plan" + (st["new"] ? " new" : "") }, [
+          el("div", { className: "n", text: "Step " + (i + 1) }),
+          el("div", { className: "name", text: st.name }),
+          el("div", { className: "meta", text: meta })]);
+      })));
+    });
   }
 
   function logNode(text) {
