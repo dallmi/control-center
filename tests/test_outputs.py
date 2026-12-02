@@ -24,7 +24,7 @@ def rule(**kw):
     (r"R\x_20270131.csv", r"R\x_<date>.csv"),
     (r"R\2027\a.csv", r"R\<date>\a.csv"),
     (r"R\report_2027_13.csv", r"R\report_2027_13.csv"),
-    (r"R\6057940598001.json", r"R\6057940598001.json"),
+    (r"R\1234567890123.json", r"R\1234567890123.json"),
     (r"R\v2027x\a.csv", r"R\v2027x\a.csv")])
 def test_generalize(raw, out):
     assert generalize(raw) == out
@@ -129,3 +129,14 @@ def test_rule_key_names_kind_source_how_and_target():
     assert rule_key(r) != rule_key(rule(source=r"D:\R\<date>\b.csv",
                                         deliver_to=Path(r"D:\T"),
                                         how="env:OUT"))
+
+
+def test_with_option_doubles_a_trailing_backslash():
+    # "X:\" would end the quote with \" on the Windows command line
+    assert with_option("run.py", "--out", "X:\\") == 'run.py --out "X:\\\\"'
+    assert with_option('run.py --out "D:\\a"', "--out", "D:\\b\\") \
+        == 'run.py --out "D:\\b\\\\"'
+    assert with_option("run.py", "--out", "D:\\b") == 'run.py --out "D:\\b"'
+    # the doubled value is replaced cleanly by the next run's value
+    once = with_option("run.py", "--out", "X:\\")
+    assert with_option(once, "--out", "Y:\\T") == 'run.py --out "Y:\\T"'

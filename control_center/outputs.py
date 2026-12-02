@@ -145,8 +145,11 @@ def target_folder(rule: OutputRule, run_start: datetime, source_date: date | Non
 
 
 def with_option(cmd: str, flag: str, value: str) -> str:
-    """Set `flag "value"` in a command line: replace it when present, else append."""
-    new = f'{flag} "{value}"'
+    """Set `flag "value"` in a command line: replace it when present, else
+    append. Backslashes at the end of the value are doubled, so a drive root
+    (X:\\) does not escape the closing quote on the Windows command line."""
+    tail = value[len(value.rstrip("\\")):]
+    new = f'{flag} "{value}{tail}"'
     pattern = re.compile(r'(?<!\S)' + re.escape(flag) + r'\s+(?:"[^"]*"|\S+)')
     if pattern.search(cmd):
         return pattern.sub(lambda _m: new, cmd, count=1)

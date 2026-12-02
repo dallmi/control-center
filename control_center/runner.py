@@ -206,25 +206,28 @@ class _Run:
                         + "; ".join(r.target for r in not_written))
             return
 
-        delivery = self.deliver_outputs(written)
-        if delivery.missing_required:
-            self.finish("failed", "exited 0 but did not write: "
-                        + "; ".join(delivery.missing_required))
-            return
-
         ids = {i for r in pre if r.check == "new_file" for i in r.fingerprints}
+        cloud = self.platform.is_cloud_only
         if ids:
-            cloud = self.platform.is_cloud_only
             months = month_files(job.pre, pre, job.cwd, self.hasher, cloud)
             if months.missing:
                 # Step 1 left a new export under its own name (for GEDULD:
                 # a file for that month already exists). Later steps only
                 # read month-named files, so this run did not process it:
                 # fail loudly and keep it new, so the next attempt retries.
+                # Nothing of this run is delivered.
                 self.finish("failed",
                             "new input not renamed to a month file name "
                             "(target exists?): " + ", ".join(months.missing))
                 return
+
+        delivery = self.deliver_outputs(written)
+        if delivery.missing_required:
+            self.finish("failed", "exited 0 but did not write: "
+                        + "; ".join(delivery.missing_required))
+            return
+
+        if ids:
             if month_from_names(job):
                 rec.periods = months.periods
             # Content hashes: an input a step renamed keeps its hash and so
@@ -253,7 +256,7 @@ class _Run:
                                      self.store.root)
         except Exception as exc:
             print(f"{job.id}: could not record the written files: {exc}")
-            return Written([], str(exc))
+            return Written([], str(exc) or type(exc).__name__)
         try:
             self.store.write_written(job.id, self.rec.run_id, written)
         except Exception as exc:

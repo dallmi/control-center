@@ -31,7 +31,7 @@
 2. A target file held open (Excel) - `os.replace` raises `PermissionError`: the rule shows `failed` with the reason, the temporary file is removed, the old target file is unchanged, the run stays `succeeded`. (Task 5)
 3. A written path that differs from the rule's `source` only in letter case (`Output\Report.CSV`) still matches: Windows paths are case-insensitive. (Task 2)
 4. A watched folder that is unreachable (network drive offline) is skipped and named in the incomplete note; the run's outcome is unaffected. (Task 4)
-5. Numbers that only look like dates stay literal: `report_2027_13.csv`, an id `6057940598001`, `v2027` inside a word. (Task 2)
+5. Numbers that only look like dates stay literal: `report_2027_13.csv`, an id `1234567890123`, `v2027` inside a word. (Task 2)
 
 ---
 
@@ -108,7 +108,7 @@ def test_outputs_and_watch_round_trip(tmp_path):
     (r"R\x_202701.csv", r"R\x_<date>.csv"),
     (r"R\2027\a.csv", r"R\<date>\a.csv"),
     (r"R\report_2027_13.csv", r"R\report_2027_13.csv"),
-    (r"R\6057940598001.json", r"R\6057940598001.json"),
+    (r"R\1234567890123.json", r"R\1234567890123.json"),
     (r"R\v2027x\a.csv", r"R\v2027x\a.csv")])
 def test_generalize(raw, out): assert generalize(raw) == out
 

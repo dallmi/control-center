@@ -259,11 +259,14 @@ Center never creates it) and how:
   renamed, so a half-written file never shows. Only a file of the same name is
   replaced; nothing else in the target is touched or deleted.
 - A script setting (an environment variable or folder option the scan found,
-  listed as `setting: NAME`): the Control Center sets it, so the script writes
-  straight to the target. With a setting the old place is no longer written;
+  listed as `setting: NAME`; settings that do not look like a folder only
+  after **Show all settings**): the Control Center sets it, so the script
+  writes straight to the target. With a setting the old place is no longer written;
   a consumer that reads it there needs **Copy**. The dialog says so, and
   chooses **Copy** itself when a later step of the job reads the old place.
-  One setting serves one output. The dialog proposes the folder the setting
+  One setting serves one output. With a setting the script itself writes into
+  the chosen folder, so the promise that nothing in the target is deleted or
+  touched covers copies only. The dialog proposes the folder the setting
   points to today (a relative value is read in the step's folder) and lets you
   choose any folder from the output's own folder up.
 

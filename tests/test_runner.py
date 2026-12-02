@@ -1508,3 +1508,39 @@ def test_unreachable_folder_overlapping_a_required_rule_is_softened(
     assert rec.deliveries[0]["status"] == "failed"
     assert rec.deliveries[0]["reason"] == reason
     assert plat.notifications == [("Job: output not delivered", reason)]
+
+
+def test_month_file_failure_delivers_nothing(tmp_path, env):
+    """The run fails because the new input was not renamed: no output of
+    that run is delivered."""
+    store, plat = env
+    team = tmp_path / "team"
+    team.mkdir()
+    job = replace(_geduld(tmp_path), outputs=(
+        OutputRule(source=str(tmp_path / "rename_step.py"), kind="file",
+                   deliver_to=team),))
+    (tmp_path / "in" / "export.xlsx").write_text("no date inside")
+    (tmp_path / "rename_step.py").touch()  # written during the run
+    rec = run(make_cfg(tmp_path, job), "g", "scheduled", store, plat)
+    assert rec.outcome == "failed"
+    assert rec.reason.startswith("new input not renamed")
+    assert rec.deliveries == []
+    assert list(team.iterdir()) == []
+
+
+def test_recording_failure_without_message_is_named(tmp_path, env,
+                                                    monkeypatch):
+    store, plat = env
+
+    def boom(*a, **kw):
+        raise RuntimeError()
+
+    monkeypatch.setattr(runner, "record_written", boom)
+    job = _with_outputs(make_job(tmp_path, [Step("A", py("pass"))]),
+                        OutputRule(source=str(tmp_path / "a.csv"),
+                                   kind="file", deliver_to=tmp_path))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded"
+    assert rec.deliveries[0]["status"] == "failed"
+    assert rec.deliveries[0]["reason"] == (
+        "could not record what the run wrote (RuntimeError)")
