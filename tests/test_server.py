@@ -1359,11 +1359,29 @@ def test_preview_proposes_common_folder(out_env):
             "how": "env:OUT_DIR"}  # no default, no setting_folder
     # without a run there is nothing to propose from
     assert _preview(client, rule)[1]["setting_folder"] is None
-    _written_run(store, tmp_path, [a, b])
+    c = tmp_path / "csv" / "c.csv"  # unrelated, also in the job folder
+    _written_run(store, tmp_path, [a, b, c])
     status, data = _preview(client, rule)
     assert status == 200
     assert data["setting_folder"] == str(tmp_path / "_Reports")
     assert data["moves"] == [str(a), str(b)]
+    assert data["replaces_post"] == []
+    # the level chosen in the dialog decides what moves
+    deeper = _preview(client, dict(
+        rule, setting_folder=str(tmp_path / "_Reports" / "A")))[1]
+    assert deeper["moves"] == [str(a)]
+    up = _preview(client, dict(rule, setting_folder=str(tmp_path)))[1]
+    assert up["moves"] == [str(a), str(b), str(c)]
+
+
+def test_preview_proposes_a_single_files_own_folder(out_env):
+    client, plat, store, tmp_path = out_env
+    x = tmp_path / "out" / "x.csv"
+    _written_run(store, tmp_path, [x])
+    data = _preview(client, {"source": str(x), "deliver_to": "{projects}/d",
+                             "how": "env:OUT_DIR"})[1]
+    assert data["setting_folder"] == str(tmp_path / "out")
+    assert data["moves"] == [str(x)]
 
 
 def test_preview_setting_folder_prefers_given_then_default(out_env):
@@ -1490,3 +1508,37 @@ def test_preview_option_rule_reads_from_its_own_step(tmp_path):
             rule, how="option:Make:--out-dir"))[1]["later_step_reads"] is True
         assert _preview(client, dict(
             rule, how="option:Final:--out-dir"))[1]["later_step_reads"] is False
+
+
+@pytest.mark.parametrize("step_cwd", [None, "sub"])
+def test_preview_reads_a_relative_setting_value_in_its_step_folder(
+        tmp_path, step_cwd):
+    """argparse/env default 'output' is the folder below the step's cwd
+    (else the job's cwd), not below the Control Center's own folder."""
+    base = tmp_path / step_cwd if step_cwd else tmp_path
+    base.mkdir(exist_ok=True)
+    (base / "c.py").write_text(
+        "import os\nd = os.environ.get('OUT_DIR', 'output')\n",
+        encoding="utf-8")
+    cwd = f", cwd = '{{projects}}/{step_cwd}'" if step_cwd else ""
+    job = _own_job(tmp_path, f"[{{ name = 'Make', cmd = 'c.py'{cwd} }}]")
+    for client, plat, store, _ in _serve(tmp_path, FakePlatform(), job=job):
+        x = base / "output" / "x.csv"
+        _written_run(store, tmp_path, [x])
+        rule = {"source": str(x), "deliver_to": "{projects}/d",
+                "how": "env:OUT_DIR"}
+        data = _preview(client, rule)[1]
+        assert data["setting_folder"] == str(base / "output")
+        assert data["moves"] == [str(x)]
+        copy = {"source": str(x), "deliver_to": "{projects}/d"}
+        assert _preview(client, copy)[1]["suggested_how"] == "env:OUT_DIR"
+
+
+def test_preview_without_a_deliver_to_shows_no_target(out_env):
+    client, *_ = out_env
+    status, data = _preview(client, {"source": "{projects}/out/a.csv"})
+    assert status == 200 and data["target"] is None
+    status, data = _preview(client, {"source": "{projects}/out/a.csv",
+                                     "deliver_to": "out"})
+    assert status == 400 and "deliver_to must be an absolute folder" \
+        in data["error"]

@@ -6,7 +6,8 @@ import pytest
 
 from control_center.config import (
     Check, ConfigError, Schedule, format_schedule, load_config,
-    PAGE_HEADER, is_page_owned, parse_schedule,
+    PAGE_HEADER, is_absolute_text, is_page_owned, load_output_rule,
+    parse_schedule,
 )
 from tests.fakes import write_config
 
@@ -587,3 +588,41 @@ def test_job_without_outputs_has_empty_defaults(tmp_path):
     write_config(tmp_path, JOB)
     j = load_config(tmp_path / "jobs.toml").jobs[0]
     assert j.outputs == () and j.watch == ()
+
+
+@pytest.mark.parametrize("text, ok", [
+    ("D:\\Team", True), ("d:/team", True), ("\\\\server\\share\\x", True),
+    ("/srv/team", True), ("output", False), (".", False), ("", False),
+    ("D:team", False), ("\\Team", False), ("%OUT%\\x", False),
+    ("{projects}\\x", False)])
+def test_is_absolute_text_reads_windows_text_anywhere(text, ok):
+    assert is_absolute_text(text) is ok
+
+
+ABS_MSG = ("must be an absolute folder "
+           "(a drive letter or \\\\server\\share path)")
+
+
+@pytest.mark.parametrize("field, rule", [
+    ("deliver_to", "source = 'out\\a.csv', deliver_to = 'output'"),
+    ("deliver_to", "source = 'out\\a.csv', deliver_to = '%NOT_SET%\\x'"),
+    ("setting_folder", RULE + ", how = 'env:OUT_DIR', "
+     "setting_folder = 'output'")])
+def test_relative_rule_folders_are_refused(tmp_path, field, rule):
+    with pytest.raises(ConfigError) as e:
+        _outputs(tmp_path, rule)
+    assert str(e.value) == f"job 'alpha': outputs[0]: {field} {ABS_MSG}"
+
+
+@pytest.mark.parametrize("entry", ["out", "", "."])
+def test_relative_watch_folders_are_refused(tmp_path, entry):
+    write_config(tmp_path, JOB + f"watch = ['D:\\Tools', '{entry}']\n")
+    with pytest.raises(ConfigError) as e:
+        load_config(tmp_path / "jobs.toml")
+    assert str(e.value) == f"job 'alpha': watch[1] {ABS_MSG}"
+
+
+def test_preview_rule_refuses_a_relative_folder_too():
+    with pytest.raises(ConfigError, match="deliver_to must be an absolute"):
+        load_output_rule({"source": "D:\\a.csv", "deliver_to": "."},
+                         frozenset(), {"projects": "D:\\P"}, {})

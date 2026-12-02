@@ -247,8 +247,9 @@ the delivery targets and any folder added with **Add folder to watch**. The
 an unreachable folder is skipped and named, and `state/` is never listed.
 
 **Choosing an output.** Unfold **Written by the latest run** and tick a file or
-a folder. The dialog asks for the folder (**Deliver to**, which must exist;
-the Control Center never creates it) and how:
+a folder. The dialog asks for the folder (**Deliver to**, an absolute folder
+with a drive letter or a `\\server\share` path, which must exist; the Control
+Center never creates it) and how:
 
 - **Copy**: the script keeps writing where it always has. After a successful
   run the file is copied to a temporary name in the target folder and
@@ -259,7 +260,9 @@ the Control Center never creates it) and how:
   straight to the target. With a setting the old place is no longer written;
   a consumer that reads it there needs **Copy**. The dialog says so, and
   chooses **Copy** itself when a later step of the job reads the old place.
-  One setting serves one output.
+  One setting serves one output. The dialog proposes the folder the setting
+  points to today (a relative value is read in the step's folder) and lets you
+  choose any folder from the output's own folder up.
 
 **Newest only or Keep history.** **Newest only** replaces the file of the same
 name. **Keep history** puts each delivery into its own subfolder: a preset

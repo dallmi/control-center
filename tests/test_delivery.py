@@ -11,7 +11,8 @@ from control_center.config import (
 )
 from control_center.delivery import (
     Written, copy_into, deliver, later_step_reads, plan_settings,
-    propose_setting_folder, record_written, redeliver, watched_folders,
+    propose_setting_folder, record_written, redeliver, setting_value,
+    watched_folders,
 )
 from control_center.outputs import rule_key
 from control_center.state import StateStore
@@ -632,25 +633,67 @@ def test_redeliver_ignores_items_without_a_current_rule(tmp_path):
 
 # --------------------------------------------- setting folder and readers
 
-def test_propose_setting_folder_is_the_common_folder(tmp_path):
+def _w(*paths):
+    return Written([{"path": str(p), "size": 1, "mtime": "x"} for p in paths])
+
+
+def test_propose_setting_folder_climbs_dates_then_to_siblings(tmp_path):
     a = tmp_path / "_Reports" / "A" / "2027_02" / "a.csv"
     b = tmp_path / "_Reports" / "B" / "2027_02" / "b.csv"
-    elsewhere = tmp_path.parent / "other" / "c.csv"
-    for p in (a, b):
-        put(p)
-    w = Written([{"path": str(p), "size": 1, "mtime": "x"}
-                 for p in (a, b, elsewhere)])
-    assert propose_setting_folder(w, tmp_path) == tmp_path / "_Reports"
-    one = Written([{"path": str(a), "size": 1, "mtime": "x"}])
-    assert propose_setting_folder(one, tmp_path) == a.parent
-    assert propose_setting_folder(Written([]), tmp_path) == tmp_path
+    c = tmp_path / "csv" / "c.csv"
+    # the run also wrote elsewhere in the job folder: that does not pull
+    # the proposal up to the job folder
+    assert propose_setting_folder(_w(a, b, c), str(a), "file", tmp_path) \
+        == tmp_path / "_Reports"
+    # alone, the dated folder's parent
+    assert propose_setting_folder(_w(a, c), str(a), "file", tmp_path) \
+        == tmp_path / "_Reports" / "A"
+    # the source as a saved rule holds it
+    gen = str(tmp_path / "_Reports" / "A" / "<date>" / "a.csv")
+    assert propose_setting_folder(_w(a, b), gen, "file", tmp_path) \
+        == tmp_path / "_Reports"
+    x = tmp_path / "out" / "x.csv"
+    assert propose_setting_folder(_w(x), str(x), "file", tmp_path) \
+        == tmp_path / "out"
+    # a folder output starts at the folder itself
+    assert propose_setting_folder(_w(x), str(tmp_path / "out"), "folder",
+                                  tmp_path) == tmp_path / "out"
+
+
+def test_propose_setting_folder_stays_at_or_below_the_watched_folder(
+        tmp_path):
+    a = tmp_path / "_Reports" / "A" / "2027_02" / "a.csv"
+    b = tmp_path / "_Reports" / "B" / "2027_02" / "b.csv"
+    watched = tmp_path / "_Reports" / "A"
+    assert propose_setting_folder(_w(a, b), str(a), "file", watched) \
+        == watched
+    top = tmp_path / "2027" / "a.csv"  # dates climb no higher either
+    assert propose_setting_folder(_w(top), str(top), "file", tmp_path) \
+        == tmp_path
 
 
 def test_propose_setting_folder_ignores_letter_case():
     w = Written([{"path": r"D:\Tools\Out\A\a.csv", "size": 1, "mtime": "x"},
                  {"path": r"d:\tools\out\B\b.csv", "size": 1, "mtime": "x"}])
-    assert str(propose_setting_folder(w, Path(r"D:\Tools"))).replace(
-        "\\", "/").lower().endswith("out")
+    assert str(propose_setting_folder(
+        w, r"D:\Tools\Out\A\a.csv", "file", Path(r"D:\Tools"))) \
+        == r"D:\Tools\Out"
+
+
+def test_setting_value_reads_a_relative_value_in_the_step_folder(tmp_path):
+    job = replace(job_with(tmp_path, steps=(
+        Step("a", "a.py"), Step("b", "b.py", cwd=tmp_path / "sub"))),
+        vars={"VAR_DIR": "from-var"})
+    rel = Setting("env:OUT", "OUT", "output", "a.py", 1, True, 0)
+    assert setting_value(job, rel) == str(tmp_path / "output")
+    assert setting_value(job, replace(rel, step=1)) == str(
+        tmp_path / "sub" / "output")
+    assert setting_value(job, replace(rel, default=r"D:\T")) == r"D:\T"
+    assert setting_value(job, replace(rel, default=None)) is None
+    var = Setting("env:VAR_DIR", "VAR_DIR", r"D:\T", "a.py", 1, True, 0)
+    assert setting_value(job, var) == str(tmp_path / "from-var")
+    opt = Setting("option:a:--out", "--out", "./o", "a.py", 1, True, 0)
+    assert setting_value(job, opt) == str(tmp_path / "o")
 
 
 def test_later_step_reads_counts_only_later_steps_at_or_below():

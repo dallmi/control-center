@@ -2445,6 +2445,16 @@ kbd {
     return out;
   }
 
+  // The folders a setting can point to: the output's own folder (a folder
+  // output: the folder itself) and every folder above it. In a saved
+  // source the levels start above its first date.
+  function settingLevels(source, kind) {
+    var at = source.indexOf("<date>");
+    var folder = at >= 0 ? source.slice(0, at).replace(/[^\\\/]*$/, "")
+      : kind === "folder" ? source : folderOf(source);
+    return folderLevels(folder);
+  }
+
   function checkText(c) { return c ? c.check + " " + (c.glob || c.path || c.url || "") : "?"; }
 
   function sizeText(bytes) {
@@ -2776,7 +2786,7 @@ kbd {
     var e = outEdit;
     if (!e) { return; }
     var seq = ++e.seq, rule = outputFromForm();
-    if (!rule.deliver_to) { rule.deliver_to = "."; }  // the target waits for a folder; the rest can be shown
+    if (!rule.deliver_to) { delete rule.deliver_to; }  // the target waits for a folder; the rest can be shown
     var res;
     try { res = await api("POST", "/api/jobs/" + enc(e.jobId) + "/outputs/preview", { rule: rule, index: e.index }); }
     catch (err) { res = { ok: false, status: 0, data: null, text: err.message }; }
@@ -2803,10 +2813,9 @@ kbd {
         return queueOutputPreview(0);
       }
       e.howChanged = false;
-      if (how !== "copy" && !e.settingFolder && p.setting_folder) {
-        e.levels = folderLevels(p.setting_folder);  // the proposal and its parents to choose from
-      } else if (how !== "copy" && e.settingFolder && !e.levels) {
-        e.levels = folderLevels(e.settingFolder);
+      if (how !== "copy" && !e.levels) {
+        // from the ticked file's own folder up; the proposal is preselected
+        e.levels = settingLevels(e.index === null ? e.source : p.generalized, e.kind);
       }
     }
     renderOutputPreview(res);
@@ -2848,12 +2857,14 @@ kbd {
             onclick: function () { openOutput(e.jobId, other); } })]));
       }
       if (p.setting_folder) {
-        var levels = e.levels || folderLevels(p.setting_folder);
-        if (levels.indexOf(p.setting_folder) < 0) { levels = [p.setting_folder].concat(levels); }
+        var levels = e.levels || [], chosen = levels.filter(function (f) {
+          return normPath(f) === normPath(p.setting_folder);
+        })[0];
+        if (!chosen) { chosen = p.setting_folder; levels = [chosen].concat(levels); }
         var pick = el("select", { "aria-label": "Folder " + name + " points to today",
           onchange: function () { e.settingFolder = pick.value; queueOutputPreview(0); } },
           levels.map(function (f) { return el("option", { value: f, text: f }); }));
-        pick.value = p.setting_folder;
+        pick.value = chosen;
         setting.appendChild(el("div", { className: "ed-line" }, [el("code", { text: name }), "points to", pick, "today"]));
         setting.appendChild(el("div", {}, [DIRECT_WRITE, el("code", { text: p.setting_folder }), "."]));
         var moves = p.moves || [];

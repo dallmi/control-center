@@ -43,6 +43,11 @@ HOW_RE = re.compile(r"copy|env:[A-Za-z_][A-Za-z0-9_]*"
                     r"|option:(.+):(-{1,2}[A-Za-z][A-Za-z0-9_-]*)")
 DATE_MARK = "<date>"
 BRACE_RE = re.compile(r"\{(\w+)\}")
+# A drive letter (D:\ or D:/), a \\server\share path or a POSIX root; read
+# as text, so Windows paths are judged the same on every system.
+ABSOLUTE_RE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|/)")
+ABSOLUTE_HINT = ("must be an absolute folder "
+                 "(a drive letter or \\\\server\\share path)")
 PCT_RE = re.compile(r"%([^%\s]+)%")
 
 
@@ -230,6 +235,21 @@ def expand(text: str, ctx: Mapping[str, str], env: Mapping[str, str],
     return PCT_RE.sub(pct, BRACE_RE.sub(brace, text))
 
 
+def is_absolute_text(text: str) -> bool:
+    """`text` names an absolute folder: D:\\..., \\\\server\\..., or /...
+    (also for Windows text read on another system)."""
+    return bool(ABSOLUTE_RE.match(text))
+
+
+def _folder(text: str, where: str) -> Path:
+    """An expanded folder of a rule or a watch entry, which must be
+    absolute: a relative one would be read against whatever folder the
+    runner happens to run in."""
+    if not is_absolute_text(text):
+        raise ConfigError(f"{where} {ABSOLUTE_HINT}")
+    return Path(text)
+
+
 def _str(table: dict, key: str, where: str, default: str | None = None) -> str:
     if key not in table:
         if default is None:
@@ -317,8 +337,8 @@ def _output_rule(r: dict, w: str, step_names: frozenset, ctx, env,
             f"{w}: how names step '{m.group(1)}', which the job "
             "does not have")
     source = _expand(_str(r, "source", w), ctx, env, f"{w}.source")
-    deliver_to = Path(_expand(_str(r, "deliver_to", w), ctx, env,
-                              f"{w}.deliver_to"))
+    deliver_to = _folder(_expand(_str(r, "deliver_to", w), ctx, env,
+                                 f"{w}.deliver_to"), f"{w}: deliver_to")
     setting = None
     if how == "copy":
         if "setting_folder" in r:
@@ -326,8 +346,9 @@ def _output_rule(r: dict, w: str, step_names: frozenset, ctx, env,
                 f"{w}: setting_folder only goes with env: or option:")
     else:
         if "setting_folder" in r:
-            setting = Path(_expand(_str(r, "setting_folder", w), ctx, env,
-                                   f"{w}.setting_folder"))
+            setting = _folder(_expand(_str(r, "setting_folder", w), ctx,
+                                      env, f"{w}.setting_folder"),
+                              f"{w}: setting_folder")
         elif not partial:
             raise ConfigError(f"{w}: how '{how}' needs a setting_folder")
         if how in settings:
@@ -349,7 +370,7 @@ def _load_watch(raw: object, jid: str, ctx, env) -> tuple[Path, ...]:
     w = f"job '{jid}': watch"
     if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
         raise ConfigError(f"{w} must be a list of folders")
-    return tuple(Path(_expand(x, ctx, env, f"{w}[{i}]"))
+    return tuple(_folder(_expand(x, ctx, env, f"{w}[{i}]"), f"{w}[{i}]")
                  for i, x in enumerate(raw))
 
 

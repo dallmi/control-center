@@ -271,3 +271,16 @@ def test_page_adds_no_colour_literal():
     assert found <= {"#404040", "#8E8D83", "#E60000", "#FFFFFF",
                      "rgba(0, 0, 0, 0.2)", "rgba(0, 0, 0, 0.22)",
                      "rgba(64, 64, 64, 0.4)"}
+
+
+def test_setting_levels_reach_down_to_the_outputs_own_folder():
+    # every folder from the output's own folder up, not only the proposal
+    # and the folders above it
+    html = PAGE.read_text(encoding="ascii")
+    body = _function_body(html, "settingLevels")
+    assert "folderLevels(" in body and '"<date>"' in body
+    load = _function_body(html, "loadOutputPreview")
+    assert "settingLevels(" in load
+    assert "folderLevels(p.setting_folder)" not in load
+    # a rule without a delivery folder yet is previewed without one
+    assert 'rule.deliver_to = "."' not in load

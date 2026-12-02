@@ -22,7 +22,7 @@ from control_center.config_doc import Doc, VersionConflict
 from control_center.checks import _resolve
 from control_center.delivery import (
     _below, _contains, _parts, failed_rules, item_rules, later_step_reads,
-    propose_setting_folder, watched_folders,
+    propose_setting_folder, setting_value, watched_folders,
 )
 from control_center.outputs import date_width, generalize, match, target_folder
 from control_center.periods import next_attempt
@@ -411,6 +411,10 @@ class _Handler(BaseHTTPRequestHandler):
             raise _error(400, "index must be a number or null")
         if isinstance(raw.get("source"), str):  # as the page would save it
             raw = dict(raw, source=generalize(raw["source"]))
+        to = raw.get("deliver_to")
+        no_target = to is None or (isinstance(to, str) and not to.strip())
+        if no_target:  # not chosen yet: the rest can still be shown
+            raw = dict(raw, deliver_to=self.server.app_dir.resolve().anchor)
         try:
             rule = load_output_rule(raw, frozenset(s.name for s in job.steps),
                                     placeholder_context(cfg.settings),
@@ -422,23 +426,20 @@ class _Handler(BaseHTTPRequestHandler):
         entries = written.entries if written else []
         setting = next((s for s in scan.settings if s.how == rule.how), None)
 
-        def value_of(s) -> str | None:
-            if s.how.startswith("env:") and job.vars.get(s.name):
-                return job.vars[s.name]
-            return s.default or None
-
         folder = step = None
         if rule.how != "copy":
             folder = rule.setting_folder
-            if folder is None and setting is not None and value_of(setting):
-                folder = Path(value_of(setting))
+            if folder is None and setting is not None:
+                value = setting_value(job, setting)
+                folder = Path(value) if value else None
             if folder is None and entries:
                 inside = [f for f, _ in watched_folders(job, scan)
                           if _contains(f, rule.source)]
                 if inside:
                     found_in = max(inside, key=lambda f: len(_parts(f)))
                     if any(_below(e["path"], found_in) for e in entries):
-                        folder = propose_setting_folder(written, found_in)
+                        folder = propose_setting_folder(
+                            written, rule.source, rule.kind, found_in)
             m = HOW_RE.fullmatch(rule.how)
             if rule.how.startswith("option:"):
                 step = next((i for i, s in enumerate(job.steps)
@@ -467,10 +468,12 @@ class _Handler(BaseHTTPRequestHandler):
                 target = target_folder(rule, self.server.now(), max(whens))
         else:
             target = target_folder(rule, self.server.now(), None)
+        if no_target:
+            target = None
         suggested = "copy"
         if not reads:
             for s in scan.settings:
-                value = value_of(s)
+                value = setting_value(job, s)
                 if not (value and _contains(value, rule.source)):
                     continue
                 if not later_step_reads(job, scan, s.step, Path(value)):

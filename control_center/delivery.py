@@ -20,15 +20,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from control_center.config import HOW_RE, Config, Job, OutputRule
+from control_center.config import (
+    HOW_RE, Config, Job, OutputRule, is_absolute_text,
+)
 from control_center.outputs import (
-    DATE_MARK, match, rule_key, target_folder, with_option,
+    DATE_MARK, generalize, match, rule_key, target_folder, with_option,
 )
 from control_center.platform import Platform
-from control_center.script_scan import ScanResult
+from control_center.script_scan import ScanResult, Setting
 from control_center.state import HEARTBEAT_EVERY, RunRecord, StateStore
 
-_ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/)")
 _SEP = re.compile(r"[\\/]")
 
 
@@ -74,7 +75,7 @@ def watched_folders(job: Job, scan: ScanResult) -> list[tuple[Path, str]]:
             folder = Path(job.cwd) / folder  # as checks.py resolves targets
         add(folder, "post-check")
     for s in scan.settings:
-        if s.folder_like and s.default and _ABS.match(s.default):
+        if s.folder_like and s.default and is_absolute_text(s.default):
             add(Path(s.default), "setting default")
     for p in scan.paths:
         add(Path(p.folder), f"written in {p.file}")
@@ -434,24 +435,57 @@ def _contains(folder, path) -> bool:
         == [x.casefold() for x in _parts(folder)])
 
 
-def propose_setting_folder(written: Written, found_in: Path) -> Path:
-    """The deepest folder holding every entry written below the watched
-    folder `found_in` (`found_in` itself when there is none)."""
-    common: list[str] | None = None
-    for e in written.entries:
-        rest = _below(e["path"], found_in)
-        if not rest:
-            continue
-        dirs = rest[:-1]
-        if common is None:
-            common = list(dirs)
-            continue
-        n = 0
-        while (n < min(len(common), len(dirs))
-               and common[n].casefold() == dirs[n].casefold()):
-            n += 1
-        del common[n:]
-    return found_in.joinpath(*(common or []))
+_SEGMENT = re.compile(r"[^\\/]+")
+
+
+def _folder_text(text: str, upto: int, segs: list[re.Match]) -> str:
+    """`text` up to and including segment `upto` (the root kept)."""
+    out = text[:segs[upto].end()]
+    return out + "\\" if re.fullmatch(r"[A-Za-z]:", out) else out
+
+
+def propose_setting_folder(written: Written, source: str, kind: str,
+                           found_in: Path | None) -> Path:
+    """Where a setting most likely points, from the output's own folder:
+    start at the folder of the file (a folder output: the folder itself),
+    go up while the folder is a date (2027_02, 2027), then one level more
+    only when the run also wrote in a sibling of that folder (one setting,
+    a subfolder per report). Never above the watched folder `found_in`."""
+    segs = list(_SEGMENT.finditer(source))
+    at = len(segs) - (2 if kind == "file" else 1)
+    while at > 0 and generalize(segs[at].group(0)) == DATE_MARK:
+        at -= 1
+    if at > 0:
+        name = segs[at].group(0).casefold()
+        parent = Path(_folder_text(source, at - 1, segs))
+        for e in written.entries:
+            rest = _below(e["path"], parent)
+            if rest and len(rest) > 1 and rest[0].casefold() != name:
+                at -= 1
+                break
+    if at < 0:
+        return Path(source)
+    folder = Path(_folder_text(source, at, segs))
+    if (found_in is not None and _contains(folder, found_in)
+            and len(_parts(folder)) < len(_parts(found_in))):
+        return found_in
+    return folder
+
+
+def setting_value(job: Job, s: Setting) -> str | None:
+    """Where a scanned setting points today: the job's var for an env
+    setting, else the script's default. A relative value is read where the
+    script runs: the setting's step folder, else the job folder."""
+    value = s.default
+    if s.how.startswith("env:") and job.vars.get(s.name):
+        value = job.vars[s.name]
+    if not value:
+        return None
+    if is_absolute_text(value):
+        return value
+    step = job.steps[s.step] if 0 <= s.step < len(job.steps) else None
+    base = step.cwd if step is not None and step.cwd is not None else job.cwd
+    return os.path.normpath(os.path.join(str(base), value))
 
 
 def later_step_reads(job: Job, scan: ScanResult, setting_step: int,
