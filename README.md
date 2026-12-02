@@ -74,9 +74,12 @@ test folder only; the live files are not touched.
 ### Going live
 
 1. Merge the branch to `main`.
-2. Paste the new `install_control_center.py` over the live one and run it
+2. Stop `serve`. A running `serve` reads `index.html` from disk on every page
+   load, so once the files are replaced it would hand out the new page against
+   its old API.
+3. Paste the new `install_control_center.py` over the live one and run it
    without `--test`, as in Updating.
-3. Restart `serve`.
+4. Start `serve` again.
 
 If the live `jobs.toml` is still the hand-written one, `serve` converts it
 once: it reads `jobs.toml` and `jobs.ui.toml`, checks that every job loads
@@ -90,9 +93,14 @@ nothing is changed and the page says why.
 ### Going back to the previous version
 
 1. Stop `serve`.
-2. Copy `state/backup/jobs-before-page-<stamp>.toml` over `jobs.toml` and
+2. Paste the previous installer over `install_control_center.py` and run it.
+3. Copy `state/backup/jobs-before-page-<stamp>.toml` over `jobs.toml` and
    `state/backup/jobs.ui-before-page-<stamp>.toml` to `jobs.ui.toml`.
-3. Paste the previous installer over `install_control_center.py` and run it.
+4. Start `serve` again.
+
+Restore the two files only after the previous version is installed: until
+then every scheduled task and the sign-in reminder still start the new
+version, which would convert the restored files again.
 
 Jobs added or edited in the page since the conversion are not in those
 backups.
@@ -101,7 +109,7 @@ backups.
 
 All configuration is done in the page. `jobs.toml` next to the app holds it,
 but the page owns that file and rewrites it on every change: **Settings**
-(the gear) edits `projects`, `conda_root`, `conda_env`, `remind_at`, `port` and
+edits `projects`, `conda_root`, `conda_env`, `remind_at`, `port` and
 `holidays`; every job is edited with **Edit job**, new ones are added with
 **Add job** or **Add Python job**. A new install starts from
 `jobs.example.toml`, which `init` copies.
@@ -114,19 +122,24 @@ may use:
 - `{conda_python}`, the interpreter `<conda_root>\envs\<conda_env>\python.exe`.
 - `%NAME%`, any environment variable.
 
-Rules the page enforces on load:
+Checked whenever `jobs.toml` is loaded, so the page refuses a save that breaks
+them:
 
 - `projects` must be a drive-letter path (`X:\...`), not a UNC path
   (`\\server\share\...`): steps run through cmd.exe, which cannot use a UNC
   working directory.
 - No recursive globs (`**`): only `*` and `?` within one folder.
+
+How a job runs:
+
 - Steps run in order; a step starts only when the one before succeeded.
 - `pause_seconds` on a job waits that long before each step after the first (a
   network drive may need a moment to show new files).
 - `cwd` on a step runs that step in another folder than the job's.
 - Jobs with the same `group` never run at the same time.
-- Output paths in the checks come from each project's README and must be
-  confirmed against the project before the first real run.
+
+Output paths in the checks come from each project's README and must be
+confirmed against the project before the first real run.
 
 ### Emergency: editing the file by hand
 
@@ -278,8 +291,9 @@ code 0.
 **Edit job** in the detail panel works for every job: name, group, folder,
 period, schedule, steps, the checks before and after, the `follow_up` text and
 notes. **Add job** creates a new one; **Delete job** removes it and its task
-after a confirmation (the run history in `state/` stays). The next `serve`,
-`remind` or `sync-schedules` registers a new task.
+after a confirmation (the run history in `state/` stays). Saving a job or its
+schedule registers, changes or removes its task at once; a test install
+registers none and the page says "test install: not scheduled".
 
 A `new_file` check finds inputs by content (SHA-256), not by name or date: an
 identical copy does nothing, a changed file runs the job. A job with a
