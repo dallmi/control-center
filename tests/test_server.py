@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import sys
 import threading
 import urllib.error
@@ -496,6 +497,71 @@ def test_script_options_rejects_bad_paths_and_survives_missing_files(env):
     assert client.call("POST", "/api/script-options",
                        {"path": str(tmp_path / "gone.py")},
                        header=False)[0] == 403
+
+
+def test_pick_file_answers_written_paths(conv_env):
+    client, plat, _, tmp_path = conv_env
+    cwd = tmp_path / "job"
+    plat.picked_many = [str(cwd / "b.py"), str(tmp_path / "far" / "a.py")]
+    status, data = client.json("POST", "/api/pick-file?multiple=1&kind=ps1",
+                               {"cwd": str(cwd)})
+    assert status == 200
+    assert plat.pick_kinds == ["ps1"]
+    assert data["paths"] == [str(tmp_path / "far" / "a.py"), str(cwd / "b.py")]
+    sep = os.sep  # projects is tmp_path in this fixture
+    assert data["written"] == [f"{{projects}}{sep}far{sep}a.py", "b.py"]
+    assert data["path"] == data["paths"][0]
+    status, data = client.json("POST", "/api/pick-file?multiple=1")
+    assert status == 200 and data["written"] == [
+        f"{{projects}}{sep}far{sep}a.py", f"{{projects}}{sep}job{sep}b.py"]
+
+
+def test_pick_file_rejects_bad_input_before_any_dialog(conv_env):
+    client, plat, _, _ = conv_env
+    plat.picked = plat.picked_dir = "D:\\Tools\\x.py"
+    assert client.json("POST", "/api/pick-file?kind=bogus")[0] == 400
+    assert client.json("POST", "/api/pick-file", {"cwd": 5})[0] == 400
+    for q in ("", "?multiple=1"):
+        status, data = client.json("POST", "/api/pick-file" + q,
+                                   {"cwd": "{nope}\\a"})
+        assert status == 400 and "unknown placeholder" in data["error"]
+    assert plat.pick_dirs == []  # no dialog was opened
+
+
+def test_pick_folder_endpoint(conv_env):
+    client, plat, _, tmp_path = conv_env
+    assert client.json("POST", "/api/pick-folder") == (
+        200, {"cancelled": True})
+    plat.picked_dir = str(tmp_path / "x")
+    assert client.json("POST", "/api/pick-folder") == (
+        200, {"path": str(tmp_path / "x"),
+              "written": "{projects}" + os.sep + "x"})
+    plat.picked_dir = os.sep + "elsewhere"
+    assert client.json("POST", "/api/pick-folder")[1]["written"] \
+        == os.sep + "elsewhere"
+    srv = client.server
+    assert srv.pick_lock.acquire(blocking=False)
+    try:
+        assert client.json("POST", "/api/pick-folder")[0] == 409
+    finally:
+        srv.pick_lock.release()
+
+
+def test_script_options_resolves_relative_path(conv_env):
+    client, _, _, tmp_path = conv_env
+    job = tmp_path / "jobdir"
+    job.mkdir()
+    (job / "run.py").write_text(
+        "import argparse\np = argparse.ArgumentParser()\n"
+        "p.add_argument('--full', action='store_true')\n", encoding="utf-8")
+    status, data = client.json("POST", "/api/script-options",
+                               {"path": "run.py", "cwd": str(job)})
+    assert status == 200 and data["options"][0]["name"] == "--full"
+    assert client.json("POST", "/api/script-options",
+                       {"path": "run.py"})[0] == 400
+    status, data = client.json("POST", "/api/script-options",
+                               {"path": "run.py", "cwd": "{nope}"})
+    assert status == 400 and "unknown placeholder" in data["error"]
 
 
 # ------------------------------------------------------------ config API

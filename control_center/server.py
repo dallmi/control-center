@@ -547,11 +547,13 @@ class _Handler(BaseHTTPRequestHandler):
         raw_cwd = body.get("cwd")
         if raw_cwd is not None and not isinstance(raw_cwd, str):
             raise _error(400, "cwd must be text")
+        settings, start = self._picker_context()
+        if settings:  # a bad cwd answers 400 before any dialog opens
+            self._written_for(["x"], raw_cwd, settings)
         srv = self.server
         if not srv.pick_lock.acquire(blocking=False):
             raise _error(409, "a file dialog is already open")
         try:
-            settings, start = self._picker_context()
             if multiple:
                 paths = sorted(
                     srv.platform.pick_files(start, kind),
