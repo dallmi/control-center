@@ -1,4 +1,4 @@
-"""Load and validate jobs.toml; rewrite the schedule line of one job."""
+"""Load and validate jobs.toml (config_doc writes it)."""
 from __future__ import annotations
 
 import os
@@ -8,8 +8,6 @@ from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import Mapping
-
-from control_center.state import _write_atomic
 
 # Check names per phase; checks.py evaluates them and re-exports these sets.
 PRE_CHECKS = frozenset({"new_file", "files_local", "exists", "http_reachable"})
@@ -458,72 +456,6 @@ def load_config(path: Path, env: Mapping[str, str] | None = None,
         ui_error = (msg if msg.startswith(f"{UI_JOBS_FILE}: ")
                     else f"{UI_JOBS_FILE}: {msg}")
     return Config(path, settings, tuple(jobs), ui_error)
-
-
-# ---------------------------------------------------------------- saving
-
-_HEADER_RE = re.compile(r"^\s*\[\[?[A-Za-z0-9_.\-]+\]\]?\s*(#.*)?$")
-_ID_RE = re.compile(r"""^\s*id\s*=\s*(['"])(.*?)\1\s*(#.*)?$""")
-_SCHED_RE = re.compile(r"^(\s*)schedule\b")
-
-
-def save_schedule(path: Path, job_id: str, schedule: Schedule) -> None:
-    """Rewrite only the `schedule` line of one job; keep everything else."""
-    where = f"job '{job_id}': schedule"
-    if schedule.kind == "manual":
-        parse_schedule("manual", where)
-    else:
-        parse_schedule(_schedule_table(schedule), where)
-    path = Path(path)
-    data = path.read_bytes()
-    bom = "\ufeff" if data.startswith(b"\xef\xbb\xbf") else ""  # kept
-    lines = _decode(path, data).splitlines(keepends=True)
-
-    in_job = False
-    id_idx = start = None
-    for i, line in enumerate(lines):
-        bare = line.rstrip("\r\n")
-        if _HEADER_RE.match(bare):
-            if id_idx is not None and start is not None:
-                break  # next block started: job block ended
-            in_job = bare.strip().startswith("[[job]]")
-            start = i if in_job else None
-            continue
-        m = _ID_RE.match(bare) if in_job else None
-        if m and m.group(2) == job_id:
-            id_idx = i
-    if id_idx is None:
-        raise ConfigError(f"unknown job id '{job_id}'")
-
-    end = len(lines)
-    for i in range(id_idx + 1, len(lines)):
-        if _HEADER_RE.match(lines[i].rstrip("\r\n")):
-            end = i
-            break
-    new_value = f"schedule = {format_schedule(schedule)}"
-    for i in range(start, end):
-        m = _SCHED_RE.match(lines[i])
-        if m:
-            eol = lines[i][len(lines[i].rstrip("\r\n")):]
-            lines[i] = m.group(1) + new_value + eol
-            break
-    else:
-        eol = lines[id_idx][len(lines[id_idx].rstrip("\r\n")):] or "\n"
-        if not lines[id_idx].endswith(("\n", "\r")):
-            lines[id_idx] += eol
-        lines.insert(id_idx + 1, new_value + eol)
-    _write_atomic(path, bom + "".join(lines), verify=_valid_toml)
-
-
-def _valid_toml(tmp: Path) -> None:
-    """Abort the save (file untouched) if the rewritten file is not TOML,
-    for example when the old schedule value spanned several lines."""
-    try:
-        tomllib.loads(tmp.read_bytes().decode("utf-8-sig"))
-    except tomllib.TOMLDecodeError as e:
-        raise ConfigError(
-            f"jobs.toml: not saved - the new schedule line would make the "
-            f"file invalid ({e}); keep `schedule` on one line") from e
 
 
 def _schedule_table(s: Schedule) -> dict:

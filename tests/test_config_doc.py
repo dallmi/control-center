@@ -423,3 +423,98 @@ def test_read_doc_refuses_wrong_shape(tmp_path, text, message):
     p.write_text(text, encoding="utf-8")
     with pytest.raises(ConfigError, match="jobs.toml: " + message):
         read_doc(p)
+
+
+# ---------------------------------------------------------------- page input
+
+SINGLE_LINE = "must be a single line without control characters"
+
+
+@pytest.mark.parametrize("path, bad", [
+    (("name",), "A\nB"),
+    (("cwd",), "{projects}\\a\r"),
+    (("steps", 1, "cmd"), "python two.py\nrm x"),
+    (("steps", 0, "expect_output"), "O\x00K"),
+    (("pre", 0, "glob"), "in\\*.xlsx\x1b"),
+    (("vars", "KEY"), "x\x7f"),
+    (("follow_up",), "Tell\nsomeone."),
+    (("group",), "g\n"),
+])
+def test_page_edits_refuse_control_characters(path, bad):
+    doc = _doc()
+    job = copy.deepcopy(doc["jobs"][1])
+    target = job
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = bad
+    where = "".join(
+        f"[{k}]" if isinstance(k, int) else (f".{k}" if i else k)
+        for i, k in enumerate(path))
+    if path[0] == "vars":
+        where = "vars.KEY"
+    message = f"job 'b': {where} {SINGLE_LINE}"
+    with pytest.raises(ConfigError) as exc:
+        replace_job(doc, "b", job)
+    assert str(exc.value) == message
+    with pytest.raises(ConfigError) as exc:
+        add_job(doc, dict(job, id="c"))
+    assert str(exc.value) == message.replace("job 'b'", "job 'c'")
+
+
+def test_page_edits_allow_tabs_and_multi_line_notes():
+    doc = _doc()
+    job = dict(doc["jobs"][1], name="A\tB",
+               notes="line one\nline two\r\nline\tthree")
+    assert replace_job(doc, "b", job)["jobs"][1]["notes"] == job["notes"]
+    with pytest.raises(ConfigError) as exc:
+        replace_job(doc, "b", dict(job, notes="bell\x07"))
+    assert str(exc.value) == ("job 'b': notes must not contain control "
+                              "characters other than line breaks and tabs")
+
+
+def test_settings_and_schedule_edits_refuse_control_characters():
+    doc = _doc()
+    for key, value, where in [
+            ("projects", "D:\\Projects\n", "projects"),
+            ("conda_env", "Ana\rlytics", "conda_env"),
+            ("holidays", ["2026-12-25", "2026-12-26\n"], "holidays[1]")]:
+        with pytest.raises(ConfigError) as exc:
+            replace_settings(doc, dict(doc["settings"], **{key: value}))
+        assert str(exc.value) == f"settings: {where} {SINGLE_LINE}"
+    with pytest.raises(ConfigError) as exc:
+        set_schedule(doc, "a", {"days": "daily", "times": ["07:30\n"]},
+                     "day")
+    assert str(exc.value) == f"job 'a': schedule.times[0] {SINGLE_LINE}"
+    with pytest.raises(ConfigError) as exc:
+        set_schedule(doc, "a", "manual", "day\n")
+    assert str(exc.value) == f"job 'a': period {SINGLE_LINE}"
+
+
+def test_read_and_render_do_not_check_control_characters(tmp_path):
+    """A converted hand file keeps whatever it held; only page edits are
+    checked."""
+    doc = _doc()
+    doc["jobs"][0]["name"] = "A\x01"
+    text = render(doc)
+    path = tmp_path / "jobs.toml"
+    path.write_text(text, encoding="utf-8", newline="\n")
+    assert read_doc(path)[0]["jobs"][0]["name"] == "A\x01"
+    # an unrelated page edit leaves that job alone
+    assert set_schedule(read_doc(path)[0], "b", "manual", "day")
+
+
+@pytest.mark.parametrize("job_id", ["remind", "Remind", "REMIND"])
+def test_add_job_refuses_the_reserved_id(job_id):
+    doc = _doc()
+    job = dict(doc["jobs"][0], id=job_id)
+    with pytest.raises(ConfigError) as exc:
+        add_job(doc, job)
+    assert str(exc.value) == \
+        f"job id '{job_id}' is reserved for the reminder task"
+
+
+def test_add_job_never_makes_the_reserved_id():
+    doc = _doc()
+    job = {k: v for k, v in doc["jobs"][0].items() if k != "id"}
+    assert add_job(doc, dict(job, name="Remind"))["jobs"][-1]["id"] == \
+        "remind_2"

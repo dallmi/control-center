@@ -392,13 +392,17 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _not_writable(self) -> str:
         """Why the page may not write jobs.toml; "" when it may (the file
-        carries the page header, i.e. it was converted)."""
+        carries the page header, i.e. it was converted). A file that cannot
+        be read or decoded is named as such, not as unconverted."""
         path = self._jobs_path()
         try:
-            if is_page_owned(_decode(path, path.read_bytes())):
-                return ""
-        except (OSError, ConfigError):
-            pass  # unreadable: read_doc names the problem
+            text = _decode(path, path.read_bytes())
+        except OSError as e:
+            return f"configuration error: {path.name}: cannot read: {e}"
+        except ConfigError as e:
+            return f"configuration error: {e}"
+        if is_page_owned(text):
+            return ""
         conv = self.server.conversion
         if conv is not None and conv.message:
             return conv.message
@@ -491,17 +495,19 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _error(409, f"saved, but jobs.toml is now invalid: {e}")
             if srv.test_install:  # the live install owns the CC- tasks
                 return out
+            # The file is written: any scheduler failure is reported, never
+            # turned into an error answer.
             python, errors = Path(sys.executable), []
             if job_id:
                 try:
                     sync_job(cfg, srv.platform, python, srv.app_dir, job_id)
-                except RuntimeError as e:  # saved, but Task Scheduler failed
+                except Exception as e:
                     errors.append(str(e))
             if doc["settings"].get("remind_at") \
                     != new["settings"].get("remind_at"):
                 try:
                     sync_remind(cfg, srv.platform, python, srv.app_dir)
-                except RuntimeError as e:
+                except Exception as e:
                     errors.append(str(e))
             if errors:
                 out["sync_error"] = "; ".join(errors)

@@ -881,3 +881,52 @@ def test_page_job_api_is_gone(conv_env):
     assert client.json("POST", "/api/ui-jobs", {"name": "x"})[0] == 404
     assert client.json("PUT", "/api/ui-jobs/alpha", {"name": "x"})[0] == 404
     assert client.json("DELETE", "/api/ui-jobs/alpha")[0] == 404
+
+
+def test_unreadable_file_names_the_real_reason(conv_env):
+    client, _, _, tmp_path = conv_env
+    v = _version(client)
+    path = tmp_path / "jobs.toml"
+    client.server.conversion = ConversionResult("done")
+    path.write_bytes(path.read_bytes().replace(b"Analytics", b"Gr\xfc\xdfe"))
+    for method, url, body in [
+            ("DELETE", "/api/config/jobs/alpha", {"version": v}),
+            ("PUT", "/api/jobs/alpha/schedule",
+             {"kind": "manual", "period": "day", "version": v})]:
+        status, data = client.json(method, url, body)
+        assert status == 409, data
+        assert "not UTF-8" in data["error"], data
+        assert "not been converted" not in data["error"]
+    path.unlink()
+    status, data = client.json("DELETE", "/api/config/jobs/alpha",
+                               {"version": v})
+    assert status == 409 and "cannot read" in data["error"], data
+
+
+@pytest.mark.parametrize("fail", ["register_task", "list_tasks"])
+def test_any_sync_failure_still_answers_with_the_new_version(conv_env, fail):
+    client, plat, _, tmp_path = conv_env
+
+    def boom(*a):
+        raise ValueError("unexpected answer from Task Scheduler")
+    setattr(plat, fail, boom)
+    v = _version(client)
+    # register_task fails on the add, list_tasks on the delete
+    status, data = client.json("POST", "/api/config/jobs",
+                               {"version": v, "job": BETA})
+    assert status == 200, data
+    if fail == "register_task":
+        assert "unexpected answer" in data["sync_error"]
+    status, data = client.json("DELETE", "/api/config/jobs/beta",
+                               {"version": data["version"]})
+    assert status == 200, data
+    if fail == "list_tasks":
+        assert "unexpected answer" in data["sync_error"]
+    assert data["version"] == _version(client)
+    settings = client.json("GET", "/api/config")[1]["doc"]["settings"]
+    status, data = client.json("PUT", "/api/config/settings", {
+        "version": data["version"],
+        "settings": dict(settings, remind_at="07:45")})
+    assert status == 200, data
+    if fail == "register_task":
+        assert "unexpected answer" in data["sync_error"]

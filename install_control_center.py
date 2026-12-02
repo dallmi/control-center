@@ -743,7 +743,7 @@ def step_env(job: Job, base: Mapping[str, str],
     return env
 '''
 
-FILES['control_center/config.py'] = r'''"""Load and validate jobs.toml; rewrite the schedule line of one job."""
+FILES['control_center/config.py'] = r'''"""Load and validate jobs.toml (config_doc writes it)."""
 from __future__ import annotations
 
 import os
@@ -753,8 +753,6 @@ from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 from typing import Mapping
-
-from control_center.state import _write_atomic
 
 # Check names per phase; checks.py evaluates them and re-exports these sets.
 PRE_CHECKS = frozenset({"new_file", "files_local", "exists", "http_reachable"})
@@ -1205,72 +1203,6 @@ def load_config(path: Path, env: Mapping[str, str] | None = None,
     return Config(path, settings, tuple(jobs), ui_error)
 
 
-# ---------------------------------------------------------------- saving
-
-_HEADER_RE = re.compile(r"^\s*\[\[?[A-Za-z0-9_.\-]+\]\]?\s*(#.*)?$")
-_ID_RE = re.compile(r"""^\s*id\s*=\s*(['"])(.*?)\1\s*(#.*)?$""")
-_SCHED_RE = re.compile(r"^(\s*)schedule\b")
-
-
-def save_schedule(path: Path, job_id: str, schedule: Schedule) -> None:
-    """Rewrite only the `schedule` line of one job; keep everything else."""
-    where = f"job '{job_id}': schedule"
-    if schedule.kind == "manual":
-        parse_schedule("manual", where)
-    else:
-        parse_schedule(_schedule_table(schedule), where)
-    path = Path(path)
-    data = path.read_bytes()
-    bom = "\ufeff" if data.startswith(b"\xef\xbb\xbf") else ""  # kept
-    lines = _decode(path, data).splitlines(keepends=True)
-
-    in_job = False
-    id_idx = start = None
-    for i, line in enumerate(lines):
-        bare = line.rstrip("\r\n")
-        if _HEADER_RE.match(bare):
-            if id_idx is not None and start is not None:
-                break  # next block started: job block ended
-            in_job = bare.strip().startswith("[[job]]")
-            start = i if in_job else None
-            continue
-        m = _ID_RE.match(bare) if in_job else None
-        if m and m.group(2) == job_id:
-            id_idx = i
-    if id_idx is None:
-        raise ConfigError(f"unknown job id '{job_id}'")
-
-    end = len(lines)
-    for i in range(id_idx + 1, len(lines)):
-        if _HEADER_RE.match(lines[i].rstrip("\r\n")):
-            end = i
-            break
-    new_value = f"schedule = {format_schedule(schedule)}"
-    for i in range(start, end):
-        m = _SCHED_RE.match(lines[i])
-        if m:
-            eol = lines[i][len(lines[i].rstrip("\r\n")):]
-            lines[i] = m.group(1) + new_value + eol
-            break
-    else:
-        eol = lines[id_idx][len(lines[id_idx].rstrip("\r\n")):] or "\n"
-        if not lines[id_idx].endswith(("\n", "\r")):
-            lines[id_idx] += eol
-        lines.insert(id_idx + 1, new_value + eol)
-    _write_atomic(path, bom + "".join(lines), verify=_valid_toml)
-
-
-def _valid_toml(tmp: Path) -> None:
-    """Abort the save (file untouched) if the rewritten file is not TOML,
-    for example when the old schedule value spanned several lines."""
-    try:
-        tomllib.loads(tmp.read_bytes().decode("utf-8-sig"))
-    except tomllib.TOMLDecodeError as e:
-        raise ConfigError(
-            f"jobs.toml: not saved - the new schedule line would make the "
-            f"file invalid ({e}); keep `schedule` on one line") from e
-
-
 def _schedule_table(s: Schedule) -> dict:
     d: dict = {"times": list(s.times)}
     if s.kind == "days":
@@ -1323,6 +1255,7 @@ CHECK_DEFAULTS = {"kind": "blocking"}
 LIST_KEYS = ("steps", "pre", "post")  # one inline table per line
 BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
 MISSING_UI = "jobs.ui.toml.none"  # never exists: validation reads no page jobs
+RESERVED_IDS = ("remind",)  # CC-remind is the reminder task
 
 
 class VersionConflict(ConfigError):
@@ -1583,6 +1516,46 @@ def save(path: Path, doc: Doc, expected_version: str,
     return _version(text.encode("utf-8"))
 
 
+# ---------------------------------------------------------------- page input
+
+def _control(c: str, multiline: bool) -> bool:
+    """A control character the page may not write (a tab always may; line
+    breaks only where the field spans lines)."""
+    if c == "\t" or (multiline and c in "\r\n"):
+        return False
+    return ord(c) < 0x20 or ord(c) == 0x7F
+
+
+def _check_text(value: object, where: str, multiline: bool = False) -> None:
+    """Raise ConfigError when a string in `value` (also inside lists and
+    tables, keys included) holds a control character. `where` names the
+    field as the loader does: steps[1].cmd, vars.KEY, holidays[0]."""
+    if isinstance(value, str):
+        if any(_control(c, multiline) for c in value):
+            if multiline:
+                raise ConfigError(
+                    f"{where} must not contain control characters other "
+                    "than line breaks and tabs")
+            raise ConfigError(
+                f"{where} must be a single line without control characters")
+    elif isinstance(value, list):
+        for i, x in enumerate(value):
+            _check_text(x, f"{where}[{i}]")
+    elif isinstance(value, dict):
+        for k, x in value.items():
+            _check_text(k, f"{where} key")
+            _check_text(x, f"{where}.{k}")
+
+
+def _check_job_text(job: dict) -> None:
+    """The control-character check for one job from the page; only `notes`
+    may span lines."""
+    w = f"job '{job.get('id')}'"
+    for k, v in job.items():
+        _check_text(k, f"{w}: key")
+        _check_text(v, f"{w}: {k}", multiline=(k == "notes"))
+
+
 # ---------------------------------------------------------------- edits
 
 def _index(doc: Doc, job_id: str) -> int:
@@ -1600,12 +1573,16 @@ def add_job(doc: Doc, job: dict) -> Doc:
         name = job.get("name")
         if not isinstance(name, str):
             raise ConfigError("job: missing required field 'name'")
-        job = {"id": make_id(name, taken), **job}
+        job = {"id": make_id(name, taken | set(RESERVED_IDS)), **job}
     elif not isinstance(job["id"], str):
         raise ConfigError("job: id must be a string")
+    elif job["id"].lower() in RESERVED_IDS:
+        raise ConfigError(
+            f"job id '{job['id']}' is reserved for the reminder task")
     elif job["id"].lower() in {t.lower() for t in taken}:
         # Task Scheduler and NTFS ignore case: CC-cplan is CC-CPLAN.
         raise ConfigError(f"job '{job['id']}': id is taken (ids ignore case)")
+    _check_job_text(job)
     new["jobs"].append(job)
     return new
 
@@ -1617,6 +1594,7 @@ def replace_job(doc: Doc, job_id: str, job: dict) -> Doc:
     job = copy.deepcopy(job)
     if job.setdefault("id", job_id) != job_id:
         raise ConfigError(f"job '{job_id}': the id cannot be changed")
+    _check_job_text(job)
     new["jobs"][i] = job
     return new
 
@@ -1628,6 +1606,9 @@ def delete_job(doc: Doc, job_id: str) -> Doc:
 
 
 def replace_settings(doc: Doc, settings: dict) -> Doc:
+    for k, v in settings.items():
+        _check_text(k, "settings: key")
+        _check_text(v, f"settings: {k}")
     new = copy.deepcopy(doc)
     new["settings"] = copy.deepcopy(settings)
     return new
@@ -1638,6 +1619,8 @@ def set_schedule(doc: Doc, job_id: str, schedule_value: str | dict,
     """`doc` with a new schedule and period for job `job_id`."""
     new = copy.deepcopy(doc)
     job = new["jobs"][_index(new, job_id)]
+    _check_text(schedule_value, f"job '{job_id}': schedule")
+    _check_text(period, f"job '{job_id}': period")
     job["schedule"] = copy.deepcopy(schedule_value)
     job["period"] = period
     return new
@@ -3834,13 +3817,17 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _not_writable(self) -> str:
         """Why the page may not write jobs.toml; "" when it may (the file
-        carries the page header, i.e. it was converted)."""
+        carries the page header, i.e. it was converted). A file that cannot
+        be read or decoded is named as such, not as unconverted."""
         path = self._jobs_path()
         try:
-            if is_page_owned(_decode(path, path.read_bytes())):
-                return ""
-        except (OSError, ConfigError):
-            pass  # unreadable: read_doc names the problem
+            text = _decode(path, path.read_bytes())
+        except OSError as e:
+            return f"configuration error: {path.name}: cannot read: {e}"
+        except ConfigError as e:
+            return f"configuration error: {e}"
+        if is_page_owned(text):
+            return ""
         conv = self.server.conversion
         if conv is not None and conv.message:
             return conv.message
@@ -3933,17 +3920,19 @@ class _Handler(BaseHTTPRequestHandler):
                 raise _error(409, f"saved, but jobs.toml is now invalid: {e}")
             if srv.test_install:  # the live install owns the CC- tasks
                 return out
+            # The file is written: any scheduler failure is reported, never
+            # turned into an error answer.
             python, errors = Path(sys.executable), []
             if job_id:
                 try:
                     sync_job(cfg, srv.platform, python, srv.app_dir, job_id)
-                except RuntimeError as e:  # saved, but Task Scheduler failed
+                except Exception as e:
                     errors.append(str(e))
             if doc["settings"].get("remind_at") \
                     != new["settings"].get("remind_at"):
                 try:
                     sync_remind(cfg, srv.platform, python, srv.app_dir)
-                except RuntimeError as e:
+                except Exception as e:
                     errors.append(str(e))
             if errors:
                 out["sync_error"] = "; ".join(errors)
