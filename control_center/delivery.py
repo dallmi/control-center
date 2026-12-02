@@ -85,7 +85,9 @@ def watched_folders(job: Job, scan: ScanResult) -> list[tuple[Path, str]]:
 @dataclass
 class Written:
     entries: list[dict]  # {"path": str, "size": int, "mtime": str}
-    incomplete: str | None = None  # "time" | "cap" | "unreachable: <folder>, ..."
+    # "time" | "cap" | "unreachable: <folder>, ..."; the error text when the
+    # recording failed outright
+    incomplete: str | None = None
 
 
 def _norm(path: Path) -> str:
@@ -306,15 +308,21 @@ def _deliver_copy(r: int, rule: OutputRule, written: Written,
 
 def _deliver_setting(r: int, rule: OutputRule, written: Written,
                      target: Path, beat: Callable[[], None]) -> dict:
-    there = [e for e in written.entries if _below(e["path"], target)]
+    """When one folder holds the other, a file belongs to the deeper one:
+    a file in a setting folder below the target was not redirected."""
+    setting = rule.setting_folder
+    setting_deeper = (setting is not None
+                      and len(_parts(setting)) > len(_parts(target)))
+    there, files = [], []
+    for e in written.entries:
+        in_target = _below(e["path"], target) is not None
+        rest = _below(e["path"], setting) if setting is not None else None
+        if rest and (setting_deeper or not in_target):
+            files.append((Path(e["path"]), target, Path(*rest)))
+        elif in_target:
+            there.append(e)
     if there:
         return _item(r, "delivered", target, len(there))
-    files = []
-    if rule.setting_folder is not None:
-        for e in written.entries:
-            rest = _below(e["path"], rule.setting_folder)
-            if rest:
-                files.append((Path(e["path"]), target, Path(*rest)))
     if not files:
         return _item(r, "not_produced", target)
     if not _is_dir(rule.deliver_to):
@@ -339,6 +347,10 @@ def deliver(job: Job, written: Written, run_start: datetime,
         except Exception as exc:
             item = _item(r, "failed", rule.deliver_to,
                          reason=f"{type(exc).__name__}: {exc}")
+        if item["status"] == "not_produced" and written.incomplete:
+            # Not seen is not proof of not written: never fail the run.
+            item = _item(r, "failed", rule.deliver_to, reason=(
+                f"could not record what the run wrote ({written.incomplete})"))
         items.append(item)
         if item["status"] == "not_produced" and rule.required:
             missing.append(rule.source)

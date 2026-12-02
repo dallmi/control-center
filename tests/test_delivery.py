@@ -361,3 +361,48 @@ def test_unreadable_deliver_to_counts_as_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "is_dir", denied)
     plan = plan_settings(job_with(tmp_path, rule), RUN)
     assert plan.missing == [str(tmp_path / "T")]
+
+
+def test_ignored_redirect_below_the_target_is_noticed(tmp_path):
+    target = tmp_path / "Out"
+    default = target / "Default"
+    default.mkdir(parents=True)
+    rule = OutputRule(source=str(default), kind="folder", deliver_to=target,
+                      how="env:OUT_DIR", setting_folder=default)
+    job = job_with(tmp_path, rule)
+    f = default / "x.csv"
+    put(f, "x")
+    d = deliver(job, wrote(f), RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "copied_instead"
+    assert (target / "x.csv").read_text() == "x"
+
+
+def test_target_below_the_setting_folder_is_delivered(tmp_path):
+    old = tmp_path / "Old"
+    target = old / "Pub"
+    target.mkdir(parents=True)
+    rule = OutputRule(source=str(old), kind="folder", deliver_to=target,
+                      how="env:OUT_DIR", setting_folder=old)
+    job = job_with(tmp_path, rule)
+    f = target / "x.csv"
+    put(f, "x")
+    d = deliver(job, wrote(f), RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "delivered"
+
+
+def test_incomplete_recording_never_counts_as_not_produced(tmp_path):
+    (tmp_path / "T").mkdir()
+    rules = (OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                        deliver_to=tmp_path / "T", required=True),
+             OutputRule(source=str(tmp_path / "out" / "b.csv"), kind="file",
+                        deliver_to=tmp_path / "T"))
+    job = job_with(tmp_path, *rules)
+    b = tmp_path / "out" / "b.csv"
+    put(b, "b")
+    w = wrote(b)
+    w.incomplete = "cap"
+    d = deliver(job, w, RUN, plan_settings(job, RUN), no_beat)
+    assert d.items[0]["status"] == "failed"
+    assert d.items[0]["reason"] == "could not record what the run wrote (cap)"
+    assert d.items[1]["status"] == "delivered"  # matched files still go
+    assert d.missing_required == []

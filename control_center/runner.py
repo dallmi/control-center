@@ -239,7 +239,7 @@ class _Run:
     def record(self) -> Written:
         """Record the files the run wrote in its watched folders and keep
         the list with the run. Any error is reported and never changes the
-        run's outcome; the list is then empty."""
+        run's outcome; the list is then empty and marked incomplete."""
         job = self.job
         try:
             scan = scan_job(job)
@@ -252,7 +252,7 @@ class _Run:
                                      self.store.root)
         except Exception as exc:
             print(f"{job.id}: could not record the written files: {exc}")
-            return Written([])
+            return Written([], str(exc))
         try:
             self.store.write_written(job.id, self.rec.run_id, written)
         except Exception as exc:

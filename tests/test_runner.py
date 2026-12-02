@@ -1221,6 +1221,7 @@ def test_required_rule_not_produced_fails_run(tmp_path, env):
     store, plat = env
     target = tmp_path / "target"
     target.mkdir()
+    (tmp_path / "old").mkdir()  # watched; a missing one would be unreachable
     source = str(tmp_path / "old")
     job = _with_outputs(
         make_job(tmp_path, [Step("A", py("pass"))]),
@@ -1408,3 +1409,43 @@ def test_delivery_beats_the_heartbeat(tmp_path, env, monkeypatch):
               monotonic=ticker(100))
     assert rec.outcome == "succeeded", rec.reason
     assert marks["after"] - marks["before"] == 2
+
+
+def _required_copy_job(tmp_path):
+    (tmp_path / "target").mkdir()
+    return _with_outputs(
+        make_job(tmp_path, [Step("A", py(
+            "import os; os.makedirs('out'); open('out/a.csv', 'w')"))]),
+        OutputRule(source=str(tmp_path / "out" / "a.csv"), kind="file",
+                   deliver_to=tmp_path / "target", required=True))
+
+
+def test_recording_error_never_fails_a_required_rule(tmp_path, env,
+                                                    monkeypatch, capsys):
+    store, plat = env
+
+    def boom(*a, **k):
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr(runner, "record_written", boom)
+    job = _required_copy_job(tmp_path)
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    reason = "could not record what the run wrote (disk on fire)"
+    assert rec.deliveries[0]["status"] == "failed"
+    assert rec.deliveries[0]["reason"] == reason
+    assert plat.notifications == [("Job: output not delivered", reason)]
+    assert "disk on fire" in capsys.readouterr().out
+
+
+def test_cut_short_recording_never_fails_a_required_rule(tmp_path, env,
+                                                        monkeypatch):
+    store, plat = env
+    monkeypatch.setattr(runner, "record_written",
+                        lambda *a, **k: runner.Written([], "cap"))
+    job = _required_copy_job(tmp_path)
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    assert rec.deliveries[0]["status"] == "failed"
+    assert rec.deliveries[0]["reason"] == \
+        "could not record what the run wrote (cap)"
