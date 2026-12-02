@@ -18,7 +18,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 from control_center.config import (
     HOW_RE, Config, Job, OutputRule, is_absolute_text,
@@ -51,9 +51,14 @@ def _check_folder(target: str) -> Path | None:
     return Path(head) if head else None
 
 
-def watched_folders(job: Job, scan: ScanResult) -> list[tuple[Path, str]]:
+def watched_folders(job: Job, scan: ScanResult,
+                    targets: Mapping[int, Path] | None = None,
+                    ) -> list[tuple[Path, str]]:
     """Folders to look in after a run, with why each is watched; the first
-    origin of a folder wins (compared case-insensitively)."""
+    origin of a folder wins (compared case-insensitively). A setting rule's
+    folder is watched, and the target `targets` names for it (this run's,
+    from the plan); a copy rule's target never: it only grows with each
+    delivery and holds nothing the run wrote."""
     found: list[tuple[Path, str]] = []
     seen: set[str] = set()
 
@@ -79,9 +84,12 @@ def watched_folders(job: Job, scan: ScanResult) -> list[tuple[Path, str]]:
             add(Path(s.default), "setting default")
     for p in scan.paths:
         add(Path(p.folder), f"written in {p.file}")
-    for rule in job.outputs:
-        add(rule.deliver_to, "delivery target")
-        add(rule.setting_folder, "delivery target")
+    for r, rule in enumerate(job.outputs):
+        if rule.how == "copy":
+            continue
+        add(rule.setting_folder, "setting folder")
+        if targets is not None:
+            add(targets.get(r), "delivery target")
     for folder in job.watch:
         add(folder, "added")
     return found
@@ -128,8 +136,13 @@ def record_written(folders: list[Path], since: datetime, skip: Path, *,
     unreachable: list[str] = []
     stop: str | None = None
 
-    queue = deque((f, 0) for f in folders if not _at_or_below(f, skip))
-    while queue and stop is None:
+    # One root after the other, each breadth-first: the job's own folders
+    # (listed first) are seen in full before the budget or cap runs out.
+    roots = [f for f in folders if not _at_or_below(f, skip)]
+    queue: deque[tuple[Path, int]] = deque()
+    while (queue or roots) and stop is None:
+        if not queue:
+            queue.append((roots.pop(0), 0))
         folder, level = queue.popleft()
         if monotonic() - start > budget:
             stop = "time"

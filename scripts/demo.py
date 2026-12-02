@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT))
 from control_center.__main__ import main as cc_main  # noqa: E402
 from control_center.config import load_config  # noqa: E402
 from control_center.config_doc import read_doc, render  # noqa: E402
+from control_center.outputs import rule_key  # noqa: E402
 from control_center.periods import is_business_day, nth_business_day  # noqa: E402
 from control_center.platform import current_platform  # noqa: E402
 from control_center.state import StateStore, machine_id  # noqa: E402
@@ -396,6 +397,7 @@ class Seeder:
                 {"rule": 0, "status": "failed", "target": str(target),
                  "files": 0,
                  "reason": f"delivery folder missing: {target}"})
+        item["key"] = rule_key(job.outputs[0])
         return [{"path": path, "size": 2048, "mtime": stamp}], [item]
 
     def at(self, day, hm: str, jitter: int = 40) -> datetime:

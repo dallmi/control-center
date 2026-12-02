@@ -1249,8 +1249,12 @@ def test_outputs_lists_latest_written_and_watched(out_env):
     assert {"folder": "D:\\Tools\\Reports", "file": "b.py", "line": 1} \
         in data["paths"]
     assert data["rules"] == [
-        {"index": 0, "status": None, "target": None, "reason": None},
-        {"index": 1, "status": "delivered", "target": "T", "reason": ""}]
+        {"index": 0, "status": None, "target": None, "reason": None,
+         "source": f"{tmp_path}/out/Report_2027_02.csv",
+         "setting_folder": None},
+        {"index": 1, "status": "delivered", "target": "T", "reason": "",
+         "source": f"{tmp_path}/out/b.csv",
+         "setting_folder": str(tmp_path / "set")}]
 
 
 def test_outputs_match_statuses_to_rules_by_key(tmp_path):
@@ -1265,8 +1269,8 @@ def test_outputs_match_statuses_to_rules_by_key(tmp_path):
                  "reason": "gone", "key": "file|x|copy|y"}
         _written_run(store, tmp_path, [], deliveries=[old_a])
         rules = client.json("GET", "/api/jobs/alpha/outputs")[1]["rules"]
-        assert rules == [{"index": 0, "status": None, "target": None,
-                          "reason": None}]
+        assert [(r["index"], r["status"], r["target"], r["reason"])
+                for r in rules] == [(0, None, None, None)]
         legacy = dict(old_a, key=None)
         del legacy["key"]
         _written_run(store, tmp_path, [], deliveries=[legacy],
@@ -1278,8 +1282,8 @@ def test_outputs_match_statuses_to_rules_by_key(tmp_path):
         _written_run(store, tmp_path, [], deliveries=[old_a, own],
                      when=NOW + timedelta(minutes=2))
         rules = client.json("GET", "/api/jobs/alpha/outputs")[1]["rules"]
-        assert rules == [{"index": 0, "status": "delivered", "target": "T",
-                          "reason": ""}]
+        assert [(r["index"], r["status"], r["target"], r["reason"])
+                for r in rules] == [(0, "delivered", "T", "")]
 
 
 def test_outputs_before_any_run(out_env):
@@ -1290,6 +1294,11 @@ def test_outputs_before_any_run(out_env):
     assert data["incomplete"] is None
     assert [r["status"] for r in data["rules"]] == [None, None]
     assert client.json("GET", "/api/jobs/nope/outputs")[0] == 404
+
+
+def _ph(rel):
+    """A path below the projects folder as jobs.toml holds it."""
+    return "{projects}" + os.sep + rel
 
 
 def _preview(client, rule, index=None):
@@ -1305,7 +1314,8 @@ def test_preview_target_and_date_note(out_env):
     status, data = _preview(client, rule)
     assert status == 200
     assert data["target"] == str(tmp_path / "deliver" / "2026_11")  # NOW
-    assert data["generalized"] == f"{tmp_path}/out/Report_<date>.csv"
+    assert data["generalized"] == _ph("out/Report_<date>.csv")
+    assert data["source_path"] == f"{tmp_path}/out/Report_<date>.csv"
     assert data["date_note"] == "matches each month's folder"
     assert (data["setting_folder"], data["moves"], data["later_step_reads"],
             data["replaces_post"], data["conflict"]) == (None, [], False, [],
@@ -1363,7 +1373,8 @@ def test_preview_proposes_common_folder(out_env):
     _written_run(store, tmp_path, [a, b, c])
     status, data = _preview(client, rule)
     assert status == 200
-    assert data["setting_folder"] == str(tmp_path / "_Reports")
+    assert data["setting_folder"] == _ph("_Reports")
+    assert data["setting_folder_path"] == str(tmp_path / "_Reports")
     assert data["moves"] == [str(a), str(b)]
     assert data["replaces_post"] == []
     # the level chosen in the dialog decides what moves
@@ -1380,7 +1391,7 @@ def test_preview_proposes_a_single_files_own_folder(out_env):
     _written_run(store, tmp_path, [x])
     data = _preview(client, {"source": str(x), "deliver_to": "{projects}/d",
                              "how": "env:OUT_DIR"})[1]
-    assert data["setting_folder"] == str(tmp_path / "out")
+    assert data["setting_folder"] == _ph("out")
     assert data["moves"] == [str(x)]
 
 
@@ -1388,9 +1399,12 @@ def test_preview_setting_folder_prefers_given_then_default(out_env):
     client, plat, store, tmp_path = out_env
     rule = {"source": "{projects}/out/x.csv", "deliver_to": "{projects}/d",
             "how": "env:REPORT_DIR"}
-    assert _preview(client, rule)[1]["setting_folder"] == "D:\\Tools\\Reports"
+    data = _preview(client, rule)[1]
+    assert data["setting_folder"] == data["setting_folder_path"] \
+        == "D:\\Tools\\Reports"  # outside the projects folder: as it is
     rule["setting_folder"] = "{projects}/mine"
-    assert _preview(client, rule)[1]["setting_folder"] == str(
+    assert _preview(client, rule)[1]["setting_folder"] == _ph("mine")
+    assert _preview(client, rule)[1]["setting_folder_path"] == str(
         tmp_path / "mine")
 
 
@@ -1401,8 +1415,11 @@ def test_preview_later_step_reads(out_env):
     data = _preview(client, rule)[1]
     assert data["later_step_reads"] is True  # step Pub names that folder
     assert data["suggested_how"] == "copy"
+    assert data["skipped_setting"] == "env:REPORT_DIR"
     rule["setting_folder"] = "D:\\Tools\\Elsewhere"
-    assert _preview(client, rule)[1]["later_step_reads"] is False
+    data = _preview(client, rule)[1]
+    assert data["later_step_reads"] is False
+    assert data["skipped_setting"] is None
 
 
 def test_preview_suggests_a_setting_that_holds_the_source(out_env):
@@ -1410,10 +1427,14 @@ def test_preview_suggests_a_setting_that_holds_the_source(out_env):
     rule = {"source": "D:\\Tools\\Reports\\x.csv",
             "deliver_to": "{projects}/d"}
     data = _preview(client, rule)[1]
-    # the default folder is read by a later step, so copy stays the answer
+    # the default folder is read by a later step, so copy stays the answer,
+    # and the page can say which setting was passed over
     assert data["suggested_how"] == "copy"
+    assert data["skipped_setting"] == "env:REPORT_DIR"
     rule["source"] = "{projects}/elsewhere/x.csv"
-    assert _preview(client, rule)[1]["suggested_how"] == "copy"
+    data = _preview(client, rule)[1]
+    assert data["suggested_how"] == "copy"
+    assert data["skipped_setting"] is None  # no setting holds it
 
 
 def test_preview_suggests_setting_when_nobody_reads_the_folder(tmp_path):
@@ -1424,7 +1445,9 @@ def test_preview_suggests_setting_when_nobody_reads_the_folder(tmp_path):
     for client, *_ in _serve(tmp_path, FakePlatform(), job=job):
         rule = {"source": "D:\\Tools\\R\\x.csv",
                 "deliver_to": "{projects}/d"}
-        assert _preview(client, rule)[1]["suggested_how"] == "env:REPORT_DIR"
+        data = _preview(client, rule)[1]
+        assert data["suggested_how"] == "env:REPORT_DIR"
+        assert data["skipped_setting"] is None
 
 
 def test_preview_replaces_post_check(out_env):
@@ -1475,7 +1498,7 @@ def test_preview_proposes_the_watched_folder_itself(tmp_path):
         rule = {"source": str(a), "deliver_to": "{projects}/deliver",
                 "how": "env:OUT_DIR"}
         data = _preview(client, rule)[1]
-        assert data["setting_folder"] == str(tmp_path / "_Reports")
+        assert data["setting_folder"] == _ph("_Reports")
         assert data["moves"] == [str(a), str(b)]
 
 
@@ -1487,7 +1510,7 @@ def test_preview_job_var_overrides_the_literal_default(tmp_path):
         rule = {"source": "{projects}/_Reports/x.csv",
                 "deliver_to": "{projects}/d", "how": "env:REPORT_DIR"}
         data = _preview(client, rule)[1]
-        assert data["setting_folder"] == str(tmp_path / "_Reports")
+        assert data["setting_folder"] == _ph("_Reports")
         # the var, not D:\Tools\Reports, holds the source
         copy = {"source": "{projects}/_Reports/x.csv",
                 "deliver_to": "{projects}/d"}
@@ -1528,7 +1551,7 @@ def test_preview_reads_a_relative_setting_value_in_its_step_folder(
         rule = {"source": str(x), "deliver_to": "{projects}/d",
                 "how": "env:OUT_DIR"}
         data = _preview(client, rule)[1]
-        assert data["setting_folder"] == str(base / "output")
+        assert data["setting_folder_path"] == str(base / "output")
         assert data["moves"] == [str(x)]
         copy = {"source": str(x), "deliver_to": "{projects}/d"}
         assert _preview(client, copy)[1]["suggested_how"] == "env:OUT_DIR"
@@ -1542,3 +1565,29 @@ def test_preview_without_a_deliver_to_shows_no_target(out_env):
                                      "deliver_to": "out"})
     assert status == 400 and "deliver_to must be an absolute folder" \
         in data["error"]
+
+
+def test_preview_writes_paths_with_the_projects_placeholder(out_env):
+    """A rule saved from the preview keeps {projects}, so it still matches
+    when the projects folder moves (another user, another OneDrive)."""
+    client, plat, store, tmp_path = out_env
+    x = tmp_path / "out" / "2027_02" / "x.csv"
+    _written_run(store, tmp_path, [x])
+    data = _preview(client, {"source": str(x), "deliver_to": "{projects}/d",
+                             "how": "env:OUT_DIR"})[1]
+    assert data["generalized"] == _ph(os.path.join("out", "<date>", "x.csv"))
+    assert data["source_path"] == str(tmp_path / "out" / "<date>" / "x.csv")
+    assert data["setting_folder"] == _ph("out")
+    assert data["setting_folder_path"] == str(tmp_path / "out")
+    outside = _preview(client, {"source": "D:\\Data\\y.csv",
+                                "deliver_to": "{projects}/d"})[1]
+    assert outside["generalized"] == outside["source_path"] == "D:\\Data\\y.csv"
+
+
+@pytest.mark.parametrize("name", ["{weird}.csv", "a}b.csv", "a{b.csv"])
+def test_preview_refuses_braces_in_a_written_path(out_env, name):
+    client, plat, store, tmp_path = out_env
+    status, data = _preview(client, {"source": str(tmp_path / "out" / name),
+                                     "deliver_to": "{projects}/d"})
+    assert (status, data) == (400, {"error": "This path contains { or } and "
+                                             "cannot be used for an output."})

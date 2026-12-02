@@ -1248,6 +1248,31 @@ def test_not_required_rule_not_produced_still_succeeds(tmp_path, env):
     assert rec.deliveries[0]["status"] == "not_produced"
 
 
+def test_run_watches_its_own_target_not_the_delivery_folder(tmp_path, env):
+    """A setting rule's run target is watched (the plan's dated folder);
+    the delivery folder itself is not, so earlier deliveries never make
+    the scan grow."""
+    store, plat = env
+    cwd, team = tmp_path / "job", tmp_path / "team"
+    cwd.mkdir()
+    team.mkdir()
+    step = Step("Write", py(
+        "import os, pathlib; d = pathlib.Path(os.environ['OUT_DIR']); "
+        "(d / 'x.csv').write_text('x'); "
+        f"pathlib.Path({str(team / 'stray.txt')!r}).write_text('s')"))
+    job = _with_outputs(
+        make_job(cwd, [step]),
+        OutputRule(source=str(cwd / "old"), kind="folder", deliver_to=team,
+                   versions="history", subfolder="{YYYY}", how="env:OUT_DIR",
+                   setting_folder=cwd / "old"))
+    rec = run(make_cfg(tmp_path, job), "j", "manual", store, plat)
+    assert rec.outcome == "succeeded", rec.reason
+    year = team / f"{rec.started.year:04d}"
+    written = [e["path"] for e in store.read_written("j", rec.run_id).entries]
+    assert written == [str(year / "x.csv")]
+    assert rec.deliveries[0]["status"] == "delivered"
+
+
 def test_missing_setting_folder_skips_run(tmp_path, env):
     store, plat = env
     target = tmp_path / "gone"

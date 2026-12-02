@@ -2210,7 +2210,7 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 from control_center.config import (
     HOW_RE, Config, Job, OutputRule, is_absolute_text,
@@ -2243,9 +2243,14 @@ def _check_folder(target: str) -> Path | None:
     return Path(head) if head else None
 
 
-def watched_folders(job: Job, scan: ScanResult) -> list[tuple[Path, str]]:
+def watched_folders(job: Job, scan: ScanResult,
+                    targets: Mapping[int, Path] | None = None,
+                    ) -> list[tuple[Path, str]]:
     """Folders to look in after a run, with why each is watched; the first
-    origin of a folder wins (compared case-insensitively)."""
+    origin of a folder wins (compared case-insensitively). A setting rule's
+    folder is watched, and the target `targets` names for it (this run's,
+    from the plan); a copy rule's target never: it only grows with each
+    delivery and holds nothing the run wrote."""
     found: list[tuple[Path, str]] = []
     seen: set[str] = set()
 
@@ -2271,9 +2276,12 @@ def watched_folders(job: Job, scan: ScanResult) -> list[tuple[Path, str]]:
             add(Path(s.default), "setting default")
     for p in scan.paths:
         add(Path(p.folder), f"written in {p.file}")
-    for rule in job.outputs:
-        add(rule.deliver_to, "delivery target")
-        add(rule.setting_folder, "delivery target")
+    for r, rule in enumerate(job.outputs):
+        if rule.how == "copy":
+            continue
+        add(rule.setting_folder, "setting folder")
+        if targets is not None:
+            add(targets.get(r), "delivery target")
     for folder in job.watch:
         add(folder, "added")
     return found
@@ -2320,8 +2328,13 @@ def record_written(folders: list[Path], since: datetime, skip: Path, *,
     unreachable: list[str] = []
     stop: str | None = None
 
-    queue = deque((f, 0) for f in folders if not _at_or_below(f, skip))
-    while queue and stop is None:
+    # One root after the other, each breadth-first: the job's own folders
+    # (listed first) are seen in full before the budget or cap runs out.
+    roots = [f for f in folders if not _at_or_below(f, skip)]
+    queue: deque[tuple[Path, int]] = deque()
+    while (queue or roots) and stop is None:
+        if not queue:
+            queue.append((roots.pop(0), 0))
         folder, level = queue.popleft()
         if monotonic() - start > budget:
             stop = "time"
@@ -4015,7 +4028,8 @@ class _Run:
             print(f"{job.id}: could not scan the job's scripts: {exc}")
             scan = ScanResult(settings=(), paths=())
         try:
-            folders = [f for f, _ in watched_folders(job, scan)]
+            folders = [f for f, _ in watched_folders(job, scan,
+                                                     self.plan.targets)]
             written = record_written(folders, self.rec.started,
                                      self.store.root)
         except Exception as exc:
@@ -4823,7 +4837,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from control_center import config_doc, script_args
 from control_center.config import (
-    HOW_RE, Config, ConfigError, Schedule, _decode, _schedule_table, expand,
+    BRACE_RE, HOW_RE, Config, ConfigError, Schedule, _decode, _schedule_table,
+    expand,
     is_page_owned, load_config, load_output_rule, parse_schedule,
     placeholder_context,
 )
@@ -4861,6 +4876,7 @@ NOT_CONVERTED = ("jobs.toml has not been converted yet - restart serve to "
                  "convert it")
 STALE_VERSION = ("jobs.toml changed on disk since the page read it - reload "
                  "and apply your change again.")
+BRACES = "This path contains { or } and cannot be used for an output."
 
 
 class _Reply(Exception):
@@ -5185,12 +5201,16 @@ class _Handler(BaseHTTPRequestHandler):
         for r, d in item_rules(job, rec.deliveries if rec else []):
             items.setdefault(r, d)
         rules = []
-        for i in range(len(job.outputs)):
+        for i, rule in enumerate(job.outputs):
             d = items.get(i)
             rules.append({"index": i,
                           "status": d.get("status") if d else None,
                           "target": d.get("target") if d else None,
-                          "reason": d.get("reason") if d else None})
+                          "reason": d.get("reason") if d else None,
+                          # expanded, for the page to match written paths
+                          "source": rule.source,
+                          "setting_folder": (str(rule.setting_folder)
+                                             if rule.setting_folder else None)})
         settings = sorted(scan.settings, key=lambda s: not s.folder_like)
         return {
             "run_id": rec.run_id if rec else None,
@@ -5218,7 +5238,13 @@ class _Handler(BaseHTTPRequestHandler):
         if index is not None and (isinstance(index, bool)
                                   or not isinstance(index, int)):
             raise _error(400, "index must be a number or null")
+        ctx = placeholder_context(cfg.settings)
         if isinstance(raw.get("source"), str):  # as the page would save it
+            known = BRACE_RE.sub(
+                lambda m: "" if m.group(1) in ctx else m.group(0),
+                raw["source"])
+            if "{" in known or "}" in known:
+                raise _error(400, BRACES)
             raw = dict(raw, source=generalize(raw["source"]))
         to = raw.get("deliver_to")
         no_target = to is None or (isinstance(to, str) and not to.strip())
@@ -5226,8 +5252,7 @@ class _Handler(BaseHTTPRequestHandler):
             raw = dict(raw, deliver_to=self.server.app_dir.resolve().anchor)
         try:
             rule = load_output_rule(raw, frozenset(s.name for s in job.steps),
-                                    placeholder_context(cfg.settings),
-                                    os.environ)
+                                    ctx, os.environ)
         except ConfigError as e:
             raise _error(400, str(e))
         scan = self._scan(job)
@@ -5279,24 +5304,36 @@ class _Handler(BaseHTTPRequestHandler):
             target = target_folder(rule, self.server.now(), None)
         if no_target:
             target = None
-        suggested = "copy"
+        # the setting a later step's reading kept from being suggested
+        suggested, skipped = "copy", rule.how if reads else None
         if not reads:
             for s in scan.settings:
                 value = setting_value(job, s)
                 if not (value and _contains(value, rule.source)):
                     continue
-                if not later_step_reads(job, scan, s.step, Path(value)):
+                if later_step_reads(job, scan, s.step, Path(value)):
+                    skipped = s.how
+                else:
                     suggested = s.how
                 break
+
+        def stored(path) -> str:  # as jobs.toml holds it: {projects}\...
+            return config_doc.written_path(str(path), None, cfg.settings,
+                                           os.environ)
+
+        source = generalize(rule.source)
         return {"target": str(target) if target is not None else None,
-                "generalized": generalize(rule.source),
+                "generalized": stored(source), "source_path": source,
                 "date_note": (f"matches each {w}'s folder"
                               if (w := date_width(body["rule"]["source"]))
                               else None),
-                "setting_folder": str(folder) if folder is not None else None,
+                "setting_folder": (stored(folder) if folder is not None
+                                   else None),
+                "setting_folder_path": (str(folder) if folder is not None
+                                        else None),
                 "moves": moves, "later_step_reads": reads,
                 "replaces_post": replaces, "conflict": conflict,
-                "suggested_how": suggested}
+                "suggested_how": suggested, "skipped_setting": skipped}
 
     def _run_detail(self, job_id: str, run_id: str, query: dict) -> dict:
         store = self.server.store
@@ -8363,6 +8400,8 @@ kbd {
           <label for="o-how">How</label>
           <div>
             <select id="o-how"></select>
+            <button type="button" id="o-how-all" class="link-btn" hidden>Show all settings</button>
+            <span id="o-how-warn" class="hint o-how-hint" hidden></span>
             <span id="o-how-hint" class="hint o-how-hint"></span>
           </div>
         </div>
@@ -9855,6 +9894,7 @@ kbd {
   var DIRECT_WRITE = "From the next run, the script writes here directly; the files will no longer appear in ";
   var FORCED_COPY = "A later step reads from here, so this output is copied.";
   var LATER_READS = "If a later step of this job reads these files from the old place, choose Copy.";
+  var NOT_FOLDER = "This setting does not look like a folder. Choosing it replaces its value with the delivery folder for every step.";
 
   // The deliveries of a succeeded run that failed; a run that did not
   // succeed delivers nothing, so it has none.
@@ -9991,7 +10031,7 @@ kbd {
     var name = rule.kind === "folder" ? asFolder(fileName(source)) : fileName(source);
     var dest = rule.versions === "history" && rule.subfolder ? asFolder(rule.deliver_to || "") + rule.subfolder
       : rule.deliver_to || "";
-    var out = !rule.how || rule.how === "copy" ? writtenOut(d.paths, source) : "";
+    var out = !rule.how || rule.how === "copy" ? writtenOut(d.paths, item && item.source || source) : "";
     var again = item && item.status === "failed" && d.run_id
       ? el("button", { type: "button", className: "ds-btn", title: "Copy the files of that run again, without running the job",
           onclick: function (ev) { ev.stopPropagation(); deliverAgain(job, d.run_id, ev.currentTarget); } },
@@ -10007,6 +10047,15 @@ kbd {
       el("td", {}, [deliveryNode(item)]),
       el("td", { className: "act" }, [again])
     ]);
+  }
+
+  // The rules with their paths expanded ({projects} as the server reads
+  // it), to compare with the written paths.
+  function expandedRules(rules, d) {
+    return rules.map(function (r, i) {
+      var x = (d.rules || [])[i];
+      return x && x.source ? Object.assign({}, r, { source: x.source, setting_folder: x.setting_folder }) : r;
+    });
   }
 
   // The written files grouped by folder, each with a tick: a ticked one
@@ -10070,7 +10119,7 @@ kbd {
         var n = d.written.length;
         view.appendChild(foldBox("written", "Written by the latest run (" + n + (n === 1 ? " file)" : " files)"), n
           ? [el("p", { className: "hint", text: "Tick a file or a folder to deliver it somewhere else after each run." }),
-             writtenList(job, rules, d.written)]
+             writtenList(job, expandedRules(rules, d), d.written)]
           : [el("p", { className: "ds-muted", text: "The latest run wrote no files in the watched folders." })]));
       }
       var add = el("button", { type: "button", className: "ds-btn", onclick: function () { addWatchFolder(job, add); } },
@@ -10149,7 +10198,8 @@ kbd {
   // ---- the delivery dialog
 
   // {jobId, index, version, job, base, source, kind, writable, preview,
-  //  pending, seq, settingFolder, levels, howTouched, howChanged, told, forced}
+  //  pending, seq, settingFolder, levels, howTouched, howChanged, told, forced,
+  //  settings, others}
   var outEdit = null;
   var outTimer = null;
 
@@ -10195,9 +10245,12 @@ kbd {
     if (base.how && base.how !== "copy" && !settings.some(function (s) { return s.how === base.how; })) {
       how.appendChild(el("option", { value: base.how, text: howText(base.how) }));
     }
-    settings.forEach(function (s) {
-      how.appendChild(el("option", { value: s.how, text: "setting: " + s.name + " (" + s.file + ", line " + s.line + ")" }));
-    });
+    // folder settings only; the others (a Python path, a user id) on request
+    var shown = settings.filter(function (s) { return s.folder_like || s.how === base.how; });
+    shown.forEach(function (s) { how.appendChild(howOption(s)); });
+    outEdit.settings = settings;
+    outEdit.others = settings.filter(function (s) { return shown.indexOf(s) < 0; });
+    $("o-how-all").hidden = !outEdit.others.length;
     how.value = base.how || "copy";
     $("o-fields").disabled = !writable;
     $("o-readonly").textContent = writable ? "" : "Read only: " + (res.data.reason || "the page cannot write jobs.toml.");
@@ -10208,6 +10261,24 @@ kbd {
     syncOutputForm();
     if (!$("output-dialog").open) { $("output-dialog").showModal(); }
     queueOutputPreview(0);
+  }
+
+  function howOption(s) {
+    return el("option", { value: s.how, text: "setting: " + s.name + " (" + s.file + ", line " + s.line + ")" });
+  }
+
+  // Is `value` one of the select's options? (no selector built from it)
+  function hasOption(select, value) {
+    return Array.prototype.some.call(select.options, function (opt) { return opt.value === value; });
+  }
+
+  function showAllSettings() {
+    var e = outEdit;
+    if (!e) { return; }
+    e.others.forEach(function (s) { if (!hasOption($("o-how"), s.how)) { $("o-how").appendChild(howOption(s)); } });
+    e.others = [];
+    $("o-how-all").hidden = true;
+    $("o-how").focus();
   }
 
   function syncOutputForm() {
@@ -10225,6 +10296,9 @@ kbd {
     $("o-shift-wrap").hidden = $("o-date").value !== "run";
     $("o-versions-hint").textContent = history ? "Each delivery goes into its own dated subfolder."
       : "Each delivery replaces the file of the same name.";
+    var how = $("o-how").value, chosen = ((outEdit && outEdit.settings) || []).filter(function (s) { return s.how === how; })[0];
+    $("o-how-warn").textContent = NOT_FOLDER;
+    $("o-how-warn").hidden = !chosen || chosen.folder_like;
   }
 
   // The rule as jobs.toml would hold it, from the dialog. Fields the
@@ -10280,11 +10354,12 @@ kbd {
       // a new output starts the way the scripts suggest
       if (!e.howTouched) {
         e.howTouched = true;
-        if (p.suggested_how !== "copy" && how === "copy" && $("o-how").querySelector('option[value="' + p.suggested_how + '"]')) {
+        if (p.suggested_how !== "copy" && how === "copy" && hasOption($("o-how"), p.suggested_how)) {
           $("o-how").value = p.suggested_how;
           e.settingFolder = null;
           return queueOutputPreview(0);
         }
+        if (how === "copy" && p.skipped_setting) { e.forced = p.skipped_setting; }  // say why it stays Copy
       }
       // a later step reads the old place: copy, once; choosing the setting again keeps it
       if (e.howChanged && how !== "copy" && p.later_step_reads && !e.told[how]) {
@@ -10297,7 +10372,7 @@ kbd {
       e.howChanged = false;
       if (how !== "copy" && !e.levels) {
         // from the ticked file's own folder up; the proposal is preselected
-        e.levels = settingLevels(e.index === null ? e.source : p.generalized, e.kind);
+        e.levels = settingLevels(e.index === null ? e.source : p.source_path, e.kind);
       }
     }
     renderOutputPreview(res);
@@ -10319,7 +10394,8 @@ kbd {
     $("o-date-note").textContent = p.date_note || "";
     var o = state.outputs && state.outputs.jobId === e.jobId ? state.outputs.data : null;
     $("o-how-hint").textContent = how !== "copy" ? ""
-      : (e.forced ? FORCED_COPY : writtenOut(o && o.paths, p.generalized));
+      : e.forced ? FORCED_COPY + " (setting: " + e.forced.slice(e.forced.lastIndexOf(":") + 1) + ")"
+      : writtenOut(o && o.paths, p.source_path);
 
     var setting = $("o-setting");
     clear(setting);
@@ -10340,15 +10416,15 @@ kbd {
       }
       if (p.setting_folder) {
         var levels = e.levels || [], chosen = levels.filter(function (f) {
-          return normPath(f) === normPath(p.setting_folder);
+          return normPath(f) === normPath(p.setting_folder_path);
         })[0];
-        if (!chosen) { chosen = p.setting_folder; levels = [chosen].concat(levels); }
+        if (!chosen) { chosen = p.setting_folder_path; levels = [chosen].concat(levels); }
         var pick = el("select", { "aria-label": "Folder " + name + " points to today",
           onchange: function () { e.settingFolder = pick.value; queueOutputPreview(0); } },
           levels.map(function (f) { return el("option", { value: f, text: f }); }));
         pick.value = chosen;
         setting.appendChild(el("div", { className: "ed-line" }, [el("code", { text: name }), "points to", pick, "today"]));
-        setting.appendChild(el("div", {}, [DIRECT_WRITE, el("code", { text: p.setting_folder }), "."]));
+        setting.appendChild(el("div", {}, [DIRECT_WRITE, el("code", { text: p.setting_folder_path }), "."]));
         var moves = p.moves || [];
         if (moves.length) {
           setting.appendChild(el("div", { text: moves.length === 1 ? "This file moves too:" : "These " + moves.length + " files move too:" }));
@@ -10367,7 +10443,7 @@ kbd {
       box.appendChild(el("span", { text: "Each file goes into the subfolder of the date in its source folder." }));
     } else {
       var adds = how !== "copy" && p.setting_folder && (p.moves || []).some(function (m) {
-        return normPath(folderOf(m)) !== normPath(p.setting_folder);
+        return normPath(folderOf(m)) !== normPath(p.setting_folder_path);
       });
       box.appendChild(el("b", { text: "Next delivery: " }));
       box.appendChild(el("code", { text: p.target }));
@@ -10389,7 +10465,7 @@ kbd {
     var e = outEdit;
     if (!e || !e.preview || !e.writable || e.pending) { return; }
     var p = e.preview, rule = outputFromForm();
-    rule.source = p.generalized;  // dates in the path match any date
+    rule.source = p.generalized;  // dates in the path match any date; {projects} kept
     var job = JSON.parse(JSON.stringify(e.job));
     if (rule.how !== "copy") {
       rule.setting_folder = p.setting_folder;
@@ -11912,8 +11988,10 @@ kbd {
     e.forced = null;
     e.settingFolder = how === e.base.how ? e.base.setting_folder || null : null;
     e.levels = null;
+    syncOutputForm();
     queueOutputPreview(0);
   });
+  $("o-how-all").addEventListener("click", showAllSettings);
   $("o-remove").addEventListener("click", removeOutput);
   $("c-ok").addEventListener("click", function () { $("confirm-dialog").close("ok"); });
   $("c-cancel").addEventListener("click", function () { $("confirm-dialog").close(""); });

@@ -241,10 +241,13 @@ by hand).
 **Watching and recording.** After a run's steps and checks, the Control Center
 lists the files written during the run in the job's watched folders: the job
 and step folders, folders of post-checks, folders written out in the scripts,
-the delivery targets and any folder added with **Add folder to watch**. The
-**Outputs** section shows the list and where each folder comes from. Limits:
-4 levels below a watched folder, 30 seconds for the whole scan, 1000 entries;
-an unreachable folder is skipped and named, and `state/` is never listed.
+the folder of an output delivered by a setting and the run's target for it
+(never a copy's target, which only grows with each delivery), and any folder
+added with **Add folder to watch**. The job's own folders are scanned first.
+The **Outputs** section shows the list and where each folder comes from.
+Limits: 4 levels below a watched folder, 30 seconds for the whole scan, 1000
+entries; an unreachable folder is skipped and named, and `state/` is never
+listed.
 
 **Choosing an output.** Unfold **Written by the latest run** and tick a file or
 a folder. The dialog asks for the folder (**Deliver to**, an absolute folder

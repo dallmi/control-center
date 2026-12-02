@@ -14,7 +14,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from control_center import config_doc, script_args
 from control_center.config import (
-    HOW_RE, Config, ConfigError, Schedule, _decode, _schedule_table, expand,
+    BRACE_RE, HOW_RE, Config, ConfigError, Schedule, _decode, _schedule_table,
+    expand,
     is_page_owned, load_config, load_output_rule, parse_schedule,
     placeholder_context,
 )
@@ -52,6 +53,7 @@ NOT_CONVERTED = ("jobs.toml has not been converted yet - restart serve to "
                  "convert it")
 STALE_VERSION = ("jobs.toml changed on disk since the page read it - reload "
                  "and apply your change again.")
+BRACES = "This path contains { or } and cannot be used for an output."
 
 
 class _Reply(Exception):
@@ -376,12 +378,16 @@ class _Handler(BaseHTTPRequestHandler):
         for r, d in item_rules(job, rec.deliveries if rec else []):
             items.setdefault(r, d)
         rules = []
-        for i in range(len(job.outputs)):
+        for i, rule in enumerate(job.outputs):
             d = items.get(i)
             rules.append({"index": i,
                           "status": d.get("status") if d else None,
                           "target": d.get("target") if d else None,
-                          "reason": d.get("reason") if d else None})
+                          "reason": d.get("reason") if d else None,
+                          # expanded, for the page to match written paths
+                          "source": rule.source,
+                          "setting_folder": (str(rule.setting_folder)
+                                             if rule.setting_folder else None)})
         settings = sorted(scan.settings, key=lambda s: not s.folder_like)
         return {
             "run_id": rec.run_id if rec else None,
@@ -409,7 +415,13 @@ class _Handler(BaseHTTPRequestHandler):
         if index is not None and (isinstance(index, bool)
                                   or not isinstance(index, int)):
             raise _error(400, "index must be a number or null")
+        ctx = placeholder_context(cfg.settings)
         if isinstance(raw.get("source"), str):  # as the page would save it
+            known = BRACE_RE.sub(
+                lambda m: "" if m.group(1) in ctx else m.group(0),
+                raw["source"])
+            if "{" in known or "}" in known:
+                raise _error(400, BRACES)
             raw = dict(raw, source=generalize(raw["source"]))
         to = raw.get("deliver_to")
         no_target = to is None or (isinstance(to, str) and not to.strip())
@@ -417,8 +429,7 @@ class _Handler(BaseHTTPRequestHandler):
             raw = dict(raw, deliver_to=self.server.app_dir.resolve().anchor)
         try:
             rule = load_output_rule(raw, frozenset(s.name for s in job.steps),
-                                    placeholder_context(cfg.settings),
-                                    os.environ)
+                                    ctx, os.environ)
         except ConfigError as e:
             raise _error(400, str(e))
         scan = self._scan(job)
@@ -470,24 +481,36 @@ class _Handler(BaseHTTPRequestHandler):
             target = target_folder(rule, self.server.now(), None)
         if no_target:
             target = None
-        suggested = "copy"
+        # the setting a later step's reading kept from being suggested
+        suggested, skipped = "copy", rule.how if reads else None
         if not reads:
             for s in scan.settings:
                 value = setting_value(job, s)
                 if not (value and _contains(value, rule.source)):
                     continue
-                if not later_step_reads(job, scan, s.step, Path(value)):
+                if later_step_reads(job, scan, s.step, Path(value)):
+                    skipped = s.how
+                else:
                     suggested = s.how
                 break
+
+        def stored(path) -> str:  # as jobs.toml holds it: {projects}\...
+            return config_doc.written_path(str(path), None, cfg.settings,
+                                           os.environ)
+
+        source = generalize(rule.source)
         return {"target": str(target) if target is not None else None,
-                "generalized": generalize(rule.source),
+                "generalized": stored(source), "source_path": source,
                 "date_note": (f"matches each {w}'s folder"
                               if (w := date_width(body["rule"]["source"]))
                               else None),
-                "setting_folder": str(folder) if folder is not None else None,
+                "setting_folder": (stored(folder) if folder is not None
+                                   else None),
+                "setting_folder_path": (str(folder) if folder is not None
+                                        else None),
                 "moves": moves, "later_step_reads": reads,
                 "replaces_post": replaces, "conflict": conflict,
-                "suggested_how": suggested}
+                "suggested_how": suggested, "skipped_setting": skipped}
 
     def _run_detail(self, job_id: str, run_id: str, query: dict) -> dict:
         store = self.server.store

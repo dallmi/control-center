@@ -247,7 +247,8 @@ class _Run:
             print(f"{job.id}: could not scan the job's scripts: {exc}")
             scan = ScanResult(settings=(), paths=())
         try:
-            folders = [f for f, _ in watched_folders(job, scan)]
+            folders = [f for f, _ in watched_folders(job, scan,
+                                                     self.plan.targets)]
             written = record_written(folders, self.rec.started,
                                      self.store.root)
         except Exception as exc:

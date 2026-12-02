@@ -55,6 +55,17 @@ def test_depth_and_cap(tmp_path):
     assert len(w.entries) == 2 and w.incomplete == "cap"
 
 
+def test_roots_are_walked_one_after_another(tmp_path):
+    """The job's own folders come first: a full scan of them is not cut off
+    by a big folder listed later (the cap, or the time, runs out there)."""
+    own, later = tmp_path / "own", tmp_path / "later"
+    put(own / "a" / "b" / "deep.csv", when=datetime(2026, 3, 2, 10))
+    for i in range(3):
+        put(later / f"f{i}.csv", when=datetime(2026, 3, 2, 10))
+    w = record_written([own, later], START, tmp_path / "state", cap=1)
+    assert names(w) == ["deep.csv"] and w.incomplete == "cap"
+
+
 def test_time_budget(tmp_path):
     put(tmp_path / "f.txt", when=datetime(2026, 3, 2, 10))
     ticks = iter([0, 0, 31, 31, 31])
@@ -94,7 +105,10 @@ def test_watched_folders_origins(tmp_path):
         vars={}, group=None, follow_up="", remind_from_day=None,
         outputs=(OutputRule(source="out/*.csv", kind="file",
                             deliver_to=tmp_path / "target",
-                            setting_folder=tmp_path / "setf"),),
+                            how="env:OUT_DIR",
+                            setting_folder=tmp_path / "setf"),
+                 OutputRule(source="out/c.csv", kind="file",
+                            deliver_to=tmp_path / "copies")),
         watch=(tmp_path / "added", tmp_path / "JOB"))
     scan = ScanResult(
         settings=(Setting("env:OUT_DIR", "OUT_DIR", "/data/out", "a.py", 1, True, 0),
@@ -108,10 +122,18 @@ def test_watched_folders_origins(tmp_path):
         (tmp_path / "post", "post-check"),
         (Path("/data/out"), "setting default"),
         (Path("/data/written"), "written in a.py"),
-        (tmp_path / "target", "delivery target"),
-        (tmp_path / "setf", "delivery target"),
+        (tmp_path / "setf", "setting folder"),
         (tmp_path / "added", "added"),
     ]
+    # a run watches the target it set the setting to; a copy rule's
+    # target never (it only grows with each delivery)
+    run_target = tmp_path / "target" / "2026_03"
+    got = watched_folders(job, scan, {0: run_target})
+    assert (run_target, "delivery target") in got
+    assert got.index((tmp_path / "setf", "setting folder")) \
+        < got.index((run_target, "delivery target"))
+    assert all(f not in (tmp_path / "target", tmp_path / "copies")
+               for f, _ in got)
 
 
 def test_relative_post_check_is_watched_in_the_job_folder(tmp_path):
