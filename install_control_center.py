@@ -12690,7 +12690,6 @@ vars     = { CPLAN_PYTHON = '{conda_python}' }
 steps = [
   { name = 'Check files', cmd = 'check.ps1', expect_output = 'RESULT: all files current' },
   { name = 'Refresh', cmd = 'refresh.ps1 -NoStudio' },
-  { name = 'Agent pack', cmd = 'agentpack.ps1 -NoOpen' },
 ]
 pre = [
   { check = 'new_file', glob = '{onedrive}\Projekte\CPLAN\Input\*CommunicationActivities*.csv', kind = 'input' },
@@ -12698,7 +12697,7 @@ pre = [
 ]
 post = [
   { check = 'modified', glob = 'pipeline\output\cplan_studio_standalone.html' },
-  { check = 'modified', glob = '{onedrive}\Projekte\CPLAN\Output\agent-builder\upload\*' },
+  { check = 'modified', glob = '{onedrive}\Projekte\CPLAN\Output\agent-builder\instructions.md' },
 ]
 follow_up = 'Re-paste into Agent Builder only if instructions.md, description.txt or starter-prompts.md changed.'
 notes = 'Jobs in one group (here cplan and cplan_stop) never run at the same time.'
