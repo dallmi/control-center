@@ -7230,8 +7230,7 @@ FILES['control_center/static/guide.html'] = r'''<!doctype html>
         <li>With two or more jobs, buttons above the board filter them: <b>Needs attention</b>,
         <b>Running</b>, <b>Due</b>, <b>Done</b>, <b>Not due</b>. A button appears only while some job
         is in that state.</li>
-        <li><b>Find a job</b> finds a job by name. With fewer than six jobs the box is hidden; press /
-        to show it.</li>
+        <li><b>Find a job</b> finds a job by name; press / to jump to it.</li>
         <li><b>Recent activity</b> under the board lists the latest runs of all jobs.</li>
       </ul>
 
@@ -9204,7 +9203,6 @@ kbd {
       });
     });
     $("filters").hidden = state.jobs.length < 2;
-    $("find").hidden = state.jobs.length < 6 && !state.filter.text && document.activeElement !== $("find");
   }
 
   // ------------------------------------------------------------ the time axis
@@ -12131,7 +12129,7 @@ kbd {
       case "r": if (job && !$("d-run").disabled) { runJob(job.job_id); } break;
       case "e": if (job) { openScheduleEditor(); } break;
       case "Escape": if (state.selected) { closeDetail(); } break;
-      case "/": $("find").hidden = false; $("find").focus(); break;
+      case "/": $("find").focus(); break;
       case "d": setView("day"); break;
       case "w": setView("week"); break;
       case "m": setView("month"); break;
