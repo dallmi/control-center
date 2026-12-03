@@ -48,6 +48,7 @@ MAX_TAIL = 5000
 MAX_BODY = 64 * 1024
 MAX_DRAIN = 1024 * 1024
 TAIL_WINDOW = 256 * 1024
+FULL_WINDOW = 8 * 1024 * 1024  # "all lines": at most this much, from the end
 PREVIEW_RUNS = 5  # next attempts a schedule preview lists
 NOT_CONVERTED = ("jobs.toml has not been converted yet - restart serve to "
                  "convert it")
@@ -93,17 +94,34 @@ def _tail(data: bytes, lines: int) -> str:
     return "".join(text.splitlines(keepends=True)[-lines:])
 
 
-def _read_tail_bytes(path: Path) -> bytes:
-    """At most the last TAIL_WINDOW bytes of a file, starting on a line."""
+def _read_tail_bytes(path: Path, window: int | None = None) -> bytes:
+    """At most the last `window` bytes of a file (TAIL_WINDOW by default),
+    starting on a line."""
+    window = TAIL_WINDOW if window is None else window
     with open(path, "rb") as f:
         size = f.seek(0, os.SEEK_END)
-        if size <= TAIL_WINDOW:
+        if size <= window:
             f.seek(0)
             return f.read()
-        f.seek(size - TAIL_WINDOW)
+        f.seek(size - window)
         data = f.read()
     cut = data.find(b"\n")
     return data[cut + 1:] if cut >= 0 else data
+
+
+def _count_lines(path: Path) -> tuple[int, int]:
+    """(lines, bytes) of a file; a last line without a newline counts."""
+    lines = size = 0
+    last = b"\n"
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            lines += chunk.count(b"\n")
+            size += len(chunk)
+            last = chunk[-1:]
+    return lines + (last != b"\n"), size
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -514,20 +532,27 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _run_detail(self, job_id: str, run_id: str, query: dict) -> dict:
         store = self.server.store
-        try:
-            lines = int(query.get("lines", [DEFAULT_TAIL])[0])
-        except ValueError:
-            raise _error(400, "lines must be an integer")
-        lines = max(1, min(lines, MAX_TAIL))
+        raw = query.get("lines", [str(DEFAULT_TAIL)])[0]
+        whole = raw == "all"
+        if not whole:
+            try:
+                lines = max(1, min(int(raw), MAX_TAIL))
+            except ValueError:
+                raise _error(400, "lines must be an integer or 'all'")
         try:
             rec = store.get(job_id, run_id, self.server.now())
         except FileNotFoundError:
             raise _error(404, "unknown run")
+        path = store.log_path(job_id, run_id)
         try:
-            data = _read_tail_bytes(store.log_path(job_id, run_id))
+            total, size = _count_lines(path)
+            data = _read_tail_bytes(path, FULL_WINDOW if whole else None)
         except OSError:
-            data = b""
-        return {"run": rec.to_dict(), "log_tail": _tail(data, lines)}
+            total, size, data = 0, 0, b""
+        text = (data.decode("utf-8", errors="replace") if whole
+                else _tail(data, lines))
+        return {"run": rec.to_dict(), "log_tail": text, "log_lines": total,
+                "log_cut": whole and len(data) < size}
 
     def _run_log(self, job_id: str, run_id: str) -> _Reply:
         store = self.server.store

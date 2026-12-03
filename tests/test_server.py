@@ -12,6 +12,7 @@ import pytest
 from control_center.config import PAGE_HEADER
 from control_center.convert import ConversionResult
 from control_center.platform import TaskSpec, TaskTrigger
+from control_center import server as server_mod
 from control_center.server import make_server
 from control_center.state import StateStore, machine_id
 from tests.fakes import FakePlatform, write_config
@@ -333,6 +334,52 @@ def test_log_tail_of_large_log(env):
         "GET", f"/api/runs/alpha/{rec.run_id}?lines=5000")
     lines = data["log_tail"].splitlines()
     assert len(lines) == 5000 and lines[-1] == f"line {n-1:06d}"
+    assert data["log_lines"] == n and data["log_cut"] is False
+
+
+def test_log_all_lines(env):
+    client, _, store, _ = env
+    rec = store.new_run("alpha", "manual", ["Go"], 1, NOW)
+    store.save(rec)
+    log = store.log_path("alpha", rec.run_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    n = 40000
+    log.write_text("".join(f"line {i:06d}\n" for i in range(n)))
+    status, data = client.json("GET", f"/api/runs/alpha/{rec.run_id}?lines=all")
+    assert status == 200
+    lines = data["log_tail"].splitlines()
+    assert len(lines) == n and lines[0] == "line 000000"
+    assert data["log_lines"] == n and data["log_cut"] is False
+
+
+def test_log_all_lines_cut_at_the_limit(env, monkeypatch):
+    client, _, store, _ = env
+    monkeypatch.setattr(server_mod, "FULL_WINDOW", 1000)
+    rec = store.new_run("alpha", "manual", ["Go"], 1, NOW)
+    store.save(rec)
+    log = store.log_path("alpha", rec.run_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("".join(f"line {i:06d}\n" for i in range(1000)))
+    status, data = client.json("GET", f"/api/runs/alpha/{rec.run_id}?lines=all")
+    lines = data["log_tail"].splitlines()
+    assert data["log_cut"] is True and data["log_lines"] == 1000
+    assert 0 < len(lines) < 1000 and lines[-1] == "line 000999"
+    assert all(len(s) == 11 for s in lines)  # starts on a whole line
+
+
+def test_log_line_count_without_final_newline_and_empty(env):
+    client, _, store, _ = env
+    rec = store.new_run("alpha", "manual", ["Go"], 1, NOW)
+    store.save(rec)
+    status, data = client.json("GET", f"/api/runs/alpha/{rec.run_id}")
+    assert data["log_tail"] == "" and data["log_lines"] == 0
+    log = store.log_path("alpha", rec.run_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("a\nb")
+    status, data = client.json("GET", f"/api/runs/alpha/{rec.run_id}")
+    assert data["log_lines"] == 2
+    status, data = client.json("GET", f"/api/runs/alpha/{rec.run_id}?lines=x")
+    assert status == 400
 
 
 def test_run_conflict_when_group_member_runs(env):
