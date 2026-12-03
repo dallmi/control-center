@@ -276,6 +276,17 @@ button { font-family: var(--font-sans); }
 .log .ln.head:first-child { margin-top: 0; }
 .log .ln.err { border-left-color: var(--primary); background: var(--surface-alt); }
 .log .ln.wait { color: var(--grey-4); }
+.log mark { background: var(--surface); color: inherit; box-shadow: inset 0 -2px 0 var(--bronze-1); }
+.log mark.cur { background: var(--bronze-1); color: var(--white); box-shadow: none; }
+.log.only .ln.miss { display: none; }
+.log-fold { display: inline-flex; align-items: center; gap: 0.35rem; background: none; border: 0; padding: 0;
+  font: inherit; font-weight: 600; color: var(--black); cursor: pointer; }
+.log-fold .ico { transition: transform 0.12s; }
+.log-fold[aria-expanded="true"] .ico { transform: rotate(90deg); }
+.log-find-row { margin-top: var(--sp-2); }
+.log-search { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.log-tools .find.log-find { width: 13rem; }
+.log-hits { min-width: 4.5rem; color: var(--grey-4); }
 
 .tape { display: flex; align-items: flex-end; gap: 2px; height: 2.6rem; margin-bottom: var(--sp-3); border-bottom: 1px solid var(--grey-1); }
 .tape button { width: 7px; min-height: 3px; padding: 0; border: 0; background: var(--grey-6); cursor: pointer; flex: none; }
@@ -983,6 +994,7 @@ kbd {
   var RETRY_MS = 5000;         // poll while the server does not answer
   var START_GRACE_MS = 15000;  // poll fast after Run until the record appears
   var LOG_LINES = 500;
+  var FULL_LOG_MB = 8;         // the server shows at most this much of a log as "all lines"
   var HISTORY_ROWS = 12;       // history rows before "Show all"
   var ACTIVITY_ROWS = 10;      // activity rows before "Show more"
   var TAPE_RUNS = 50;
@@ -1049,6 +1061,12 @@ kbd {
     activityRows: ACTIVITY_ROWS,
     logWrap: true,
     logFollow: true,
+    logOpen: true,        // the Output of a run is unfolded
+    logAll: false,        // show the whole log, not only the last LOG_LINES lines
+    logQuery: "",         // search text in the Output
+    logHit: 0,            // index of the current match
+    logOnly: false,       // show only the lines that match
+    runMeta: { mode: "", lines: 0, cut: false },  // what the shown log is
     queue: [],            // job ids waiting to be started one after another
     queueWait: null,      // { jobId, since, lastRunId, seen } for the started one
     timer: null,
@@ -1992,19 +2010,21 @@ kbd {
     }
 
     var runId = currentRunId(job);
+    var mode = state.logAll ? "all" : String(LOG_LINES);
     if (runId && (!state.run || state.run.run_id !== runId || state.run.outcome === "running"
-                  || deliveriesChanged(job, state.run))) {
+                  || state.runMeta.mode !== mode || deliveriesChanged(job, state.run))) {
       var runPath = "/api/runs/" + enc(job.job_id) + "/";
-      var r = await api("GET", runPath + enc(runId) + "?lines=" + LOG_LINES);
+      var r = await api("GET", runPath + enc(runId) + "?lines=" + mode);
       if (r.status === 404 && state.pinnedRun) {
         state.pinnedRun = null;  // pruned meanwhile; fall back to the latest
         writeHash();
         runId = latestRunId(job);
-        if (runId) { r = await api("GET", runPath + enc(runId) + "?lines=" + LOG_LINES); }
+        if (runId) { r = await api("GET", runPath + enc(runId) + "?lines=" + mode); }
       }
       if (r.ok && r.data) {
         state.run = r.data.run;
         state.runLog = r.data.log_tail || "";
+        state.runMeta = { mode: mode, lines: r.data.log_lines || 0, cut: !!r.data.log_cut };
       } else if (r.status === 404) {
         state.run = null;
       } else {
@@ -2204,6 +2224,10 @@ kbd {
     var atEnd = !logBox || logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 4;
     var oldScroll = logBox ? logBox.scrollTop : 0;
     var oldRun = view.getAttribute("data-run");
+    var oldMode = view.getAttribute("data-mode");
+    var oldFind = view.querySelector(".log-find");
+    var findFocus = oldFind && document.activeElement === oldFind
+      ? [oldFind.selectionStart, oldFind.selectionEnd] : null;
     clear(view);
 
     var run = state.run;
@@ -2214,6 +2238,7 @@ kbd {
       return;
     }
     view.setAttribute("data-run", run.run_id);
+    view.setAttribute("data-mode", state.runMeta.mode);
     var running = run.outcome === "running";
     var base = "/api/runs/" + enc(run.job_id) + "/" + enc(run.run_id);
     var usual = usualSeconds(job);
@@ -2268,6 +2293,20 @@ kbd {
       ]));
     }
 
+    var tools = el("div", { className: "log-tools" });
+    view.appendChild(tools);
+    var fold = el("button", { type: "button", className: "log-fold", "aria-expanded": state.logOpen ? "true" : "false",
+      title: state.logOpen ? "Fold the output away" : "Show the output",
+      onclick: function () { state.logOpen = !state.logOpen; remember("logOpen", state.logOpen); repaintRun(job); } },
+      [icon("right"), "Output"]);
+    tools.appendChild(fold);
+    tools.appendChild(logCountNode());
+    if (!state.logOpen) {
+      tools.appendChild(el("span", { className: "grow" }));
+      tools.appendChild(el("a", { href: base + "/log", target: "_blank", rel: "noopener", text: "Open full log" }));
+      return;
+    }
+
     var log = logNode(state.runLog);
     var hasError = !!log.querySelector(".ln.err");
     var follow = el("input", { type: "checkbox", checked: state.logFollow,
@@ -2278,25 +2317,169 @@ kbd {
         log.classList.toggle("wrap", state.logWrap); } });
     var copy = el("button", { type: "button", className: "link-btn", text: "Copy",
       onclick: function () { copyText(state.runLog, copy); } });
-    view.appendChild(el("div", { className: "log-tools" }, [
-      el("span", { className: "ds-strong", text: "Output" }),
-      el("span", { className: "ds-muted", text: "last " + LOG_LINES + " lines" }),
-      el("span", { className: "grow" }),
+    var search = logSearch(log);
+    [el("span", { className: "grow" }),
       hasError ? el("button", { type: "button", className: "link-btn", text: "Jump to the error",
         onclick: function () { scrollToError(log); } }) : null,
       running ? el("label", {}, [follow, "Follow"]) : null,
       el("label", {}, [wrap, "Wrap lines"]),
       copy,
       el("a", { href: base + "/log", target: "_blank", rel: "noopener", text: "Open full log" })
-    ]));
+    ].forEach(function (n) { if (n) { tools.appendChild(n); } });
+    view.appendChild(el("div", { className: "log-tools log-find-row" }, [search.node]));
     view.appendChild(log);
-    if (oldRun !== run.run_id) {
-      if (running || !scrollToError(log)) { log.scrollTop = log.scrollHeight; }
-    } else if (running && state.logFollow && atEnd) {  // scrolled up to read: stay there
+    if (oldRun !== run.run_id || oldMode !== state.runMeta.mode) {  // another run, or 500 <-> all lines
+      state.logHit = 0;
+      if (state.logQuery && search.hits.length) { search.go(firstHitBelow(log, search.hits, 0)); }
+      else if (running || !scrollToError(log)) { log.scrollTop = log.scrollHeight; }
+    } else if (running && state.logFollow && atEnd && !state.logQuery) {  // scrolled up to read: stay there
       log.scrollTop = log.scrollHeight;
     } else {
       log.scrollTop = oldScroll;
+      search.go(state.logHit, true);
     }
+    if (findFocus) {
+      search.input.focus();
+      try { search.input.setSelectionRange(findFocus[0], findFocus[1]); } catch (e) { /* not a text field */ }
+    }
+  }
+
+  function repaintRun(job) { state.runSig = ""; renderRunView(job); }
+
+  function number(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+
+  // "last 500 of 12,345 lines" with a switch to all lines, or "all 12,345 lines".
+  function logCountNode() {
+    var meta = state.runMeta, total = meta.lines, box = el("span", { className: "log-count" });
+    if (!total) { return box; }
+    var swap = function (all) {
+      return el("button", { type: "button", className: "link-btn", text: all ? "Show all lines" : "Show last 500",  // the guide names this label; LOG_LINES is 500
+        onclick: function (ev) {
+          state.logAll = all; remember("logAll", all);
+          ev.currentTarget.disabled = true; ev.currentTarget.textContent = "Loading...";
+          refresh();
+        } });
+    };
+    if (meta.mode !== "all") {
+      if (total <= LOG_LINES) { box.appendChild(el("span", { className: "ds-muted", text: number(total) + (total === 1 ? " line" : " lines") })); return box; }
+      box.appendChild(el("span", { className: "ds-muted", text: "last " + LOG_LINES + " of " + number(total) + " lines " }));
+      box.appendChild(swap(true));
+      return box;
+    }
+    box.appendChild(el("span", { className: "ds-muted", text: meta.cut
+      ? "the last " + Math.round(FULL_LOG_MB) + " MB of " + number(total) + " lines, Open full log shows the rest "
+      : "all " + number(total) + " lines " }));
+    if (total > LOG_LINES) { box.appendChild(swap(false)); }
+    return box;
+  }
+
+  // Mark every match of `query` (any case) in the log; lines without one get "miss".
+  function markLog(log, query) {
+    var q = query.toLowerCase(), hits = [];
+    Array.prototype.forEach.call(log.querySelectorAll(".ln"), function (ln) {
+      var text = ln.textContent;
+      if (ln.marked) { ln.textContent = text; ln.marked = false; }
+      ln.classList.remove("miss");
+      if (!q) { return; }
+      var low = text.toLowerCase();
+      if (low.length !== text.length) { low = text; }  // case folding changed the length: match as typed
+      var at = low.indexOf(q);
+      if (at < 0) { ln.classList.add("miss"); return; }
+      clear(ln);
+      ln.marked = true;
+      var from = 0;
+      while (at >= 0) {
+        if (at > from) { ln.appendChild(document.createTextNode(text.slice(from, at))); }
+        var m = el("mark", { text: text.slice(at, at + q.length) });
+        ln.appendChild(m);
+        hits.push(m);
+        from = at + q.length;
+        at = low.indexOf(q, from);
+      }
+      if (from < text.length) { ln.appendChild(document.createTextNode(text.slice(from))); }
+    });
+    return hits;
+  }
+
+  // The first match at or below the top of what the log shows.
+  function firstHitBelow(log, hits, top) {
+    for (var i = 0; i < hits.length; i++) {
+      if (hits[i].parentNode.offsetTop - log.offsetTop >= top) { return i; }
+    }
+    return 0;
+  }
+
+  // The search row above the log: a text box, "3 of 17", Previous / Next and
+  // "Matching lines only". Returns {node, input, hits, go(i, keepScroll)}.
+  function logSearch(log) {
+    var input = el("input", { type: "search", className: "find log-find", placeholder: "Search the output",
+      "aria-label": "Search the output", autocomplete: "off", spellcheck: "false" });
+    input.value = state.logQuery;
+    var count = el("span", { className: "log-hits", "aria-live": "polite" });
+    var prev = el("button", { type: "button", className: "link-btn", text: "Previous" });
+    var next = el("button", { type: "button", className: "link-btn", text: "Next" });
+    var only = el("input", { type: "checkbox", checked: state.logOnly });
+    var onlyLabel = el("label", { title: "Hide the lines without a match" }, [only, "Matching lines only"]);
+    var ctl = { node: el("div", { className: "log-search" }, [input, count, prev, next, onlyLabel]), input: input, hits: [] };
+
+    function show() {
+      var n = ctl.hits.length, q = !!state.logQuery;
+      count.textContent = !q ? "" : (n ? (state.logHit + 1) + " of " + number(n) : "no match");
+      prev.hidden = next.hidden = n < 2;
+      onlyLabel.hidden = !q;
+      log.classList.toggle("only", q && state.logOnly);
+    }
+    ctl.go = function (i, keepScroll) {
+      var hits = ctl.hits;
+      if (!hits.length) { state.logHit = 0; show(); return; }
+      var old = log.querySelector("mark.cur");
+      if (old) { old.classList.remove("cur"); }
+      state.logHit = ((i % hits.length) + hits.length) % hits.length;
+      var m = hits[state.logHit];
+      m.classList.add("cur");
+      show();
+      if (keepScroll) { return; }
+      var line = m.parentNode;
+      log.scrollTop = Math.max(0, line.offsetTop - log.offsetTop - log.clientHeight / 3);
+      if (!state.logWrap) { log.scrollLeft = Math.max(0, m.offsetLeft - log.offsetLeft - 48); }
+    };
+    function apply(fromTop) {
+      ctl.hits = markLog(log, state.logQuery);
+      log.classList.toggle("only", !!state.logQuery && state.logOnly);
+      if (fromTop) { ctl.go(firstHitBelow(log, ctl.hits, log.scrollTop)); }
+      else { show(); }
+    }
+    var timer = null;
+    input.addEventListener("input", function () {
+      clearTimeout(timer);
+      timer = setTimeout(function () { state.logQuery = input.value; apply(true); }, 150);
+    });
+    input.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        clearTimeout(timer);
+        if (input.value !== state.logQuery) { state.logQuery = input.value; apply(true); }
+        else { ctl.go(state.logHit + (ev.shiftKey ? -1 : 1)); }
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        if (input.value) {
+          var cur = log.querySelector("mark.cur"), line = cur && cur.parentNode;
+          input.value = ""; state.logQuery = ""; apply(false);
+          if (line) { log.scrollTop = Math.max(0, line.offsetTop - log.offsetTop - log.clientHeight / 3); }
+        }
+        else { input.blur(); }
+      }
+    });
+    prev.addEventListener("click", function () { ctl.go(state.logHit - 1); });
+    next.addEventListener("click", function () { ctl.go(state.logHit + 1); });
+    only.addEventListener("change", function () {
+      state.logOnly = only.checked;
+      log.classList.toggle("only", state.logOnly);
+      ctl.go(state.logHit);
+    });
+    ctl.hits = state.logQuery ? markLog(log, state.logQuery) : [];
+    show();
+    return ctl;
   }
 
   function copyText(text, button) {
@@ -4504,6 +4687,8 @@ kbd {
   if (["day", "week", "month"].indexOf(state.view.mode) < 0) { state.view.mode = "week"; }
   state.logWrap = recall("logWrap", true) !== false;
   state.logFollow = recall("logFollow", true) !== false;
+  state.logOpen = recall("logOpen", true) !== false;
+  state.logAll = recall("logAll", false) === true;
   readHash();
   showDetail(false);
   refresh();
